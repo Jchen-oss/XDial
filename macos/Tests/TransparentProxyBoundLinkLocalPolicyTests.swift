@@ -21,7 +21,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         var queriedInterface = false
         let bypass = TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
             isBound: false,
-            localEndpoint: endpoint("169.254.49.51"),
+            flow: .udp(localEndpoint: endpoint("169.254.49.51")),
             boundInterfaceName: "en15",
             interfaceAddresses: { _ in
                 queriedInterface = true
@@ -38,7 +38,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
             var queriedInterface = false
             let bypass = TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: endpoint(linkLocal),
+                flow: .udp(localEndpoint: endpoint(linkLocal)),
                 boundInterfaceName: "en1",
                 interfaceAddresses: { _ in
                     queriedInterface = true
@@ -63,7 +63,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
             var queriedInterface = false
             let bypass = TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: endpoint(nonLinkLocal),
+                flow: .udp(localEndpoint: endpoint(nonLinkLocal)),
                 boundInterfaceName: "en15",
                 interfaceAddresses: { _ in
                     queriedInterface = true
@@ -89,7 +89,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
             XCTAssertTrue(
                 TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                     isBound: true,
-                    localEndpoint: endpoint(linkLocal),
+                    flow: .udp(localEndpoint: endpoint(linkLocal)),
                     boundInterfaceName: "en1",
                     interfaceAddresses: { _ in
                         self.classifications(["192.168.68.59", "fe80::1"])
@@ -103,10 +103,10 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertTrue(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: .hostPort(
+                flow: .udp(localEndpoint: .hostPort(
                     host: .name("fe80::1%en15", nil),
                     port: Network.NWEndpoint.Port(rawValue: 54321)!
-                ),
+                )),
                 boundInterfaceName: "en1",
                 interfaceAddresses: { _ in
                     self.classifications(["192.168.68.59", "fe80::1"])
@@ -128,7 +128,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
             XCTAssertFalse(
                 TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                     isBound: true,
-                    localEndpoint: endpoint(nonLinkLocal),
+                    flow: .udp(localEndpoint: endpoint(nonLinkLocal)),
                     boundInterfaceName: "en15",
                     interfaceAddresses: { _ in
                         self.classifications(["169.254.49.51"])
@@ -139,38 +139,51 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         }
     }
 
-    func testBoundTCPAndWildcardUDPCheckInterfaceAddresses() {
-        let wildcardEndpoints: [Network.NWEndpoint?] = [
-            nil, // NEAppProxyTCPFlow has no localFlowEndpoint
-            endpoint("0.0.0.0", port: 0),
-            endpoint("::", port: 0),
-            endpoint("::ffff:0.0.0.0", port: 0),
-        ]
-
-        // Link-local-only interfaces (IPv4-only, IPv6-only, or dual link-local)
-        // bypass to Underlay.
-        let linkLocalOnlySets: [[String]] = [
+    func testBoundTCPChecksInterfaceAddresses() {
+        let linkLocalOnlySets = [
             ["169.254.49.51"],
             ["fe80::18a8:8a37:43dd:e769"],
             ["fe80:35::18a8:8a37:43dd:e769"], // Darwin KAME embedded scope ID
             ["169.254.182.221", "fe80::18a8:8a37:43dd:e769"],
         ]
 
-        for localEndpoint in wildcardEndpoints {
-            for addressSet in linkLocalOnlySets {
-                XCTAssertTrue(
-                    TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
-                        isBound: true,
-                        localEndpoint: localEndpoint,
-                        boundInterfaceName: "en16",
-                        interfaceAddresses: { name in
-                            XCTAssertEqual(name, "en16")
-                            return self.classifications(addressSet)
-                        }
-                    ),
-                    "Expected bypass for localEndpoint=\(String(describing: localEndpoint)) addresses=\(addressSet)"
-                )
-            }
+        for addressSet in linkLocalOnlySets {
+            XCTAssertTrue(
+                TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
+                    isBound: true,
+                    flow: .tcp,
+                    boundInterfaceName: "en16",
+                    interfaceAddresses: { name in
+                        XCTAssertEqual(name, "en16")
+                        return self.classifications(addressSet)
+                    }
+                ),
+                "Expected bypass for addresses=\(addressSet)"
+            )
+        }
+    }
+
+    func testWildcardOrUnknownUDPSourceStaysCapturedOnLinkLocalOnlyInterface() {
+        let endpoints: [Network.NWEndpoint?] = [
+            nil,
+            endpoint("0.0.0.0", port: 0),
+            endpoint("::", port: 0),
+            endpoint("::ffff:0.0.0.0", port: 0),
+            endpoint("example.com"),
+        ]
+        for localEndpoint in endpoints {
+            XCTAssertFalse(
+                TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
+                    isBound: true,
+                    flow: .udp(localEndpoint: localEndpoint),
+                    boundInterfaceName: "en16",
+                    interfaceAddresses: { _ in
+                        XCTFail("A UDP socket must not bypass based on a transient interface snapshot")
+                        return self.classifications(["169.254.182.221", "fe80::1"])
+                    }
+                ),
+                "Must stay captured for localEndpoint=\(String(describing: localEndpoint))"
+            )
         }
     }
 
@@ -190,20 +203,11 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
             XCTAssertFalse(
                 TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                     isBound: true,
-                    localEndpoint: nil,
+                    flow: .tcp,
                     boundInterfaceName: "en1",
                     interfaceAddresses: { _ in self.classifications(addressSet) }
                 ),
                 "Multi-address interface \(label) must stay captured"
-            )
-            XCTAssertFalse(
-                TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
-                    isBound: true,
-                    localEndpoint: endpoint("0.0.0.0"),
-                    boundInterfaceName: "en1",
-                    interfaceAddresses: { _ in self.classifications(addressSet) }
-                ),
-                "Wildcard UDP on \(label) must stay captured"
             )
         }
     }
@@ -212,7 +216,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: nil,
                 interfaceAddresses: { _ in self.classifications(["169.254.49.51"]) }
             )
@@ -220,7 +224,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: "",
                 interfaceAddresses: { _ in self.classifications(["169.254.49.51"]) }
             )
@@ -228,7 +232,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: "en15",
                 interfaceAddresses: { _ in [] }
             )
@@ -236,7 +240,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: "en15",
                 interfaceAddresses: { _ in nil }
             )
@@ -262,7 +266,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: "lo0"
             )
         )
@@ -276,7 +280,7 @@ final class TransparentProxyBoundLinkLocalPolicyTests: XCTestCase {
         XCTAssertFalse(
             TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
                 isBound: true,
-                localEndpoint: nil,
+                flow: .tcp,
                 boundInterfaceName: "xdial_missing_if0"
             )
         )

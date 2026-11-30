@@ -2,9 +2,8 @@ import Darwin
 import Foundation
 import Network
 
-/// Decides whether a macOS Transparent Proxy flow is explicitly bound to a
-/// link-local source address or a link-local-only interface and therefore
-/// belongs in the kernel Underlay rather than inside sing-box.
+/// Keeps bound UDP flows with a concrete link-local source and TCP flows
+/// bound to a link-local-only interface in the kernel Underlay.
 ///
 /// Apple's `NETransparentProxyNetworkSettings` requires every `NENetworkRule`
 /// to keep `localNetworkEndpoint == nil`, so remote exclusions alone
@@ -16,12 +15,16 @@ import Network
 ///
 /// The decision is strictly fail-closed:
 /// - Unbound flows (`isBound == false`) never bypass.
-/// - Bound flows with a concrete non-link-local local endpoint never bypass.
-/// - Bound flows whose interface carries any non-link-local IPv4/IPv6 address,
-///   no IP addresses, or whose addresses cannot be queried never bypass.
+/// - UDP flows require a concrete link-local local endpoint.
+/// - TCP flows require a confirmed link-local-only interface.
 /// - Tailnet (`100.64.0.0/10`), RFC1918, IPv6 ULA, loopback, and global
 ///   unicast addresses are never treated as link-local.
 enum TransparentProxyBoundLinkLocalPolicy {
+    enum Flow {
+        case tcp
+        case udp(localEndpoint: Network.NWEndpoint?)
+    }
+
     enum LocalAddressClassification: Equatable, Sendable {
         case linkLocal
         case unspecified
@@ -30,7 +33,7 @@ enum TransparentProxyBoundLinkLocalPolicy {
 
     static func shouldLeaveInUnderlay(
         isBound: Bool,
-        localEndpoint: Network.NWEndpoint?,
+        flow: Flow,
         boundInterfaceName: String?,
         interfaceAddresses: (String) -> [LocalAddressClassification]? =
             liveInterfaceAddressClassifications(for:)
@@ -38,15 +41,10 @@ enum TransparentProxyBoundLinkLocalPolicy {
         guard isBound else {
             return false
         }
-        if let localClassification = classify(localEndpoint: localEndpoint) {
-            switch localClassification {
-            case .linkLocal:
-                return true
-            case .nonLinkLocal:
-                return false
-            case .unspecified:
-                break
-            }
+        if case let .udp(localEndpoint) = flow {
+            // Returning the UDP socket to the kernel lasts for its lifetime.
+            // A wildcard socket can pick a new source after an address change.
+            return classify(localEndpoint: localEndpoint) == .linkLocal
         }
         guard let interfaceName = boundInterfaceName, !interfaceName.isEmpty
         else {

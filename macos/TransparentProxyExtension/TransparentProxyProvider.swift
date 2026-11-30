@@ -2643,10 +2643,17 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         guard flow.isBound else {
             return false
         }
-        let localEndpoint = (flow as? NEAppProxyUDPFlow)?.localFlowEndpoint
+        let transport: TransparentProxyBoundLinkLocalPolicy.Flow
+        if let udpFlow = flow as? NEAppProxyUDPFlow {
+            transport = .udp(localEndpoint: udpFlow.localFlowEndpoint)
+        } else if flow is NEAppProxyTCPFlow {
+            transport = .tcp
+        } else {
+            return false
+        }
         return TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
             isBound: true,
-            localEndpoint: localEndpoint,
+            flow: transport,
             boundInterfaceName: flow.interface?.name
         )
     }
