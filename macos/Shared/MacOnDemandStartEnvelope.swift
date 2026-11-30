@@ -14,17 +14,20 @@ struct MacOnDemandStartEnvelope: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let scenarioID: String
     let profileJSON: String
+    let ingress: ConnectionIngress
     let recordedAt: Date
 
     init(
         scenarioID: String,
         profileJSON: String,
+        ingress: ConnectionIngress = .system,
         recordedAt: Date = Date()
     ) {
         self.format = Self.currentFormat
         self.schemaVersion = Self.currentSchemaVersion
         self.scenarioID = scenarioID
         self.profileJSON = profileJSON
+        self.ingress = ingress
         self.recordedAt = recordedAt
     }
 
@@ -33,7 +36,18 @@ struct MacOnDemandStartEnvelope: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case scenarioID = "scenario_id"
         case profileJSON = "profile_json"
+        case ingress
         case recordedAt = "recorded_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        format = try values.decode(String.self, forKey: .format)
+        schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+        scenarioID = try values.decode(String.self, forKey: .scenarioID)
+        profileJSON = try values.decode(String.self, forKey: .profileJSON)
+        ingress = try values.decodeIfPresent(ConnectionIngress.self, forKey: .ingress) ?? .system
+        recordedAt = try values.decode(Date.self, forKey: .recordedAt)
     }
 
     var isValid: Bool {
@@ -41,6 +55,7 @@ struct MacOnDemandStartEnvelope: Codable, Equatable, Sendable {
             && schemaVersion == Self.currentSchemaVersion
             && !scenarioID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !profileJSON.isEmpty
+            && ingress.isValid
             && profileJSON.utf8.count <= Self.maxProfileBytes
     }
 }

@@ -297,7 +297,8 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                     let transactionID = UUID().uuidString
                     let initialReport = ConnectionReport(
                         transactionID: transactionID,
-                        plan: plan
+                        plan: plan,
+                        ingress: envelope.ingress
                     )
                     self.startProxyWithResolvedInputs(
                         profileJSON: envelope.profileJSON,

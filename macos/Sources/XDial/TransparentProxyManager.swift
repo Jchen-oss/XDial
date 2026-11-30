@@ -1062,12 +1062,14 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     private func configureOnDemandIfSupported(
         _ manager: NETransparentProxyManager,
         profileJSON: String,
-        scenarioID: String
+        scenarioID: String,
+        ingress: ConnectionIngress
     ) {
 #if XDIAL_STORE
         let envelope = MacOnDemandStartEnvelope(
             scenarioID: scenarioID,
-            profileJSON: profileJSON
+            profileJSON: profileJSON,
+            ingress: ingress
         )
         let status = MacOnDemandStartEnvelopeStore.save(envelope)
         if status == errSecSuccess {
@@ -1490,7 +1492,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 self.configureOnDemandIfSupported(
                     manager,
                     profileJSON: profileJSON,
-                    scenarioID: scenarioID
+                    scenarioID: scenarioID,
+                    ingress: self.connectionIngress()
                 )
                 manager.saveToPreferences { [weak self] error in
                     guard let self else { return }
@@ -2199,7 +2202,8 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         _ = MacOnDemandStartEnvelopeStore.save(
             MacOnDemandStartEnvelope(
                 scenarioID: report.scenario.id,
-                profileJSON: active.profileJSON
+                profileJSON: active.profileJSON,
+                ingress: report.ingress
             )
         )
 #endif
