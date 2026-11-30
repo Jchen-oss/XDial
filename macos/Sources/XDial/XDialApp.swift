@@ -574,11 +574,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             recovery.suppressMenuRemovalTermination()
             return .terminateCancel
         }
+        let isExplicitUserQuit = recovery.explicitlyQuitting
+        if isExplicitUserQuit {
+            MacConnectionContinuityStore.clear(defaults: xdialDefaults)
+        }
         // Quitting always succeeds. An installation stops at a recoverable point
         // and a network transaction drains, each within a bounded wait.
         let installation = InstallationCoordinator.shared
         let engine = GoEngine.shared
         guard installation.isInstalling || Self.requiresTerminationDrain(engine) else {
+            if isExplicitUserQuit {
+                engine.stop(userInitiated: true, preserveOnDemand: false)
+            }
             appLog("application termination: no active network transaction")
             return .terminateNow
         }
@@ -594,7 +601,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if Self.requiresTerminationDrain(engine) {
                 appLog("application termination: draining active network transaction")
-                engine.stop(userInitiated: true)
+                engine.stop(
+                    userInitiated: isExplicitUserQuit,
+                    preserveOnDemand: !isExplicitUserQuit
+                )
                 let deadline = Date().addingTimeInterval(12)
                 while Date() < deadline,
                       Self.requiresTerminationDrain(engine) {

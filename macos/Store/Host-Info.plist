@@ -38,6 +38,8 @@
 	<string>$(XDIAL_ICLOUD_CONTAINER)</string>
 	<key>XDialPrivacyPolicyURL</key>
 	<string>https://xindong.github.io/XDial/privacy/</string>
+	<key>XDialSharedKeychainAccessGroup</key>
+	<string>$(XDIAL_SHARED_KEYCHAIN_GROUP)</string>
 	<key>XDialSourceRevision</key>
 	<string>$(XDIAL_SOURCE_REVISION)</string>
 	<key>XDialTransparentProxyBundleIdentifier</key>

@@ -18,6 +18,10 @@
 	<array>
 		<string>group.com.xd.xdial.ios</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(XDIAL_SHARED_KEYCHAIN_GROUP)</string>
+	</array>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<key>com.apple.security.network.client</key>

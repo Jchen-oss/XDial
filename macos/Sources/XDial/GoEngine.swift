@@ -421,15 +421,21 @@ final class GoEngine: ObservableObject {
     }
     #endif
 
-    func stop(userInitiated: Bool = false) {
+    func stop(
+        userInitiated: Bool = false,
+        preserveOnDemand: Bool = false
+    ) {
         tailscaleStartGeneration += 1
         tailscaleSwitchHandoffCancelled = true
-        appLog("stop() called for Transparent Proxy, status=\(status)")
+        appLog(
+            "stop() called for Transparent Proxy, status=\(status)"
+                + (preserveOnDemand ? " preserveOnDemand=true" : "")
+        )
         if userInitiated {
             explicitlyStoppedTransactionID =
                 connectionReport?.transactionID
         }
-        transparentProxy.stop()
+        transparentProxy.stop(preserveOnDemand: preserveOnDemand)
     }
 
     func requiresTerminationDrain() -> Bool {

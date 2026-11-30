@@ -969,7 +969,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     #endif
 
-    func stop() {
+    func stop(preserveOnDemand: Bool = false) {
         if activeScenarioSwitch != nil {
             cancelScenarioSwitch(reason: .disconnected)
             if let active = activeScenarioSwitch {
@@ -1026,8 +1026,18 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             // 正常退出发生在 NSApplication 的嵌套 RunLoop 中。此时再调用
             // loadAllFromPreferences 会把真正的 stopVPNTunnel 延后到一个无法
             // 执行的 completion。运行期已经持有精确 manager，必须直接停止。
-            stopLoadedManager(manager)
+            disableOnDemandBeforeStopIfNeeded(
+                manager,
+                preserveOnDemand: preserveOnDemand
+            ) { [weak self] in
+                self?.stopLoadedManager(manager)
+            }
             return
+        }
+        if !preserveOnDemand {
+#if XDIAL_STORE
+            MacOnDemandStartEnvelopeStore.clear()
+#endif
         }
         withExistingManager { [weak self] result in
             guard let self else { return }
@@ -1039,9 +1049,71 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 self.finishOrphanedTransactionIfNeeded()
                 self.publishRuntimeStatus("disconnected", error: nil)
             case let .success(manager?):
-                self.stopLoadedManager(manager)
+                self.disableOnDemandBeforeStopIfNeeded(
+                    manager,
+                    preserveOnDemand: preserveOnDemand
+                ) { [weak self] in
+                    self?.stopLoadedManager(manager)
+                }
             }
         }
+    }
+
+    private func configureOnDemandIfSupported(
+        _ manager: NETransparentProxyManager,
+        profileJSON: String,
+        scenarioID: String
+    ) {
+#if XDIAL_STORE
+        let envelope = MacOnDemandStartEnvelope(
+            scenarioID: scenarioID,
+            profileJSON: profileJSON
+        )
+        let status = MacOnDemandStartEnvelopeStore.save(envelope)
+        if status == errSecSuccess {
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            manager.onDemandRules = [connectRule]
+            manager.isOnDemandEnabled = true
+        } else {
+            manager.isOnDemandEnabled = false
+            appLog(
+                "Transparent Proxy on-demand envelope save failed status=\(status)"
+            )
+        }
+#else
+        manager.isOnDemandEnabled = false
+#endif
+    }
+
+    private func disableOnDemandBeforeStopIfNeeded(
+        _ manager: NETransparentProxyManager,
+        preserveOnDemand: Bool,
+        completion: @escaping () -> Void
+    ) {
+#if XDIAL_STORE
+        guard !preserveOnDemand else {
+            completion()
+            return
+        }
+        MacOnDemandStartEnvelopeStore.clear()
+        guard manager.isOnDemandEnabled else {
+            completion()
+            return
+        }
+        manager.isOnDemandEnabled = false
+        manager.saveToPreferences { error in
+            if let error {
+                appLog(
+                    "Transparent Proxy disable on-demand failed: "
+                        + error.localizedDescription
+                )
+            }
+            completion()
+        }
+#else
+        completion()
+#endif
     }
 
     /// Closes an open start attempt. Its session may still read inactive
@@ -1413,6 +1485,13 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 manager.protocolConfiguration = providerProtocol
                 manager.localizedDescription = self.configurationName
                 manager.isEnabled = true
+                let scenarioID =
+                    ConnectionReportJournal.read()?.scenario.id ?? ""
+                self.configureOnDemandIfSupported(
+                    manager,
+                    profileJSON: profileJSON,
+                    scenarioID: scenarioID
+                )
                 manager.saveToPreferences { [weak self] error in
                     guard let self else { return }
                     guard self.startIntentID == intentID else { return }
@@ -2116,6 +2195,14 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         currentTransactionID = report.transactionID
         currentTransactionSeedJSON = reportJSON
         connectedSessionTransactionID = report.transactionID
+#if XDIAL_STORE
+        _ = MacOnDemandStartEnvelopeStore.save(
+            MacOnDemandStartEnvelope(
+                scenarioID: report.scenario.id,
+                profileJSON: active.profileJSON
+            )
+        )
+#endif
         do {
             try ConnectionReportJournal.write(report)
         } catch {
@@ -4700,6 +4787,19 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             return
         }
         clearParkedRecovery()
+        if !failureQualified {
+            MacConnectionContinuityStore.clear(defaults: xdialDefaults)
+            if let manager {
+                disableOnDemandBeforeStopIfNeeded(
+                    manager,
+                    preserveOnDemand: false
+                ) {}
+            } else {
+#if XDIAL_STORE
+                MacOnDemandStartEnvelopeStore.clear()
+#endif
+            }
+        }
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,

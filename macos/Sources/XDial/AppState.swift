@@ -241,7 +241,21 @@ final class AppState: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
     private var sessionActiveObserver: NSObjectProtocol?
-    private var connectionDesired = ConnectionDesiredState()
+    private var connectionDesired = ConnectionDesiredState() {
+        didSet {
+            switch connectionDesired.value {
+            case let .connected(scenarioID, _):
+                MacConnectionContinuityStore.recordConnected(
+                    scenarioID: scenarioID,
+                    defaults: xdialDefaults
+                )
+            case .disconnected(explicit: true):
+                MacConnectionContinuityStore.clear(defaults: xdialDefaults)
+            case .unresolved, .disconnected(explicit: false):
+                break
+            }
+        }
+    }
     private var wakeReconnectGeneration = 0
     private var wakeStatusSyncGeneration = 0
     private var wakeReconnectTask: Task<Void, Never>?
@@ -251,6 +265,8 @@ final class AppState: ObservableObject {
     private var launchAutoConnectPending = false
     private var updateRelaunchDecision:
         AppUpdateRelaunchDecision?
+    private var continuityRelaunchDecision:
+        MacConnectionContinuityDecision?
     private var connectionAttempts = ConnectionAttemptGate()
     @Published private(set) var scenarioSwitchTargetID: String?
     @Published private var scenarioSwitchFailureAcknowledgement:
@@ -822,6 +838,11 @@ final class AppState: ObservableObject {
                 bundleInfo: Bundle.main.infoDictionary ?? [:],
                 activeScenarioID: profile.activeScenarioID
             )
+        continuityRelaunchDecision =
+            MacConnectionContinuityStore.loadDecision(
+                activeScenarioID: profile.activeScenarioID,
+                defaults: xdialDefaults
+            )
         // 启动时只读取授权状态。位置授权弹窗必须由安装窗口或设置页中
         // 可见、前台的用户动作触发，不能在菜单栏进程初始化时裸请求。
         wifiSSIDMonitor.start()
@@ -841,8 +862,10 @@ final class AppState: ObservableObject {
             launchAutoConnectPending = false
             AppUpdateRelaunchIntentStore.clear()
             updateRelaunchDecision = nil
+            continuityRelaunchDecision = nil
+            MacConnectionContinuityStore.clear(defaults: xdialDefaults)
         case nil:
-            launchAutoConnectPending = autoConnect
+            launchAutoConnectPending = autoConnect || continuityRelaunchDecision != nil
         }
         registerWakeObservers()
         engine.syncStatus { [weak self] in
@@ -1112,7 +1135,9 @@ final class AppState: ObservableObject {
         )
         // The pending launch connection waits for the data use notice instead of being dropped.
         guard dataUseNoticeAccepted else { return }
-        guard launchAutoConnectPending, !surveyingRegion || updateRelaunchDecision != nil else { return }
+        let hasRelaunchRecovery =
+            updateRelaunchDecision != nil || continuityRelaunchDecision != nil
+        guard launchAutoConnectPending, !surveyingRegion || hasRelaunchRecovery else { return }
 
         if AutomaticConnectionPolicy.holdsConnectionIntent(
             runtimeStatus: engine.status
@@ -1121,12 +1146,18 @@ final class AppState: ObservableObject {
             // 自动连接请求也不能在这里被消费。安装事务可能紧接着替换
             // System Extension，使旧 Provider 会话掉线。请求要一直保留到
             // 真正发起新连接，或用户明确断开。
-            if installation.isReady,
-               case let .reconnect(scenarioID) = updateRelaunchDecision,
-               engine.connectionReport?.scenario.id == scenarioID {
-                AppUpdateRelaunchIntentStore.clear()
-                updateRelaunchDecision = nil
-                launchAutoConnectPending = false
+            if installation.isReady {
+                if case let .reconnect(scenarioID) = updateRelaunchDecision,
+                   engine.connectionReport?.scenario.id == scenarioID {
+                    AppUpdateRelaunchIntentStore.clear()
+                    updateRelaunchDecision = nil
+                    continuityRelaunchDecision = nil
+                    launchAutoConnectPending = false
+                } else if updateRelaunchDecision == nil,
+                          continuityRelaunchDecision != nil {
+                    continuityRelaunchDecision = nil
+                    launchAutoConnectPending = false
+                }
             }
             return
         }
@@ -1139,6 +1170,7 @@ final class AppState: ObservableObject {
             launchAutoConnectPending = false
             AppUpdateRelaunchIntentStore.clear()
             updateRelaunchDecision = nil
+            continuityRelaunchDecision = nil
             connectionDesired.settleInitialDisconnection()
             appLog(
                 "launch auto-connect skipped: active Scenario is not ready"
@@ -1146,7 +1178,7 @@ final class AppState: ObservableObject {
             return
         }
         guard AutomaticConnectionPolicy.shouldConnectOnLaunch(
-            enabled: autoConnect || updateRelaunchDecision != nil,
+            enabled: autoConnect || hasRelaunchRecovery,
             initialStatusSynchronized: initialStatusSynchronized,
             installationReady: installation.isReady,
             runtimeStatus: engine.status,
@@ -1155,6 +1187,7 @@ final class AppState: ObservableObject {
             launchAutoConnectPending = false
             AppUpdateRelaunchIntentStore.clear()
             updateRelaunchDecision = nil
+            continuityRelaunchDecision = nil
             connectionDesired.settleInitialDisconnection()
             return
         }
@@ -1163,11 +1196,14 @@ final class AppState: ObservableObject {
         let expectedScenarioID: String?
         if case let .reconnect(scenarioID) = updateRelaunchDecision {
             expectedScenarioID = scenarioID
+        } else if let continuity = continuityRelaunchDecision {
+            expectedScenarioID = continuity.expectedScenarioID
         } else {
             expectedScenarioID = nil
         }
         AppUpdateRelaunchIntentStore.clear()
         updateRelaunchDecision = nil
+        continuityRelaunchDecision = nil
         appLog("launch auto-connect started")
         connectAutomatically(expectedScenarioID: expectedScenarioID)
     }
@@ -1672,6 +1708,7 @@ final class AppState: ObservableObject {
         cancelNetworkEpochQuietWindow()
         // 用户明确断开必须压过尚未消费的冷启动自动连接意图。
         connectionDesired.userRequestedDisconnection()
+        continuityRelaunchDecision = nil
         launchAutoConnectPending = false
         blockedConnectionScenarioID = nil
         connectionAttempts.cancel()
