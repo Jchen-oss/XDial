@@ -118,6 +118,20 @@ paths_equal() {
 	[[ "${left}" == "${right}" ]]
 }
 
+normalize_copied_tree() {
+	windows_host || return 0
+	python3 - "$1" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for path in root.rglob("*"):
+    if not path.is_file():
+        continue
+    data = path.read_bytes()
+    if b"\r\n" not in data:
+        continue
+    path.write_bytes(data.replace(b"\r\n", b"\n"))
+PY
+}
 apply_tree_patch() {
 	local tree="$1"
 	local patch_file="$2"
@@ -125,6 +139,10 @@ apply_tree_patch() {
 	local input="${patch_file}"
 	local temporary=""
 	local patch_args=(-p1 --batch --forward)
+	local ceiling="${repo_root}"
+	if windows_host && command -v cygpath >/dev/null 2>&1; then
+		ceiling="$(cygpath -w -- "${repo_root}")"
+	fi
 	# Windows checkout rewrites patches as CRLF. GNU patch then strips CR and
 	# rejects later hunks. git apply rejects hunks whose context line has no
 	# leading space, which patch(1) accepts, so only the exact patch uses it.
@@ -132,13 +150,12 @@ apply_tree_patch() {
 		temporary="$(mktemp)"
 		python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path(sys.argv[1]).read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n"))' "${patch_file}" "${temporary}"
 		input="${temporary}"
-		patch_args+=(--binary)
 	fi
 	if [[ "${mode}" == "exact" ]]; then
-		GIT_CEILING_DIRECTORIES="${repo_root}" \
-			git -C "${tree}" apply --check "${input}"
-		GIT_CEILING_DIRECTORIES="${repo_root}" \
-			git -C "${tree}" apply "${input}"
+		GIT_CEILING_DIRECTORIES="${ceiling}" \
+			git -c core.autocrlf=false -c core.eol=lf -C "${tree}" apply --check "${input}"
+		GIT_CEILING_DIRECTORIES="${ceiling}" \
+			git -c core.autocrlf=false -c core.eol=lf -C "${tree}" apply "${input}"
 	else
 		(
 			cd "${tree}"
@@ -229,6 +246,7 @@ fi
 
 patched_sing_box_dir="${staging_dir}/sing-box"
 cp -R "${sing_box_source_dir}" "${patched_sing_box_dir}"
+normalize_copied_tree "${patched_sing_box_dir}"
 chmod -R u+w "${patched_sing_box_dir}"
 
 sing_box_patch_files=()
@@ -329,6 +347,7 @@ grep -Fq 'func TestXDialDirectPacketPoolSharesSingleSocketAcrossPeers(' \
 
 patched_module_dir="${staging_dir}/tailscale"
 cp -R "${source_dir}" "${patched_module_dir}"
+normalize_copied_tree "${patched_module_dir}"
 chmod -R u+w "${patched_module_dir}"
 
 patch_files=()
@@ -465,6 +484,7 @@ fi
 
 patched_sslcon_dir="${staging_dir}/sslcon"
 cp -R "${sslcon_source_dir}" "${patched_sslcon_dir}"
+normalize_copied_tree "${patched_sslcon_dir}"
 chmod -R u+w "${patched_sslcon_dir}"
 
 sslcon_patch_files=()
