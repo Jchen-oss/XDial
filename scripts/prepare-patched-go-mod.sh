@@ -126,7 +126,7 @@ apply_tree_patch() {
 	local temporary=""
 	if windows_host; then
 		temporary="$(mktemp)"
-		tr -d '\r' < "${patch_file}" > "${temporary}"
+		python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path(sys.argv[1]).read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n"))' "${patch_file}" "${temporary}"
 		input="${temporary}"
 		mode="exact"
 	fi
