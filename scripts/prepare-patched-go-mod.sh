@@ -118,20 +118,6 @@ paths_equal() {
 	[[ "${left}" == "${right}" ]]
 }
 
-normalize_copied_tree() {
-	windows_host || return 0
-	python3 - "$1" <<'PY'
-import pathlib, sys
-root = pathlib.Path(sys.argv[1])
-for path in root.rglob("*"):
-    if not path.is_file():
-        continue
-    data = path.read_bytes()
-    if b"\r\n" not in data:
-        continue
-    path.write_bytes(data.replace(b"\r\n", b"\n"))
-PY
-}
 apply_tree_patch() {
 	local tree="$1"
 	local patch_file="$2"
@@ -246,7 +232,6 @@ fi
 
 patched_sing_box_dir="${staging_dir}/sing-box"
 cp -R "${sing_box_source_dir}" "${patched_sing_box_dir}"
-normalize_copied_tree "${patched_sing_box_dir}"
 chmod -R u+w "${patched_sing_box_dir}"
 
 sing_box_patch_files=()
@@ -347,7 +332,6 @@ grep -Fq 'func TestXDialDirectPacketPoolSharesSingleSocketAcrossPeers(' \
 
 patched_module_dir="${staging_dir}/tailscale"
 cp -R "${source_dir}" "${patched_module_dir}"
-normalize_copied_tree "${patched_module_dir}"
 chmod -R u+w "${patched_module_dir}"
 
 patch_files=()
@@ -484,7 +468,6 @@ fi
 
 patched_sslcon_dir="${staging_dir}/sslcon"
 cp -R "${sslcon_source_dir}" "${patched_sslcon_dir}"
-normalize_copied_tree "${patched_sslcon_dir}"
 chmod -R u+w "${patched_sslcon_dir}"
 
 sslcon_patch_files=()
