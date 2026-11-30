@@ -710,7 +710,8 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                     reporter.fail(error, code: "prepare-failed")
                 }
 #if XDIAL_STORE
-                if MacOnDemandFailurePolicy.shouldClearEnvelope(
+                if !cancellation.isCancelled,
+                   MacOnDemandFailurePolicy.shouldClearEnvelope(
                     startedFromOnDemand: startedFromOnDemand,
                     code: failureCode,
                     evidence: runtimeFailure?.evidence

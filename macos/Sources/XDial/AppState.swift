@@ -1609,6 +1609,12 @@ final class AppState: ObservableObject {
             return
         }
         connectionDesired.userRequestedConnection(scenarioID: activeScenario.id)
+        // An explicit retry is a new user intent even when the desired-state
+        // value is equal to the previous failed attempt.
+        MacConnectionContinuityStore.recordConnected(
+            scenarioID: activeScenario.id,
+            defaults: xdialDefaults
+        )
         cancelWakeReconnectTask()
         beginConnection(onStartupFinished: onStartupFinished)
     }

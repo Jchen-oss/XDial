@@ -2958,6 +2958,22 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             wasAutomaticReconnect
                 || beginInitialFailureRecoveryIfEligible(report: report)
         if !shouldContinueAutomaticReconnect {
+            let initialTrigger = pendingInitialRetryTrigger
+            if initialTrigger == .userConnection,
+               let failure = report?.error,
+               !AutomaticReconnectFailurePolicy.isTransient(failure) {
+                MacConnectionContinuityStore.clear(defaults: xdialDefaults)
+                if let manager {
+                    disableOnDemandBeforeStopIfNeeded(
+                        manager,
+                        preserveOnDemand: false
+                    ) {}
+                } else {
+#if XDIAL_STORE
+                    MacOnDemandStartEnvelopeStore.clear()
+#endif
+                }
+            }
             automaticReconnectInProgress = false
             automaticReconnectTrigger = nil
             pendingInitialRetryTrigger = nil
