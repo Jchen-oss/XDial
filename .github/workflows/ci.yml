@@ -230,10 +230,8 @@ jobs:
         run: |
           export GOWORK="$(cygpath -w "$PWD/build/patched-go/xdial.work")"
           export GOFLAGS=
-          unformatted=$(gofmt -l core/windowsservice cmd/xdial-service)
-          if [ -n "$unformatted" ]; then
-            echo "unformatted:" && echo "$unformatted" && exit 1
-          fi
+          # Linux CI already runs gofmt. Windows checkout rewrites LF as CRLF, so
+          # gofmt -l here reports every file and is not a formatting signal.
           # cmd/xdial still uses Unix flock and is not this service CLI.
           go vet ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/
           go test ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/ -count=1
