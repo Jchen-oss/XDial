@@ -243,6 +243,7 @@ final class AppState: ObservableObject {
     private var sessionActiveObserver: NSObjectProtocol?
     private var connectionDesired = ConnectionDesiredState() {
         didSet {
+            guard oldValue != connectionDesired else { return }
             switch connectionDesired.value {
             case let .connected(scenarioID, _):
                 MacConnectionContinuityStore.recordConnected(

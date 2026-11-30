@@ -201,6 +201,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
     private var rollbackInProgress = false
     private var rollbackCompletions: [() -> Void] = []
     private var activeCancellation: ConnectionCancellation?
+    private var activeStartFromOnDemand = false
     private var activeScenarioSwitch:
         ProviderScenarioSwitchOperation?
     private var generation = UUID().uuidString
@@ -255,9 +256,17 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             logger.notice(
                 "on-demand startProxy triggered for scenario=\(envelope.scenarioID, privacy: .public)"
             )
+            let cancellation = ConnectionCancellation()
+            cancellationLock.lock()
+            activeCancellation = cancellation
+            cancellationLock.unlock()
             ProviderUnderlayCapture.start { [weak self] result in
                 guard let self else {
                     completionHandler(ProviderError.deallocated)
+                    return
+                }
+                guard !cancellation.isCancelled else {
+                    completionHandler(ProviderError.cancelledBeforeCommit)
                     return
                 }
                 switch result {
@@ -298,6 +307,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                         underlayPathIdentity: nil,
                         debugFailureStage: nil,
                         startedFromOnDemand: true,
+                        cancellation: cancellation,
                         completionHandler: completionHandler
                     )
                 }
@@ -400,12 +410,14 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         underlayPathIdentity: String?,
         debugFailureStage: String?,
         startedFromOnDemand: Bool,
+        cancellation: ConnectionCancellation? = nil,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        let cancellation = ConnectionCancellation()
+        let cancellation = cancellation ?? ConnectionCancellation()
         cancellationLock.lock()
         activeCancellation = cancellation
         cancellationLock.unlock()
+        activeStartFromOnDemand = startedFromOnDemand
         outboundProbeGate.invalidate()
         generation = transactionID
         ingress = initialReport.ingress
@@ -2975,6 +2987,13 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                     taskID: "data-plane:sing-box",
                     evidence: nil
                 )
+            if MacOnDemandFailurePolicy.shouldClearEnvelope(
+                startedFromOnDemand: self.activeStartFromOnDemand,
+                code: failure.code,
+                evidence: failure.evidence
+            ) {
+                MacOnDemandStartEnvelopeStore.clear()
+            }
             self.session = nil
             reporter.fail(failure)
             if self.settingsCommitInFlight {
