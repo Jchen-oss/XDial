@@ -71,6 +71,7 @@ enum MacOnDemandStartEnvelopeStore {
     static let infoKey = "XDialSharedKeychainAccessGroup"
     static let service = "com.xd.xdial.macos.on-demand"
     static let account = "start-envelope-v1"
+    static let revocationAccount = "start-envelope-revocation-v1"
 
     static func accessGroup(bundle: Bundle = .main) -> String? {
         guard let raw = bundle.object(forInfoDictionaryKey: infoKey) as? String else {
@@ -83,7 +84,10 @@ enum MacOnDemandStartEnvelopeStore {
         return trimmed
     }
 
-    private static func baseQuery(accessGroup: String) -> [String: Any] {
+    private static func baseQuery(
+        accessGroup: String,
+        account: String = account
+    ) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -143,6 +147,40 @@ enum MacOnDemandStartEnvelopeStore {
         }
         let status = SecItemDelete(baseQuery(accessGroup: accessGroup) as CFDictionary)
         return status == errSecItemNotFound ? errSecSuccess : status
+    }
+
+    @discardableResult
+    static func revoke(scenarioID: String, bundle: Bundle = .main) -> OSStatus {
+        guard let accessGroup = accessGroup(bundle: bundle), !scenarioID.isEmpty else {
+            return errSecParam
+        }
+        let query = baseQuery(
+            accessGroup: accessGroup,
+            account: revocationAccount
+        )
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = Data(scenarioID.utf8)
+        item[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    static func consumeRevocation(bundle: Bundle = .main) -> String? {
+        guard let accessGroup = accessGroup(bundle: bundle) else { return nil }
+        var query = baseQuery(
+            accessGroup: accessGroup,
+            account: revocationAccount
+        )
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var output: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &output) == errSecSuccess,
+              let data = output as? Data,
+              let scenarioID = String(data: data, encoding: .utf8),
+              !scenarioID.isEmpty else { return nil }
+        SecItemDelete(query as CFDictionary)
+        return scenarioID
     }
 }
 

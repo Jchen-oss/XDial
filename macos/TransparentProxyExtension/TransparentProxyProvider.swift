@@ -290,6 +290,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                         self.logger.error(
                             "on-demand startProxy failed: invalid connection plan; clearing envelope"
                         )
+                        MacOnDemandStartEnvelopeStore.revoke(
+                            scenarioID: envelope.scenarioID
+                        )
                         MacOnDemandStartEnvelopeStore.clear()
                         completionHandler(ProviderError.missingTransaction)
                         return
@@ -719,6 +722,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                 ) {
                     self.logger.notice(
                         "on-demand startProxy terminal failure code=\(failureCode, privacy: .public); clearing envelope"
+                    )
+                    MacOnDemandStartEnvelopeStore.revoke(
+                        scenarioID: initialReport.scenario.id
                     )
                     MacOnDemandStartEnvelopeStore.clear()
                 }
@@ -2994,6 +3000,11 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                 code: failure.code,
                 evidence: failure.evidence
             ) {
+                if let scenarioID = ConnectionReportJournal.read()?.scenario.id {
+                    MacOnDemandStartEnvelopeStore.revoke(
+                        scenarioID: scenarioID
+                    )
+                }
                 MacOnDemandStartEnvelopeStore.clear()
             }
             self.session = nil
