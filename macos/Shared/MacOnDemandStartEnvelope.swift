@@ -190,11 +190,10 @@ enum MacOnDemandStartEnvelopeStore {
 /// it so On-Demand never loops on invalid credentials or configuration.
 enum MacOnDemandFailurePolicy {
     static func shouldClearEnvelope(
-        startedFromOnDemand: Bool,
+        startedFromOnDemand _: Bool,
         code: String?,
         evidence: ConnectionFailureEvidence? = nil
     ) -> Bool {
-        guard startedFromOnDemand else { return false }
         guard let code, !code.isEmpty else { return false }
         let error = ConnectionReportError(
             code: code,

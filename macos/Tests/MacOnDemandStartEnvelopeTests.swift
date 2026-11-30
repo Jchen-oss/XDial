@@ -67,12 +67,12 @@ final class MacOnDemandStartEnvelopeTests: XCTestCase {
                 ),
                 "terminal code \(code) should revoke the On-Demand envelope"
             )
-            XCTAssertFalse(
+            XCTAssertTrue(
                 MacOnDemandFailurePolicy.shouldClearEnvelope(
                     startedFromOnDemand: false,
                     code: code
                 ),
-                "host-initiated start must not clear via On-Demand policy"
+                "terminal host and On-Demand starts must both revoke recovery"
             )
         }
     }
