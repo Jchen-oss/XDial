@@ -1,0 +1,63 @@
+diff --git a/session/xdial_liveness.go b/session/xdial_liveness.go
+index 870fc82..b7a4c91 100644
+--- a/session/xdial_liveness.go
++++ b/session/xdial_liveness.go
+@@ -669,13 +669,21 @@ func xdialErrorClass(err error) string {
+ 		return "none"
+ 	}
+ 	var netError net.Error
+-	if errors.As(err, &netError) && netError.Timeout() {
++	if (errors.As(err, &netError) && netError.Timeout()) ||
++		errors.Is(err, syscall.ETIMEDOUT) {
+ 		return "timeout"
+ 	}
+ 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+ 		return "eof"
+ 	}
+-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
++	if errors.Is(err, syscall.ENETDOWN) ||
++		errors.Is(err, syscall.ENETUNREACH) ||
++		errors.Is(err, syscall.EHOSTUNREACH) {
++		return "unreachable"
++	}
++	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
++		errors.Is(err, syscall.ECONNABORTED) ||
++		errors.Is(err, syscall.ENOTCONN) {
+ 		return "reset"
+ 	}
+ 	if errors.Is(err, net.ErrClosed) ||
+diff --git a/session/xdial_liveness_test.go b/session/xdial_liveness_test.go
+index 2b6c2c3..8c93f1a 100644
+--- a/session/xdial_liveness_test.go
++++ b/session/xdial_liveness_test.go
+@@ -357,9 +357,28 @@ func TestXDialErrorClassification(t *testing.T) {
+ 	if got := xdialErrorClass(&timeoutError{}); got != "timeout" {
+ 		t.Fatalf("timeout class = %q", got)
+ 	}
+-	if got := xdialErrorClass(syscall.ECONNRESET); got != "reset" {
+-		t.Fatalf("reset class = %q", got)
++	if got := xdialErrorClass(syscall.ETIMEDOUT); got != "timeout" {
++		t.Fatalf("etimedout class = %q", got)
+ 	}
++	for _, err := range []error{
++		syscall.ECONNRESET,
++		syscall.EPIPE,
++		syscall.ECONNABORTED,
++		syscall.ENOTCONN,
++	} {
++		if got := xdialErrorClass(err); got != "reset" {
++			t.Fatalf("reset class for %v = %q", err, got)
++		}
++	}
++	for _, err := range []error{
++		syscall.ENETDOWN,
++		syscall.ENETUNREACH,
++		syscall.EHOSTUNREACH,
++	} {
++		if got := xdialErrorClass(err); got != "unreachable" {
++			t.Fatalf("unreachable class for %v = %q", err, got)
++		}
++	}
+ 	if got := xdialErrorClass(errors.New("opaque")); got != "other" {
+ 		t.Fatalf("other class = %q", got)
+ 	}
