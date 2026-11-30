@@ -57,8 +57,14 @@ TUN、系统代理、系统 DNS、默认路由或持久状态；不启动未连�
 
 macOS 主入口为 `NETransparentProxyProvider`，以随机凭据保护的回环 SOCKS 将 TCP/UDP
 flow 交给同进程 sing-box。iOS / tvOS 使用 Packet Tunnel；系统 HTTP/SOCKS 代理与 PAC 不是当前入口。
-Transparent Proxy 不接管 ICMP。link-local、multicast、limited broadcast 留在 Underlay；
-RFC1918、IPv6 ULA、Tailnet 与企业单播地址仍由 Scenario 裁决，排除集合不按应用或产品硬编码扩展。
+Transparent Proxy 不接管 ICMP。远端 `169.254.0.0/16`、`fe80::/10`、组播与受限广播通过
+`excludedNetworkRules` 留在 Underlay。由于 `NENetworkRule` 的 `localNetworkEndpoint` 必须为
+`nil`，Provider 在接管前检查 `flow.isBound`。TCP 仅在实时确认绑定接口的 IP 地址全部为 link-local
+时交回内核。UDP 仅在 `localFlowEndpoint` 给出具体的 link-local 源地址时交回内核。通配地址或缺少
+本地端点的 UDP 流继续由 Scenario 裁决，因为交回内核的决定持续整个 socket 生命周期，接口后来取得
+可路由地址时，同一个 socket 可能改用新地址。这个例外避免代理 Line 给已绑定链路本地源地址的流量
+提供公网出口。RFC1918、IPv6 ULA、Tailnet（`100.64.0.0/10`）与企业单播地址仍由 Scenario 裁决。
+排除集合按网络事实确定。
 Go 控制面在编译活动 Scenario 时，仅把按规则顺序确定先命中 Direct（或 `route.final = direct`）、且前面没有任何非 Direct 域名 / IP / 应用归因 / MagicDNS / 不透明规则可拦截的私网段（并扣除 `system_dns` 主机地址）下发给 Provider 写入 `excludedNetworkRules`（Tailnet、企业 VPN/代理私网段与 `system_dns` 始终留在盒内）。场景切换时，收紧排除在候选提交前生效，新增排除在候选不可逆提交后才下发，避免未提交候选提前放行连接。受 macOS `NETransparentProxyNetworkSettings` / `NENetworkRule` 平台约束，地址规则不支持端口区间或「排除非 53 端口」且禁止指定 `port: 53`，而在 `handleNewUDPFlow` 返回 `false` 会按首包永久放行整条无连接 UDP socket（导致后续公网/VPN 流量绕过代理，或首包公网时后续局域网 UDP 仍滞留回环改写源端口）；因此 `system_dns` 保持全量 `hijack-dns`，而应用绕过系统解析器直接发往非 `system_dns` 私有地址的原始 `:53` 查询随该已排除直连局域网段直接出站。
 
 Underlay 来自宿主请求连接前同一时刻的内核默认接口、完整 `NWPath.availableInterfaces`
@@ -69,7 +75,7 @@ IPv6 接口地址（临时地址在稳定网络上轮换）不进入比较；Pro
 只排除当前 XDial 会话自己登记的接口，不按名称前缀筛选、不取首候选、不生成 outbound
 `bind_interface`。缺失或不一致的快照不能启动连接。
 
-macOS 已绑定 flow 的接口是系统既有裁决，经认证且有长度上限的 metadata 传给 sing-box；
+macOS 已绑定 flow 的接口是系统既有裁决（上述纯 link-local 绑定流已在接入前留在 Underlay），经认证且有长度上限的 metadata 传给 sing-box；
 Scenario 先选 Line，仅最终属于 Direct 的 flow 恢复该绑定，其他 Line 不继承它。
 
 本机 SOCKS5 由 Provider 持有 `127.0.0.1:<port>`，只接受本机无认证 TCP CONNECT，不设置
@@ -88,6 +94,7 @@ Scenario 先选 Line，仅最终属于 Direct 的 flow 恢复该绑定，其他 
 
 入口：[宿主](macos/Sources/XDial/TransparentProxyManager.swift)、
 [Provider](macos/TransparentProxyExtension/TransparentProxyProvider.swift)、
+[link-local 绑定策略](macos/Shared/TransparentProxyBoundLinkLocalPolicy.swift)、
 [flow metadata](macos/Shared/TransparentProxyFlowMetadata.swift)、
 [本机 SOCKS5](macos/TransparentProxyExtension/LocalSOCKSShareListener.swift)。
 

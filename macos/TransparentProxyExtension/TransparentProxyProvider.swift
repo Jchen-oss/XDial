@@ -2417,8 +2417,15 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
     private func accept(
         _ flow: NEAppProxyFlow, initialUDPEndpoint: Network.NWEndpoint?
     ) -> Bool {
-        // Transparent Proxy 返回 false 会让系统按原网络路径放行。只允许在启动前或显式
-        // 停止后的无会话窗口这样做；active 会话内的 TCP/UDP 转发失败必须由 relay 关流。
+        if Self.shouldLeaveFlowInUnderlay(flow) {
+            logger.debug(
+                "flow-bypass-underlay reason=bound-link-local interface=\(flow.interface?.name ?? "", privacy: .public)"
+            )
+            return false
+        }
+        // Transparent Proxy 返回 false 会让系统按原网络路径放行。除启动前或显式
+        // 停止后的无会话窗口及上方明确绑定在 link-local 的 flow 外（因 NENetworkRule
+        // 不支持 localNetworkEndpoint），active 会话内的 TCP/UDP 转发失败必须由 relay 关流。
         let reservation: ProviderRelayRegistry<
             ProviderRelayEndpoint
         >.Reservation
@@ -2628,6 +2635,27 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             return nil
         }
         return (executablePath as NSString).standardizingPath
+    }
+
+    private static func shouldLeaveFlowInUnderlay(
+        _ flow: NEAppProxyFlow
+    ) -> Bool {
+        guard flow.isBound else {
+            return false
+        }
+        let transport: TransparentProxyBoundLinkLocalPolicy.Flow
+        if let udpFlow = flow as? NEAppProxyUDPFlow {
+            transport = .udp(localEndpoint: udpFlow.localFlowEndpoint)
+        } else if flow is NEAppProxyTCPFlow {
+            transport = .tcp
+        } else {
+            return false
+        }
+        return TransparentProxyBoundLinkLocalPolicy.shouldLeaveInUnderlay(
+            isBound: true,
+            flow: transport,
+            boundInterfaceName: flow.interface?.name
+        )
     }
 
     private static func reject(_ flow: NEAppProxyFlow) {
