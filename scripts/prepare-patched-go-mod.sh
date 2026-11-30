@@ -124,11 +124,15 @@ apply_tree_patch() {
 	local mode="$3"
 	local input="${patch_file}"
 	local temporary=""
+	local patch_args=(-p1 --batch --forward)
+	# Windows checkout rewrites patches as CRLF. GNU patch then strips CR and
+	# rejects later hunks. git apply rejects hunks whose context line has no
+	# leading space, which patch(1) accepts, so only the exact patch uses it.
 	if windows_host; then
 		temporary="$(mktemp)"
 		python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path(sys.argv[1]).read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n"))' "${patch_file}" "${temporary}"
 		input="${temporary}"
-		mode="exact"
+		patch_args+=(--binary)
 	fi
 	if [[ "${mode}" == "exact" ]]; then
 		GIT_CEILING_DIRECTORIES="${repo_root}" \
@@ -138,7 +142,7 @@ apply_tree_patch() {
 	else
 		(
 			cd "${tree}"
-			patch -p1 --batch --forward < "${input}"
+			patch "${patch_args[@]}" < "${input}"
 		)
 	fi
 	if [[ -n "${temporary}" ]]; then
