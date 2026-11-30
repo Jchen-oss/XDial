@@ -117,6 +117,8 @@ jobs:
         run: make test
       - name: package size report contract tests
         run: python3 -m unittest discover -s scripts/tests -p test_package_size.py -v
+      - name: PR review automation contract tests
+        run: python3 -m unittest discover -s scripts/tests -p test_pr_review.py -v
       - name: tvOS preset acceptance gates
         run: python3 -m unittest discover -s scripts/tests -p test_tvos_store_app.py -v
 
