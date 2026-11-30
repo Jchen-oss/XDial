@@ -238,6 +238,7 @@ test-macos-transaction: test-release-contract test-debug-rollback macos-identity
 	@test "$$(rg -c 'NETransparentProxyNetworkSettings\(' macos/TransparentProxyExtension/TransparentProxyProvider.swift)" = 1
 	@rg -q 'settings\.excludedNetworkRules' macos/TransparentProxyExtension/TransparentProxyProvider.swift
 	@rg -q 'TransparentProxyNetworkRulePlan\.interfaceScopedRemoteNetworks' macos/TransparentProxyExtension/TransparentProxyProvider.swift
+	@rg -q 'TransparentProxyBoundLinkLocalPolicy\.shouldLeaveInUnderlay' macos/TransparentProxyExtension/TransparentProxyProvider.swift
 	@rg -q 'UnderlayIPv6TLSProbe\.probe' macos/TransparentProxyExtension/EmbeddedSingBoxRuntime.swift
 	@rg -q 'GenerateTransparentProxySessionWithCapabilitiesAndCallback' macos/TransparentProxyExtension/EmbeddedSingBoxRuntime.swift
 	@rg -q 'GenerateTransparentProxySessionWithLineCapabilitiesAndCallback' macos/TransparentProxyExtension/EmbeddedSingBoxRuntime.swift
