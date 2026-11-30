@@ -58,10 +58,15 @@ func Open(root string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = privateObject(root, policy.UserSID, policy.LogonSID); err != nil {
+	var identity controlpipe.Identity
+	identity, err = controlpipe.CurrentIdentity()
+	if err != nil {
 		return nil, err
 	}
-	if err = privateObject(policyPath, policy.UserSID, policy.LogonSID); err != nil {
+	if err = privateObject(root, identity.UserSID); err != nil {
+		return nil, err
+	}
+	if err = privateObject(policyPath, identity.UserSID); err != nil {
 		return nil, err
 	}
 	lock, err := lockState(root)

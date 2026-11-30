@@ -465,3 +465,53 @@ func TestStatusRejectsPayloadAndUnknownOperation(t *testing.T) {
 		t.Fatal(out.Code)
 	}
 }
+
+func TestNetworkChangeKeepsCommittedLeaseUntilSwitch(t *testing.T) {
+	h := newHarness(t, nil)
+	h.net.values = []string{"net-a"}
+	profile := validProfile(t)
+	if out := h.call(t, "connect", h.mutation(t, profile)); out.Code != CodeOK {
+		t.Fatal(out.Code)
+	}
+	old, ok := h.session.lease.(*fakeLease)
+	if !ok {
+		t.Fatal("missing lease")
+	}
+	h.net.values = []string{"net-b"}
+	h.session.NoteNetwork(nil)
+	if old.done() || h.ingress.prepares != 1 || h.ingress.commits != 1 || h.ingress.oldWithdrawn {
+		t.Fatalf("withdrawn=%v prepares=%d commits=%d during=%v", old.done(), h.ingress.prepares, h.ingress.commits, h.ingress.oldWithdrawn)
+	}
+	if h.session.underlay != "net-b" || h.session.lease == old {
+		t.Fatal("switch did not commit the replacement lease")
+	}
+}
+
+func TestNetworkChangeFailureKeepsOldLease(t *testing.T) {
+	h := newHarness(t, nil)
+	h.net.values = []string{"net-a"}
+	if out := h.call(t, "connect", h.mutation(t, validProfile(t))); out.Code != CodeOK {
+		t.Fatal(out.Code)
+	}
+	old := h.session.lease.(*fakeLease)
+	revision := h.session.revision
+	h.ingress.prepareErr = errors.New("candidate refused")
+	h.net.values = []string{"net-b"}
+	h.session.NoteNetwork(nil)
+	if old.done() || h.session.lease != old || h.session.revision != revision || h.session.underlay != "net-a" {
+		t.Fatalf("old lease not preserved withdrawn=%v rev=%d underlay=%s", old.done(), h.session.revision, h.session.underlay)
+	}
+}
+
+func TestEmptyUnderlayWithdrawsCommittedLease(t *testing.T) {
+	h := newHarness(t, nil)
+	h.net.values = []string{"net-a"}
+	if out := h.call(t, "connect", h.mutation(t, validProfile(t))); out.Code != CodeOK {
+		t.Fatal(out.Code)
+	}
+	h.net.values = []string{""}
+	h.session.NoteNetwork(nil)
+	if h.session.lease != nil || phase(t, h.call(t, "status", nil)).Phase == "connected" {
+		t.Fatal("empty underlay kept a committed lease")
+	}
+}

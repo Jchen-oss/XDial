@@ -13,7 +13,7 @@
 
 ## 运行（不注册、不改网络）
 
-策略文件由将来的安装事务写入，本命令不会创建它，也不会向 SCM 注册服务。目录和 policy.json 必须是受保护的普通文件：DACL 受保护，且不能给 Everyone、Users、Authenticated Users、被准入的用户 SID 或登录 SID 写权限。
+策略文件由将来的安装事务写入，本命令不会创建它，也不会向 SCM 注册服务。目录和 policy.json 必须是受保护的普通文件。写权限只允许本服务账号、LocalSystem 和 Administrators；INTERACTIVE、Users 等普通组的写权限会被拒绝。只读权限不会被当成写权限。
 
 policy.json 只有版本、管道名、用户 SID 和登录 SID。未知字段、路由和 DNS 都会被拒绝。
 

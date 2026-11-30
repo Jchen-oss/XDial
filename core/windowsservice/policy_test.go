@@ -32,3 +32,35 @@ func TestParsePolicyRejectsRoutesAndLooseSIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyWriteAllowsOnlyServicePrincipals(t *testing.T) {
+	service := "S-1-5-21-1-2-3-4"
+	for _, sid := range []string{"S-1-5-18", "S-1-5-32-544", service} {
+		if !policyWriteAllowed(sid, service) {
+			t.Fatalf("rejected trusted writer %s", sid)
+		}
+	}
+	for _, sid := range []string{"S-1-5-4", "S-1-5-11", "S-1-5-32-545", "S-1-1-0", "S-1-5-5-1-2", "S-1-5-21-9-9-9-9", ""} {
+		if policyWriteAllowed(sid, service) {
+			t.Fatalf("accepted untrusted writer %s", sid)
+		}
+	}
+	if policyWriteAllowed(service, "") {
+		t.Fatal("empty service identity matched itself")
+	}
+}
+
+func TestReadOnlyCompositeIsNotPolicyWrite(t *testing.T) {
+	const readControl = 0x00020000
+	const synchronize = 0x00100000
+	const readData = 0x00000001
+	const readAttributes = 0x00000080
+	const readEA = 0x00000008
+	readOnly := uint32(readControl | synchronize | readData | readAttributes | readEA)
+	if accessMutatesPolicy(readOnly) {
+		t.Fatal("read/execute composite counted as write")
+	}
+	if !accessMutatesPolicy(accessWriteData) || !accessMutatesPolicy(accessGenericWrite) || !accessMutatesPolicy(accessGenericAll) {
+		t.Fatal("mutating rights were ignored")
+	}
+}

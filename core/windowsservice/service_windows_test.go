@@ -21,7 +21,7 @@ func TestWindowsUnprotectedPolicyIsRejected(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := privateObject(path, "S-1-5-21-1-2-3-4", "S-1-5-5-1-2")
+	err := privateObject(path, "S-1-5-18")
 	if !errors.Is(err, ErrPolicyNotPrivate) {
 		t.Fatalf("unprotected policy error = %v", err)
 	}

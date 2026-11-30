@@ -242,14 +242,23 @@ func (s *Session) NoteNetwork(err error) {
 			s.failObserver()
 			return
 		}
-		if identity == "" || identity != s.underlay {
-			s.revision++
-			if s.withdraw() != nil {
-				s.cancelRecovery()
-			} else {
-				s.controller.ObserveUnderlay("")
-				s.resume()
-			}
+		if identity == s.underlay {
+			return
+		}
+		// A replacement underlay is a candidate switch. The committed lease
+		// keeps carrying traffic until that switch commits.
+		if identity != "" && s.profile != nil {
+			ctx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+			defer cancel()
+			_ = s.switchProfile(ctx, s.profile, identity)
+			return
+		}
+		s.revision++
+		if s.withdraw() != nil {
+			s.cancelRecovery()
+		} else {
+			s.controller.ObserveUnderlay("")
+			s.resume()
 		}
 		return
 	}

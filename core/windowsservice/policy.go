@@ -66,6 +66,38 @@ func validatePipeName(name string) error {
 	return nil
 }
 
+const (
+	accessWriteData       = 0x00000002
+	accessAppendData      = 0x00000004
+	accessWriteEA         = 0x00000010
+	accessWriteAttributes = 0x00000100
+	accessDelete          = 0x00010000
+	accessWriteDAC        = 0x00040000
+	accessWriteOwner      = 0x00080000
+	accessMaximumAllowed  = 0x02000000
+	accessGenericAll      = 0x10000000
+	accessGenericWrite    = 0x40000000
+)
+
+// mutatingPolicyAccess is the rights that can replace an admission policy.
+// READ_CONTROL and SYNCHRONIZE are intentionally absent: they also appear in
+// read and execute composites, so including them would reject a read-only ACE.
+const mutatingPolicyAccess = accessWriteData | accessAppendData | accessWriteEA | accessWriteAttributes | accessDelete | accessWriteDAC | accessWriteOwner | accessMaximumAllowed | accessGenericAll | accessGenericWrite
+
+func accessMutatesPolicy(mask uint32) bool {
+	return mask&mutatingPolicyAccess != 0
+}
+
+// policyWriteAllowed is true only for LocalSystem, Administrators, or the
+// account that is running this service. Ordinary groups such as INTERACTIVE
+// cannot rewrite admission.
+func policyWriteAllowed(sid, serviceSID string) bool {
+	switch sid {
+	case "S-1-5-18", "S-1-5-32-544":
+		return true
+	}
+	return serviceSID != "" && sid == serviceSID
+}
 func canonicalSID(sid string) bool {
 	if len(sid) < 8 || len(sid) > 184 || !strings.HasPrefix(sid, "S-1-") {
 		return false

@@ -15,8 +15,6 @@ import (
 // or policy file from the admitted user and broad principals.
 var ErrPolicyNotPrivate = errors.New("service policy is not private")
 
-const writeMask = windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.FILE_WRITE_EA | windows.FILE_WRITE_ATTRIBUTES | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER | windows.GENERIC_WRITE | windows.GENERIC_ALL | windows.MAXIMUM_ALLOWED | windows.FILE_GENERIC_WRITE
-
 func rejectReparse(path string) error {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -63,7 +61,7 @@ func readLimited(path string, limit int) ([]byte, error) {
 	return raw, nil
 }
 
-func privateObject(path, userSID, logonSID string) error {
+func privateObject(path, serviceSID string) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
@@ -79,10 +77,6 @@ func privateObject(path, userSID, logonSID string) error {
 	if err != nil || dacl == nil {
 		return ErrPolicyNotPrivate
 	}
-	forbidden := map[string]struct{}{
-		"S-1-1-0": {}, "S-1-5-11": {}, "S-1-5-32-545": {},
-		userSID: {}, logonSID: {},
-	}
 	for i := uint16(0); i < dacl.AceCount; i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err = windows.GetAce(dacl, uint32(i), &ace); err != nil {
@@ -94,15 +88,13 @@ func privateObject(path, userSID, logonSID string) error {
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			return ErrPolicyNotPrivate
 		}
-		if ace.Mask&writeMask != 0 && sidForbidden(ace, forbidden) {
+		if !accessMutatesPolicy(uint32(ace.Mask)) {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if !policyWriteAllowed(sid.String(), serviceSID) {
 			return ErrPolicyNotPrivate
 		}
 	}
 	return nil
-}
-
-func sidForbidden(ace *windows.ACCESS_ALLOWED_ACE, forbidden map[string]struct{}) bool {
-	sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-	_, ok := forbidden[sid.String()]
-	return ok
 }

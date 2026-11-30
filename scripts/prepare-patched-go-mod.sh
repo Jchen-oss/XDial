@@ -100,6 +100,51 @@ if result != 0:
 PY
 }
 
+
+windows_host() {
+	case "$(uname -s)" in
+		MINGW*|MSYS*|CYGWIN*) return 0 ;;
+	esac
+	return 1
+}
+
+paths_equal() {
+	local left="$1"
+	local right="$2"
+	if command -v cygpath >/dev/null 2>&1; then
+		left="$(cygpath -u -- "${left}")"
+		right="$(cygpath -u -- "${right}")"
+	fi
+	[[ "${left}" == "${right}" ]]
+}
+
+apply_tree_patch() {
+	local tree="$1"
+	local patch_file="$2"
+	local mode="$3"
+	local input="${patch_file}"
+	local temporary=""
+	if windows_host; then
+		temporary="$(mktemp)"
+		tr -d '\r' < "${patch_file}" > "${temporary}"
+		input="${temporary}"
+		mode="exact"
+	fi
+	if [[ "${mode}" == "exact" ]]; then
+		GIT_CEILING_DIRECTORIES="${repo_root}" \
+			git -C "${tree}" apply --check "${input}"
+		GIT_CEILING_DIRECTORIES="${repo_root}" \
+			git -C "${tree}" apply "${input}"
+	else
+		(
+			cd "${tree}"
+			patch -p1 --batch --forward < "${input}"
+		)
+	fi
+	if [[ -n "${temporary}" ]]; then
+		rm -f "${temporary}"
+	fi
+}
 case "${1:-}" in
 	"") ;;
 	--check)
@@ -197,15 +242,9 @@ for patch_file in "${sing_box_patch_files[@]}"; do
 		# This patch touches repeated constructor and dialer blocks. BSD patch
 		# and GNU patch can choose different fuzzy contexts, so require Git's
 		# exact cross-platform patch semantics for this boundary-sensitive edit.
-		GIT_CEILING_DIRECTORIES="${repo_root}" \
-			git -C "${patched_sing_box_dir}" apply --check "${patch_file}"
-		GIT_CEILING_DIRECTORIES="${repo_root}" \
-			git -C "${patched_sing_box_dir}" apply "${patch_file}"
+	apply_tree_patch "${patched_sing_box_dir}" "${patch_file}" exact
 	else
-		(
-			cd "${patched_sing_box_dir}"
-			patch -p1 --batch --forward < "${patch_file}"
-		)
+	apply_tree_patch "${patched_sing_box_dir}" "${patch_file}" fuzzy
 	fi
 done
 
@@ -298,10 +337,7 @@ if [[ "${#patch_files[@]}" -eq 0 ]]; then
 	exit 1
 fi
 for patch_file in "${patch_files[@]}"; do
-	(
-		cd "${patched_module_dir}"
-		patch -p1 --batch --forward < "${patch_file}"
-	)
+	apply_tree_patch "${patched_module_dir}" "${patch_file}" fuzzy
 done
 
 grep -Fq 'b.MagicConn().ResetNetInfoLast()' \
@@ -437,10 +473,7 @@ if [[ "${#sslcon_patch_files[@]}" -eq 0 ]]; then
 	exit 1
 fi
 for patch_file in "${sslcon_patch_files[@]}"; do
-	(
-		cd "${patched_sslcon_dir}"
-		patch -p1 --batch --forward < "${patch_file}"
-	)
+	apply_tree_patch "${patched_sslcon_dir}" "${patch_file}" fuzzy
 done
 
 grep -Fq 'func (c *ClientConfig) SetXDialForceDPD(seconds int)' \
@@ -484,7 +517,7 @@ resolved_dir="$(
 	GOWORK="${staging_dir}/xdial.work" GOFLAGS= \
 		go list -m -f '{{.Dir}}' "${module_path}"
 )"
-if [[ "${resolved_dir}" != "${staging_dir}/tailscale" ]]; then
+if ! paths_equal "${resolved_dir}" "${staging_dir}/tailscale"; then
 	echo "error: patched workspace resolved ${module_path} to ${resolved_dir}" >&2
 	exit 1
 fi
@@ -493,7 +526,7 @@ resolved_sing_box_dir="$(
 	GOWORK="${staging_dir}/xdial.work" GOFLAGS= \
 		go list -m -f '{{.Dir}}' "${sing_box_module_path}"
 )"
-if [[ "${resolved_sing_box_dir}" != "${staging_dir}/sing-box" ]]; then
+if ! paths_equal "${resolved_sing_box_dir}" "${staging_dir}/sing-box"; then
 	echo "error: patched workspace resolved ${sing_box_module_path} to ${resolved_sing_box_dir}" >&2
 	exit 1
 fi
@@ -502,7 +535,7 @@ resolved_sslcon_dir="$(
 	GOWORK="${staging_dir}/xdial.work" GOFLAGS= \
 		go list -m -f '{{.Dir}}' sslcon
 )"
-if [[ "${resolved_sslcon_dir}" != "${staging_dir}/sslcon" ]]; then
+if ! paths_equal "${resolved_sslcon_dir}" "${staging_dir}/sslcon"; then
 	echo "error: patched workspace resolved sslcon to ${resolved_sslcon_dir}" >&2
 	exit 1
 fi
