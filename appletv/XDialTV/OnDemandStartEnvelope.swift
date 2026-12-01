@@ -55,11 +55,56 @@ enum OnDemandStartEnvelopeFailurePolicy {
 
     static func isTransient(stage: String?) -> Bool {
         switch stage {
-        case "preparation_network_unavailable", "underlay_interface_failed", "engine_network_unavailable", "remote_address_lookup_unavailable":
+        case "preparation_network_unavailable",
+             "underlay_interface_failed",
+             "engine_network_unavailable",
+             "remote_address_lookup_unavailable",
+             "network_settings_failed",
+             "dns_settings_failed",
+             "tun_unavailable",
+             "engine_create_failed",
+             "engine_disconnected",
+             "tunnel_dns_missing":
             return true
         default:
             return false
         }
+    }
+}
+
+/// Records in the shared App Group when iOS/tvOS terminated an active tunnel
+/// specifically for an application update (`NEProviderStopReason.appUpdate`),
+/// so the host app can immediately self-heal and refresh the On-Demand
+/// envelope if the system did not bring the tunnel back up yet.
+enum AppUpdateRecoveryMarker {
+    static let key = "xdial.app-update-interrupted.at"
+    static let defaultMaxAge: TimeInterval = 7 * 24 * 3600
+
+    static func recordInterrupted(
+        defaults: UserDefaults?,
+        now: Date = Date()
+    ) {
+        defaults?.set(now.timeIntervalSince1970, forKey: key)
+        defaults?.synchronize()
+    }
+
+    static func clear(defaults: UserDefaults?) {
+        defaults?.removeObject(forKey: key)
+        defaults?.synchronize()
+    }
+
+    static func isPending(
+        defaults: UserDefaults?,
+        now: Date = Date(),
+        maxAge: TimeInterval = defaultMaxAge
+    ) -> Bool {
+        guard let timestamp = defaults?.object(forKey: key) as? Double,
+              timestamp > 0
+        else {
+            return false
+        }
+        let age = now.timeIntervalSince1970 - timestamp
+        return age >= -60 && age <= maxAge
     }
 }
 

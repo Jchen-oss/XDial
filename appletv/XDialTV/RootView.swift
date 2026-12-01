@@ -14,6 +14,7 @@ enum Route: Hashable {
 /// 交互范式：遥控器方向键在各视图内移动焦点，中键触发按钮/NavigationLink，
 /// Menu 键回退上一层（NavigationStack 默认行为）。
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var app: AppState
 
     init() {
@@ -51,6 +52,24 @@ struct RootView: View {
             TVDataUseNoticeView(mode: .firstUse).environmentObject(app)
         }
         .environmentObject(app)
+        .task {
+            guard scenePhase == .active else { return }
+            _ = await app.connectAfterOpeningIfWanted()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { await app.retryPendingAppUpdateRecoveryIfNeeded() }
+        }
+        .onChange(of: app.dataUseNoticeAccepted) { _, accepted in
+            guard accepted, scenePhase == .active else { return }
+            Task { await app.retryPendingAppUpdateRecoveryIfNeeded() }
+        }
+        .onChange(of: app.engine.status) { _, status in
+            guard scenePhase == .active,
+                  status != "connecting", status != "disconnecting"
+            else { return }
+            Task { await app.retryPendingAppUpdateRecoveryIfNeeded() }
+        }
         #if DEBUG && targetEnvironment(simulator)
         .onAppear { if !app.hasCompanyPreset { app.seedDemoDataForSimulator() } }
         #endif

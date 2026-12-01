@@ -831,9 +831,13 @@ enum SystemOnDemandReconnectPolicy {
     static func shouldSuspendActiveProfile(
         systemOnDemandActive: Bool,
         userEnabled: Bool,
-        hasStartEnvelope: Bool
+        hasStartEnvelope: Bool,
+        envelopeUnavailable: Bool = false
     ) -> Bool {
-        systemOnDemandActive && (!userEnabled || !hasStartEnvelope)
+        guard systemOnDemandActive else { return false }
+        if !userEnabled { return true }
+        if envelopeUnavailable { return false }
+        return !hasStartEnvelope
     }
 }
 
@@ -1289,13 +1293,14 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 self.restoreAcceptancePlanFromSystemProfileIfNeeded(
                     mine?.protocolConfiguration as? NETunnelProviderProtocol
                 )
-                let hasSecureEnvelope = self.restoreAcceptancePlanFromSecureEnvelopeIfNeeded()
+                let envelopeStatus = self.restoreAcceptancePlanFromSecureEnvelopeIfNeeded()
                 appLog("TunnelManager.load: found \((managers ?? []).count) managers, mine=\(mine != nil)")
                 self.injectSession()
                 if SystemOnDemandReconnectPolicy.shouldSuspendActiveProfile(
                     systemOnDemandActive: self.systemOnDemandActive,
                     userEnabled: self.systemOnDemandRequested,
-                    hasStartEnvelope: hasSecureEnvelope
+                    hasStartEnvelope: envelopeStatus == .available,
+                    envelopeUnavailable: envelopeStatus == .unavailable
                 ) {
                     self.suspendSystemOnDemand(clearEnvelope: true) {}
                 }
@@ -1318,6 +1323,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         systemOnDemandActive = false
         systemOnDemandState = systemOnDemandRequested ? .pending : .disabled
         _ = OnDemandStartEnvelopeStore.clear()
+        clearPendingAppUpdateRecovery()
         guard let manager else {
             isProfileInstalled = false
             injectSession()
@@ -1406,20 +1412,45 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         return true
     }
 
+    private enum SecureEnvelopeAvailability {
+        case available
+        case missing
+        case unavailable
+    }
+
     @discardableResult
-    private func restoreAcceptancePlanFromSecureEnvelopeIfNeeded() -> Bool {
-        guard case .available(let envelope) = OnDemandStartEnvelopeStore.load(),
-              envelope.isValid,
-              ["anyconnect", "standalone"].contains(envelope.transport),
-              let rawPlan = envelope.parameters["acceptance_plan"],
-              let data = rawPlan.data(using: .utf8),
-              let plan = try? JSONDecoder().decode(TunnelAcceptancePlan.self, from: data) else {
-            return false
+    private func restoreAcceptancePlanFromSecureEnvelopeIfNeeded() -> SecureEnvelopeAvailability {
+        switch OnDemandStartEnvelopeStore.load() {
+        case .available(let envelope):
+            guard envelope.isValid,
+                  ["anyconnect", "standalone"].contains(envelope.transport),
+                  let rawPlan = envelope.parameters["acceptance_plan"],
+                  let data = rawPlan.data(using: .utf8),
+                  let plan = try? JSONDecoder().decode(TunnelAcceptancePlan.self, from: data) else {
+                return .missing
+            }
+            if activeAcceptancePlan == nil {
+                activeAcceptancePlan = plan
+            }
+            return .available
+        case .unavailable(let status):
+            appLog("TunnelManager.onDemand: secure envelope temporarily unavailable status=\(status)")
+            return .unavailable
+        case .missing, .corrupt:
+            return .missing
         }
-        if activeAcceptancePlan == nil {
-            activeAcceptancePlan = plan
-        }
-        return true
+    }
+
+    var hasPendingAppUpdateRecovery: Bool {
+        AppUpdateRecoveryMarker.isPending(
+            defaults: UserDefaults(suiteName: kAppGroupIdentifier)
+        )
+    }
+
+    func clearPendingAppUpdateRecovery() {
+        AppUpdateRecoveryMarker.clear(
+            defaults: UserDefaults(suiteName: kAppGroupIdentifier)
+        )
     }
 
     private func armSystemOnDemandIfReady() {
@@ -3199,6 +3230,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         dataPathProbeTask = nil
         dataPathProbeID = nil
         engine?.applySystemStatus("disconnecting")
+        clearPendingAppUpdateRecovery()
         let connection = manager?.connection
         #if os(iOS)
         // 用户断开后不再有扩展使用场景目录；下次连接会重建。

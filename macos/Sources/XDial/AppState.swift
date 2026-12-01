@@ -250,8 +250,12 @@ final class AppState: ObservableObject {
                     scenarioID: scenarioID,
                     defaults: xdialDefaults
                 )
+                StoreUpdateRecoveryCoordinator.shared.noteConnectionWanted(
+                    scenarioID: scenarioID
+                )
             case .disconnected(explicit: true):
                 MacConnectionContinuityStore.clear(defaults: xdialDefaults)
+                StoreUpdateRecoveryCoordinator.shared.noteDisconnected()
             case .unresolved, .disconnected(explicit: false):
                 break
             }
@@ -844,6 +848,15 @@ final class AppState: ObservableObject {
                 activeScenarioID: profile.activeScenarioID,
                 defaults: xdialDefaults
             )
+#if XDIAL_STORE
+        if updateRelaunchDecision == nil {
+            updateRelaunchDecision =
+                StoreUpdateRecoveryCoordinator.shared.consumeLaunchRecoveryDecision(
+                    activeScenarioID: profile.activeScenarioID,
+                    validScenarioIDs: Set(profile.scenarios.map(\.id))
+                )
+        }
+#endif
         // 启动时只读取授权状态。位置授权弹窗必须由安装窗口或设置页中
         // 可见、前台的用户动作触发，不能在菜单栏进程初始化时裸请求。
         wifiSSIDMonitor.start()
@@ -1614,6 +1627,9 @@ final class AppState: ObservableObject {
         MacConnectionContinuityStore.recordConnected(
             scenarioID: activeScenario.id,
             defaults: xdialDefaults
+        )
+        StoreUpdateRecoveryCoordinator.shared.noteConnectionWanted(
+            scenarioID: activeScenario.id
         )
         cancelWakeReconnectTask()
         beginConnection(onStartupFinished: onStartupFinished)
