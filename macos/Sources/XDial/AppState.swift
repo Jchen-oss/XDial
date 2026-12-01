@@ -849,11 +849,7 @@ final class AppState: ObservableObject {
                 defaults: xdialDefaults
             )
 #if XDIAL_STORE
-        if MacOnDemandStartEnvelopeStore.consumeRevocation() != nil {
-            MacConnectionContinuityStore.clear(defaults: xdialDefaults)
-            continuityRelaunchDecision = nil
-            StoreUpdateRecoveryCoordinator.shared.noteDisconnected()
-        } else if updateRelaunchDecision == nil {
+        if updateRelaunchDecision == nil {
             updateRelaunchDecision =
                 StoreUpdateRecoveryCoordinator.shared.consumeLaunchRecoveryDecision(
                     activeScenarioID: profile.activeScenarioID,

@@ -585,7 +585,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let engine = GoEngine.shared
         guard installation.isInstalling || Self.requiresTerminationDrain(engine) else {
             if isExplicitUserQuit {
-                engine.stop(userInitiated: true, preserveOnDemand: false)
+                engine.stop(userInitiated: true)
             }
             appLog("application termination: no active network transaction")
             return .terminateNow
@@ -602,10 +602,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if Self.requiresTerminationDrain(engine) {
                 appLog("application termination: draining active network transaction")
-                engine.stop(
-                    userInitiated: isExplicitUserQuit,
-                    preserveOnDemand: !isExplicitUserQuit
-                )
+                engine.stop(userInitiated: isExplicitUserQuit)
                 let deadline = Date().addingTimeInterval(12)
                 while Date() < deadline,
                       Self.requiresTerminationDrain(engine) {
