@@ -1086,10 +1086,26 @@ final class EmbeddedSingBoxRuntime {
         _ envelope: SessionEnvelope
     ) throws -> String {
         guard let anyConnect = envelope.anyConnect else { return "" }
-        var resolveError: NSError?
-        let address = LibboxResolveServerIPv4(anyConnect.server, &resolveError)
-        if let resolveError { throw resolveError }
-        return address
+        let taskID = envelope.plan.tasks.first {
+            $0.kind == "line" && $0.resourceType == "vpn"
+        }?.id ?? ConnectionRuntimeFailure.dataPlaneTaskID
+        return try resolveAnyConnectServerIPv4(
+            anyConnect.server,
+            taskID: taskID
+        )
+    }
+
+    private func resolveAnyConnectServerIPv4(
+        _ server: String,
+        taskID: String
+    ) throws -> String {
+        let resolution = LibboxResolveVPNServer(server)
+        return try AnyConnectServerResolution.resolve(
+            value: resolution?.value ?? "",
+            message: resolution?.message ?? "",
+            retryable: resolution?.retryable ?? false,
+            taskID: taskID
+        )
     }
 
     private func networkContextJSON(
@@ -1893,14 +1909,13 @@ final class EmbeddedSingBoxRuntime {
     ) throws {
         try checkCancellation(cancellation)
         if let anyConnect = session.anyConnect {
-            var resolveError: NSError?
-            let dialAddress = LibboxResolveServerIPv4(
+            let taskID = session.refreshes.first.map {
+                "rule-set:\($0.ruleSetID)"
+            } ?? ConnectionRuntimeFailure.dataPlaneTaskID
+            let dialAddress = try resolveAnyConnectServerIPv4(
                 anyConnect.server,
-                &resolveError
+                taskID: taskID
             )
-            if let resolveError {
-                throw resolveError
-            }
             try instance.startResolved(
                 withInsecure: anyConnect.server,
                 dialAddress: dialAddress,

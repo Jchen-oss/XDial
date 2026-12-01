@@ -75,6 +75,8 @@ func TestStartupResultPreservesNetworkCauseWithoutExposingResolver(t *testing.T)
 		retry bool
 	}{
 		{context.DeadlineExceeded, true},
+		{&net.DNSError{IsTimeout: true, Name: "private.invalid"}, true},
+		{&net.DNSError{IsTemporary: true, Name: "private.invalid"}, true},
 		{context.Canceled, false},
 		{&net.DNSError{IsNotFound: true, Name: "private.invalid"}, false},
 	} {

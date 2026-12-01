@@ -341,6 +341,8 @@ struct AnyConnectFailureEvidence: Codable, Equatable {
             return "AnyConnect TLS 控制通道被对端关闭"
         case "tls-read-reset", "tls-write-reset":
             return "AnyConnect TLS 控制通道被重置"
+        case "tls-read-unreachable", "tls-write-unreachable":
+            return "AnyConnect TLS 控制通道网络不可达"
         case "tls-read-closed":
             return "AnyConnect TLS 控制通道已关闭"
         case "tls-write-timeout":

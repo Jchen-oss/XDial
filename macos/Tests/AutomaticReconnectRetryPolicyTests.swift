@@ -169,6 +169,8 @@ final class AutomaticReconnectRetryPolicyTests: XCTestCase {
             "data-plane-failed",
             "anyconnect-tls-dpd-timeout",
             "anyconnect-tls-read-timeout",
+            "anyconnect-tls-read-unreachable",
+            "anyconnect-tls-write-unreachable",
             "line-address-family-unavailable",
             "line-address-family-capability-changed",
             ProxyResourceReadiness.lineFailureCode,

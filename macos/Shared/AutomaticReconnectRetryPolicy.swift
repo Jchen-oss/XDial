@@ -179,9 +179,11 @@ enum AutomaticReconnectFailurePolicy {
         "anyconnect-tls-read-timeout",
         "anyconnect-tls-read-eof",
         "anyconnect-tls-read-reset",
+        "anyconnect-tls-read-unreachable",
         "anyconnect-tls-read-closed",
         "anyconnect-tls-write-timeout",
         "anyconnect-tls-write-reset",
+        "anyconnect-tls-write-unreachable",
         "anyconnect-tls-write-eof",
         "anyconnect-tls-write-closed",
     ]

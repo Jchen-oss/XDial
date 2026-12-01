@@ -3333,6 +3333,8 @@ func anyConnectFailureMessage(snapshot stdjson.RawMessage) string {
 		return "AnyConnect TLS control channel reached EOF"
 	case "tls-read-reset", "tls-write-reset":
 		return "AnyConnect TLS control channel was reset"
+	case "tls-read-unreachable", "tls-write-unreachable":
+		return "AnyConnect TLS control channel lost network path"
 	case "peer-disconnect":
 		return "AnyConnect server requested disconnect"
 	case "peer-terminate":
