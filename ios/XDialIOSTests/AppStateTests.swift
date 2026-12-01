@@ -346,7 +346,14 @@ private final class RuntimeSpyManager: TunnelManaging {
     private(set) var systemOnDemandRequests: [Bool] = []
     private(set) var systemOnDemandSetupSuspensions: [Bool] = []
     var repeatConnectedWhileStopping = false
+    var hasPendingAppUpdateRecovery = false
+    private(set) var clearPendingAppUpdateRecoveryCount = 0
     private weak var engine: RuntimeSpyEngine?
+
+    func clearPendingAppUpdateRecovery() {
+        hasPendingAppUpdateRecovery = false
+        clearPendingAppUpdateRecoveryCount += 1
+    }
 
     init(engine: RuntimeSpyEngine) {
         self.engine = engine
@@ -3745,6 +3752,33 @@ final class DataUseNoticeTests: XCTestCase {
         let started = await app.connectAfterOpeningIfWanted()
         XCTAssertTrue(started)
         XCTAssertEqual(manager.startCallCount, 1)
+    }
+
+    func testPostAppUpdateRecoveryReconnectsEvenWithoutConnectOnOpenOrWhileOnDemandArmed() async {
+        let persistence = makePersistence(accepted: true)
+        persistence.defaults.set(false, forKey: persistence.connectOnOpenKey)
+        let (app, _, manager) = makeApp(persistence)
+        manager.simulateSystemOnDemandActive()
+        manager.hasPendingAppUpdateRecovery = true
+
+        let started = await app.connectAfterOpeningIfWanted()
+        XCTAssertTrue(started)
+        XCTAssertEqual(manager.startCallCount, 1)
+        XCTAssertEqual(manager.lastOrigin, .updateRecovery)
+        XCTAssertFalse(manager.hasPendingAppUpdateRecovery)
+    }
+
+    func testPostAppUpdateRecoveryClearsMarkerIfOnDemandAlreadyReconnected() async {
+        let persistence = makePersistence(accepted: true)
+        persistence.defaults.set(false, forKey: persistence.connectOnOpenKey)
+        let (app, engine, manager) = makeApp(persistence)
+        engine.setStatus("connected")
+        manager.hasPendingAppUpdateRecovery = true
+
+        let started = await app.connectAfterOpeningIfWanted()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+        XCTAssertFalse(manager.hasPendingAppUpdateRecovery)
     }
 
     func testPublicBuildHasNoCompanyPresetAndNoRegionLookupClaim() {

@@ -51,6 +51,9 @@ struct RootView: View {
             TVDataUseNoticeView(mode: .firstUse).environmentObject(app)
         }
         .environmentObject(app)
+        .task {
+            _ = await app.connectAfterOpeningIfWanted()
+        }
         #if DEBUG && targetEnvironment(simulator)
         .onAppear { if !app.hasCompanyPreset { app.seedDemoDataForSimulator() } }
         #endif

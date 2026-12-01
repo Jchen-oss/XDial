@@ -85,6 +85,17 @@ targets:
         script: |
           set -eu
           "${SRCROOT}/scripts/embed-private-seed.sh" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}" "${SRCROOT}"
+      - name: Embed update recovery LaunchAgent plist
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          launchd_dir="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Library/LaunchAgents"
+          mkdir -p "${launchd_dir}"
+          cp "${SRCROOT}/Store/com.xd.xdial.ios.update-recovery.plist" "${launchd_dir}/"
+        inputFiles:
+          - "$(SRCROOT)/Store/com.xd.xdial.ios.update-recovery.plist"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/com.xd.xdial.ios.update-recovery.plist"
     dependencies:
       - target: XDialStoreProxy
       - framework: ../build/shared/macos/Libbox.xcframework

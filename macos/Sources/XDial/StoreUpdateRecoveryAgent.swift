@@ -1,0 +1,365 @@
+import AppKit
+import Foundation
+import os.log
+import ServiceManagement
+
+/// Manages the Mac App Store / TestFlight update-recovery LaunchAgent and
+/// cross-version recovery state for the sandboxed Store build.
+///
+/// Developer ID and Debug builds use the self-managed update transaction
+/// (`AppUpdateRelaunchIntentStore`) instead, so all operations here are no-ops
+/// outside `#if XDIAL_STORE`.
+@MainActor
+final class StoreUpdateRecoveryCoordinator {
+    static let shared = StoreUpdateRecoveryCoordinator()
+    static let agentPlistName = "com.xd.xdial.ios.update-recovery.plist"
+    static let agentArgument = "--store-update-recovery"
+
+    private init() {}
+
+    #if XDIAL_STORE
+    private var currentFingerprint: String {
+        StoreBundleFingerprint.compute(bundleURL: Bundle.main.bundleURL) ?? ""
+    }
+
+    func consumeLaunchRecoveryDecision(
+        activeScenarioID: String,
+        validScenarioIDs: Set<String>
+    ) -> AppUpdateRelaunchDecision? {
+        let fingerprint = currentFingerprint
+        let previous = StoreUpdateRecoveryStore.load()
+        let reconnect = StoreUpdateRecoveryPolicy.evaluateHostLaunch(
+            state: previous,
+            currentFingerprint: fingerprint
+        )
+
+        if let reconnect {
+            let scenarioID = !activeScenarioID.isEmpty
+                ? activeScenarioID
+                : (validScenarioIDs.contains(reconnect.scenarioID) ? reconnect.scenarioID : "")
+            appLog(
+                "store update recovery: restoring connection on launch "
+                    + "bundleUpdated=\(reconnect.bundleUpdated) "
+                    + "scenario=\(scenarioID)"
+            )
+            StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
+                wantsConnection: true,
+                cleanQuit: false,
+                activeScenarioID: scenarioID,
+                hostBundleFingerprint: fingerprint,
+                hostPID: getpid(),
+                lastRecoveredFingerprint: nil,
+                lastRecoveryAttemptAt: nil,
+                updatedAt: Date()
+            ))
+            registerAgentIfNeeded()
+            return .reconnect(scenarioID: scenarioID)
+        }
+
+        StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
+            wantsConnection: false,
+            cleanQuit: false,
+            activeScenarioID: nil,
+            hostBundleFingerprint: fingerprint,
+            hostPID: getpid(),
+            lastRecoveredFingerprint: nil,
+            lastRecoveryAttemptAt: nil,
+            updatedAt: Date()
+        ))
+        return nil
+    }
+
+    func noteConnectionWanted(scenarioID: String?) {
+        let fingerprint = currentFingerprint
+        StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
+            wantsConnection: true,
+            cleanQuit: false,
+            activeScenarioID: scenarioID,
+            hostBundleFingerprint: fingerprint,
+            hostPID: getpid(),
+            lastRecoveredFingerprint: nil,
+            lastRecoveryAttemptAt: nil,
+            updatedAt: Date()
+        ))
+        registerAgentIfNeeded()
+    }
+
+    func noteDisconnected() {
+        let fingerprint = currentFingerprint
+        StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
+            wantsConnection: false,
+            cleanQuit: false,
+            activeScenarioID: nil,
+            hostBundleFingerprint: fingerprint,
+            hostPID: getpid(),
+            lastRecoveredFingerprint: nil,
+            lastRecoveryAttemptAt: nil,
+            updatedAt: Date()
+        ))
+    }
+
+    func noteCleanQuit() {
+        let fingerprint = currentFingerprint
+        StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
+            wantsConnection: false,
+            cleanQuit: true,
+            activeScenarioID: nil,
+            hostBundleFingerprint: fingerprint,
+            hostPID: getpid(),
+            lastRecoveredFingerprint: nil,
+            lastRecoveryAttemptAt: nil,
+            updatedAt: Date()
+        ))
+    }
+
+    private func registerAgentIfNeeded() {
+        guard #available(macOS 13.0, *) else { return }
+        let service = SMAppService.agent(plistName: Self.agentPlistName)
+        guard service.status == .notRegistered else { return }
+        do {
+            try service.register()
+            appLog("store update recovery: LaunchAgent registered status=\(service.status.rawValue)")
+        } catch {
+            appLog("store update recovery: LaunchAgent register failed: \(error.localizedDescription)")
+        }
+    }
+    #else
+    func consumeLaunchRecoveryDecision(
+        activeScenarioID _: String,
+        validScenarioIDs _: Set<String>
+    ) -> AppUpdateRelaunchDecision? {
+        nil
+    }
+
+    func noteConnectionWanted(scenarioID _: String?) {}
+    func noteDisconnected() {}
+    func noteCleanQuit() {}
+    #endif
+}
+
+#if XDIAL_STORE
+/// Headless LaunchAgent entrypoint (`XDial --store-update-recovery`).
+///
+/// Runs without initializing `NSApplication`, SwiftUI, or `GoEngine`. When
+/// TestFlight / Mac App Store terminates XDial during a background update, this
+/// agent waits for `appinstalld` and `RBSPreventLaunchLimitation` to clear and
+/// relaunches the updated `XDial.app` silently in the menu bar.
+final class StoreUpdateRecoveryAgent {
+    private let logger = Logger(
+        subsystem: XDialBuildIdentity.applicationIdentifier,
+        category: "store-update-recovery"
+    )
+    private let appBundleURL: URL
+    private let bundleIdentifier: String
+    private let selfPID: Int32
+    private let launchedFingerprint: String?
+    private let workQueue = DispatchQueue(
+        label: "com.xd.xdial.store-update-recovery",
+        qos: .utility
+    )
+    private var recoveryGeneration: UInt64 = 0
+    private var workspaceObserver: NSObjectProtocol?
+
+    static func run() -> Never {
+        let agent = StoreUpdateRecoveryAgent()
+        agent.start()
+        RunLoop.main.run()
+        exit(0)
+    }
+
+    private init() {
+        self.appBundleURL = Bundle.main.bundleURL
+        self.bundleIdentifier = Bundle.main.bundleIdentifier
+            ?? XDialBuildIdentity.applicationIdentifier
+        self.selfPID = getpid()
+        self.launchedFingerprint = StoreBundleFingerprint.compute(bundleURL: Bundle.main.bundleURL)
+    }
+
+    private func start() {
+        logger.info("store update recovery agent started pid=\(self.selfPID)")
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self,
+                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                    as? NSRunningApplication,
+                  app.bundleIdentifier == self.bundleIdentifier,
+                  app.processIdentifier != self.selfPID
+            else {
+                return
+            }
+            self.logger.info("observed host termination pid=\(app.processIdentifier)")
+            self.beginRecoveryLoop(trigger: "host-terminated")
+        }
+
+        // Cover the primary TestFlight / App Store path where launchd restarts
+        // this agent after installcoordinationd killed all processes in the bundle.
+        beginRecoveryLoop(trigger: "agent-start")
+    }
+
+    private func beginRecoveryLoop(trigger: String) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.recoveryGeneration &+= 1
+            let generation = self.recoveryGeneration
+            self.runRecoveryAttempt(
+                generation: generation,
+                trigger: trigger,
+                stepIndex: 0,
+                elapsedSeconds: 0
+            )
+        }
+    }
+
+    private func runRecoveryAttempt(
+        generation: UInt64,
+        trigger: String,
+        stepIndex: Int,
+        elapsedSeconds: TimeInterval
+    ) {
+        dispatchPrecondition(condition: .onQueue(workQueue))
+        guard generation == recoveryGeneration else { return }
+
+        let state = StoreUpdateRecoveryStore.load()
+        let onDiskFingerprint = StoreBundleFingerprint.compute(bundleURL: appBundleURL)
+        let hostRunning = isHostRunning()
+        let now = Date()
+
+        let action = StoreUpdateRecoveryPolicy.evaluateAgent(
+            state: state,
+            onDiskFingerprint: onDiskFingerprint,
+            hostIsRunning: hostRunning,
+            now: now
+        )
+
+        switch action {
+        case .none:
+            return
+
+        case let .relaunchNow(targetFingerprint):
+            attemptOpenHost(
+                state: state,
+                targetFingerprint: targetFingerprint,
+                generation: generation,
+                trigger: trigger,
+                stepIndex: stepIndex,
+                elapsedSeconds: elapsedSeconds
+            )
+
+        case let .waitAndRetry(targetFingerprint):
+            // Give appinstalld a few seconds to swap the bundle on disk before
+            // attempting a same-fingerprint relaunch; if the bundle swaps first,
+            // the next tick enters `.relaunchNow` immediately.
+            if elapsedSeconds >= StoreUpdateRecoveryPolicy.sameFingerprintSettleDelay {
+                attemptOpenHost(
+                    state: state,
+                    targetFingerprint: targetFingerprint,
+                    generation: generation,
+                    trigger: trigger,
+                    stepIndex: stepIndex,
+                    elapsedSeconds: elapsedSeconds
+                )
+            } else {
+                scheduleNextStep(
+                    generation: generation,
+                    trigger: trigger,
+                    stepIndex: stepIndex,
+                    elapsedSeconds: elapsedSeconds
+                )
+            }
+        }
+    }
+
+    private func attemptOpenHost(
+        state: StoreUpdateRecoveryState?,
+        targetFingerprint: String,
+        generation: UInt64,
+        trigger: String,
+        stepIndex: Int,
+        elapsedSeconds: TimeInterval
+    ) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.hides = true
+        configuration.createsNewApplicationInstance = false
+
+        logger.info(
+            "relaunching host app trigger=\(trigger, privacy: .public) step=\(stepIndex)"
+        )
+        NSWorkspace.shared.openApplication(
+            at: appBundleURL,
+            configuration: configuration
+        ) { [weak self] _, error in
+            guard let self else { return }
+            self.workQueue.async {
+                guard generation == self.recoveryGeneration else { return }
+                if let error {
+                    self.logger.notice(
+                        "host relaunch deferred step=\(stepIndex): \(error.localizedDescription, privacy: .public)"
+                    )
+                    self.scheduleNextStep(
+                        generation: generation,
+                        trigger: trigger,
+                        stepIndex: stepIndex,
+                        elapsedSeconds: elapsedSeconds
+                    )
+                    return
+                }
+
+                // Mark this fingerprint as recovered so we never loop if the
+                // relaunched build crashes immediately.
+                if var updated = StoreUpdateRecoveryStore.load() ?? state {
+                    updated.lastRecoveredFingerprint = targetFingerprint
+                    updated.lastRecoveryAttemptAt = Date()
+                    updated.updatedAt = Date()
+                    StoreUpdateRecoveryStore.save(updated)
+                }
+                self.logger.info("host app relaunched successfully")
+
+                // If this agent process is still running an older binary that
+                // survived the bundle swap, exit cleanly so launchd (KeepAlive)
+                // respawns the agent from the updated binary without re-registering.
+                if let launched = self.launchedFingerprint,
+                   launched != targetFingerprint {
+                    self.logger.info("recycling stale recovery agent for updated binary")
+                    self.workQueue.asyncAfter(deadline: .now() + 1) {
+                        exit(0)
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleNextStep(
+        generation: UInt64,
+        trigger: String,
+        stepIndex: Int,
+        elapsedSeconds: TimeInterval
+    ) {
+        let intervals = StoreUpdateRecoveryPolicy.retryIntervalsSeconds
+        guard stepIndex < intervals.count else {
+            logger.notice("recovery window exhausted trigger=\(trigger, privacy: .public)")
+            return
+        }
+        let delay = intervals[stepIndex]
+        workQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.runRecoveryAttempt(
+                generation: generation,
+                trigger: trigger,
+                stepIndex: stepIndex + 1,
+                elapsedSeconds: elapsedSeconds + delay
+            )
+        }
+    }
+
+    private func isHostRunning() -> Bool {
+        NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleIdentifier)
+            .contains { app in
+                app.processIdentifier != selfPID && !app.isTerminated
+            }
+    }
+}
+#endif

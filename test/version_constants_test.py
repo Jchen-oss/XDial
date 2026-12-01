@@ -335,6 +335,15 @@ PINS = [
                  r"ImportWarnings: profile\.ImportWarnings, SchemaVersion: (\d+),"),
         ],
     },
+    {
+        "name": "macOS 商店版更新恢复状态 schemaVersion",
+        "value": "1",
+        "shared": "宿主 App 与更新恢复 LaunchAgent 经共享 App Group 读写；TestFlight/App Store 更新前后版本不同",
+        "sites": [
+            site("Swift", "macos/Shared/StoreUpdateRecovery.swift",
+                 r"struct StoreUpdateRecoveryState: Codable, Equatable, Sendable \{\s*static let currentSchemaVersion = (\d+)"),
+        ],
+    },
 ]
 
 

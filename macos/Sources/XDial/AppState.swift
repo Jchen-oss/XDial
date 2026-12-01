@@ -241,7 +241,21 @@ final class AppState: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
     private var sessionActiveObserver: NSObjectProtocol?
-    private var connectionDesired = ConnectionDesiredState()
+    private var connectionDesired = ConnectionDesiredState() {
+        didSet {
+            guard connectionDesired.value != oldValue.value else { return }
+            switch connectionDesired.value {
+            case .unresolved:
+                break
+            case let .connected(scenarioID, _):
+                StoreUpdateRecoveryCoordinator.shared.noteConnectionWanted(
+                    scenarioID: scenarioID
+                )
+            case .disconnected:
+                StoreUpdateRecoveryCoordinator.shared.noteDisconnected()
+            }
+        }
+    }
     private var wakeReconnectGeneration = 0
     private var wakeStatusSyncGeneration = 0
     private var wakeReconnectTask: Task<Void, Never>?
@@ -821,6 +835,9 @@ final class AppState: ObservableObject {
             AppUpdateRelaunchIntentStore.loadDecision(
                 bundleInfo: Bundle.main.infoDictionary ?? [:],
                 activeScenarioID: profile.activeScenarioID
+            ) ?? StoreUpdateRecoveryCoordinator.shared.consumeLaunchRecoveryDecision(
+                activeScenarioID: profile.activeScenarioID,
+                validScenarioIDs: Set(profile.scenarios.map(\.id))
             )
         // 启动时只读取授权状态。位置授权弹窗必须由安装窗口或设置页中
         // 可见、前台的用户动作触发，不能在菜单栏进程初始化时裸请求。
