@@ -15,7 +15,7 @@ enum ConnectionTimeline {
     static let fileName = "connection-timeline.json"
 
     enum StartOrigin: String {
-        case user, appIntent, autoRetry, configurationChange, scenarioChange, system, launch
+        case user, appIntent, autoRetry, configurationChange, scenarioChange, system, launch, updateRecovery
     }
 
     enum Source: String, Codable, Sendable {
@@ -481,6 +481,7 @@ enum ConnectionTimelineReport {
         case .scenarioChange: origin = isChinese ? "切换场景后重连" : "Reconnect after scenario change"
         case .system: origin = isChinese ? "系统启动" : "System start"
         case .launch: origin = isChinese ? "打开 App 时自动连接" : "Connect on open"
+        case .updateRecovery: origin = isChinese ? "应用更新后自动恢复" : "Reconnect after app update"
         case nil: origin = isChinese ? "来源未知" : "Unknown origin"
         }
         lines.append((isChinese ? "本次启动" : "Latest start") + " · \(time(latest.startedAt)) · \(origin)")

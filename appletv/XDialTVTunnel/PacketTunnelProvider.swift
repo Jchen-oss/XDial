@@ -421,6 +421,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             return
                         }
                         guard self.completeAttempt(generation) else { return }
+                        AppUpdateRecoveryMarker.clear(defaults: UserDefaults(suiteName: Self.appGroupID))
                         self.recordDiagnostic("engine_started")
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: remoteIPv4)
@@ -429,7 +430,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                log: self.log, type: .info)
                     }) else { return }
                 } catch {
-                    self.failAttempt(generation, error: error, diagnosticStage: "engine_failed")
+                    let nsError = error as NSError
+                    let stage = (nsError.domain == Self.subsystem && nsError.code == 6)
+                        ? "tunnel_dns_missing"
+                        : "engine_failed"
+                    self.failAttempt(generation, error: error, diagnosticStage: stage)
                     os_log("startTunnel: engine start failed",
                            log: self.log, type: .error)
                 }
@@ -487,6 +492,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     do {
                         try self.startEngine(engine, bundle: bundle, dialAddress: "")
                         guard self.completeAttempt(generation) else { return }
+                        AppUpdateRecoveryMarker.clear(defaults: UserDefaults(suiteName: Self.appGroupID))
                         self.recordDiagnostic("engine_started")
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: "127.0.0.1")
@@ -553,6 +559,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 self?.clearRunningScenario()
                 #endif
                 self?.recordTimeline("stop_reason", detail: Self.stopDetail(reason))
+                if reason == .appUpdate, wasRunning {
+                    AppUpdateRecoveryMarker.recordInterrupted(
+                        defaults: UserDefaults(suiteName: Self.appGroupID)
+                    )
+                    self?.recordTimeline("app_update_recovery_marked")
+                }
                 self?.recordDiagnostic("stopping")
                 os_log("stopTunnel: reason=%d", log: self?.log ?? .default,
                        type: .info, reason.rawValue)

@@ -580,6 +580,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Quitting always succeeds. An installation stops at a recoverable point
         // and a network transaction drains, each within a bounded wait.
+        StoreUpdateRecoveryCoordinator.shared.noteCleanQuit()
         let installation = InstallationCoordinator.shared
         let engine = GoEngine.shared
         guard installation.isInstalling || Self.requiresTerminationDrain(engine) else {

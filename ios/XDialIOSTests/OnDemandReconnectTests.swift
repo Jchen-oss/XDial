@@ -212,4 +212,57 @@ final class OnDemandReconnectTests: XCTestCase {
         XCTAssertEqual(rules.count, 1)
         XCTAssertEqual(connect.interfaceTypeMatch, .any)
     }
+
+    func testPostUpdateTransitionFailuresKeepSecureEnvelopeIntact() {
+        for stage in [
+            "network_settings_failed",
+            "dns_settings_failed",
+            "tun_unavailable",
+            "engine_create_failed",
+            "engine_disconnected",
+            "tunnel_dns_missing",
+        ] {
+            XCTAssertFalse(
+                OnDemandStartEnvelopeFailurePolicy.shouldClear(
+                    startedFromSecureEnvelope: true,
+                    startupStage: stage
+                ),
+                "stage \(stage) must not wipe the On-Demand start envelope"
+            )
+        }
+    }
+
+    func testTransientKeychainUnavailabilityDoesNotSuspendOnDemand() {
+        XCTAssertFalse(SystemOnDemandReconnectPolicy.shouldSuspendActiveProfile(
+            systemOnDemandActive: true,
+            userEnabled: true,
+            hasStartEnvelope: false,
+            envelopeUnavailable: true
+        ))
+        XCTAssertTrue(SystemOnDemandReconnectPolicy.shouldSuspendActiveProfile(
+            systemOnDemandActive: true,
+            userEnabled: false,
+            hasStartEnvelope: false,
+            envelopeUnavailable: true
+        ))
+    }
+
+    func testAppUpdateRecoveryMarkerLifecycle() {
+        let suiteName = "xdial.tests.app-update-marker.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(AppUpdateRecoveryMarker.isPending(defaults: defaults, now: now))
+
+        AppUpdateRecoveryMarker.recordInterrupted(defaults: defaults, now: now)
+        XCTAssertTrue(AppUpdateRecoveryMarker.isPending(defaults: defaults, now: now.addingTimeInterval(60)))
+        XCTAssertFalse(AppUpdateRecoveryMarker.isPending(
+            defaults: defaults,
+            now: now.addingTimeInterval(AppUpdateRecoveryMarker.defaultMaxAge + 10)
+        ))
+
+        AppUpdateRecoveryMarker.clear(defaults: defaults)
+        XCTAssertFalse(AppUpdateRecoveryMarker.isPending(defaults: defaults, now: now))
+    }
 }

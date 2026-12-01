@@ -286,6 +286,10 @@ protocol TunnelManaging: AnyObject {
     func connectionTimelineSnapshot() async -> ConnectionTimeline.File?
     /// Records a user action (for example an explicit disconnect) on the current session.
     func recordUserAction(_ action: String)
+    /// True when the extension recorded a `.appUpdate` stop while running and
+    /// no subsequent connection or explicit disconnect has cleared it yet.
+    var hasPendingAppUpdateRecovery: Bool { get }
+    func clearPendingAppUpdateRecovery()
 
     #if os(iOS)
     /// 为可能被选中的场景生成启动包，连同判断规则写进场景目录；返回目录修订号。
@@ -324,6 +328,8 @@ extension TunnelManaging {
     var systemOnDemandStatePublisher: AnyPublisher<SystemOnDemandState, Never> {
         Just(systemOnDemandState).eraseToAnyPublisher()
     }
+    var hasPendingAppUpdateRecovery: Bool { false }
+    func clearPendingAppUpdateRecovery() {}
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {}
     func recheckDataPath() {}
@@ -1401,16 +1407,46 @@ final class AppState: ObservableObject {
 
     /// 打开 XDial 后自动连接一次。首页在 App 回到前台、读完系统里的连接状态并按网络选好场景后调用。
     /// 已连接、正在连接、配置或账号不完整时不发起；不重试，失败交给已有的掉线重连规则（它不重试首次连接失败）。
+    /// Rechecks a deferred post-update recovery when the system tunnel returns to an idle state.
+    @MainActor
+    func retryPendingAppUpdateRecoveryIfNeeded() async {
+        guard tunnelManager?.hasPendingAppUpdateRecovery == true,
+              dataUseNoticeAccepted,
+              engine.status != "connecting",
+              engine.status != "disconnecting"
+        else { return }
+        _ = await connectAfterOpeningIfWanted()
+    }
+
     @discardableResult
     func connectAfterOpeningIfWanted(while contextIsCurrent: () -> Bool = { true }) async -> Bool {
+        let wantsUpdateRecovery = tunnelManager?.hasPendingAppUpdateRecovery == true
         // 还没确认数据使用说明：这次启动的连接留到确认之后。
-        guard openConnectPending, dataUseNoticeAccepted else { return false }
+        guard openConnectPending || wantsUpdateRecovery, dataUseNoticeAccepted else { return false }
         await refreshTunnelProfileStatusAndWait()
         // 等待期间用户可能已经点了连接或断开，那就以用户为准。
-        guard openConnectPending, !Task.isCancelled, contextIsCurrent() else { return false }
+        let pendingUpdateRecovery = tunnelManager?.hasPendingAppUpdateRecovery == true
+        guard openConnectPending || pendingUpdateRecovery, !Task.isCancelled, contextIsCurrent() else { return false }
         // A system cold start can fail before reaching connected. Let the next idle
         // transition finish this launch decision without racing the system start.
         guard engine.status != "connecting", engine.status != "disconnecting" else { return false }
+        if engine.status == "connected" || engine.status == "action-required" || engine.status == "reconnecting" {
+            openConnectPending = false
+            tunnelManager?.clearPendingAppUpdateRecovery()
+            return false
+        }
+        if pendingUpdateRecovery {
+            openConnectPending = false
+            tunnelManager?.clearPendingAppUpdateRecovery()
+            guard !persistenceRequiresRecovery, canConnect else {
+                appLog("post-update recovery skipped: status=\(engine.status) configured=\(isConnectionConfigured) "
+                       + "recovery=\(persistenceRequiresRecovery)")
+                return false
+            }
+            appLog("post-update recovery started")
+            connect(origin: .updateRecovery)
+            return true
+        }
         openConnectPending = false
         guard tunnelManager?.systemOnDemandActive != true else { return false }
         guard AutomaticConnectionPolicy.shouldConnectOnLaunch(
@@ -1430,7 +1466,10 @@ final class AppState: ObservableObject {
     }
 
     func connect(origin: ConnectionTimeline.StartOrigin = .user) {
-        if origin != .launch { openConnectPending = false }
+        if origin != .launch && origin != .updateRecovery {
+            openConnectPending = false
+            tunnelManager?.clearPendingAppUpdateRecovery()
+        }
         guard dataUseNoticeAccepted else {
             engine.lastError = tr(
                 "请先阅读并确认数据使用说明，再连接。",
@@ -1514,6 +1553,7 @@ final class AppState: ObservableObject {
 
     func disconnect() {
         openConnectPending = false
+        tunnelManager?.clearPendingAppUpdateRecovery()
         if !persistenceRequiresRecovery { engine.lastError = nil }
         disconnectRequested = engine.status != "disconnected"
         autoReconnectTask?.cancel()

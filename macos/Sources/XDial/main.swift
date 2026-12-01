@@ -1,5 +1,11 @@
 import AppKit
 
+#if XDIAL_STORE
+if CommandLine.arguments.contains(StoreUpdateRecoveryCoordinator.agentArgument) {
+    StoreUpdateRecoveryAgent.run()
+}
+#endif
+
 #if DEBUG
 if CommandLine.arguments.contains("--check-scenario-layout") {
     MainActor.assumeIsolated { SettingsLayoutPreview.checkScenarioLayout() }
