@@ -29,7 +29,5 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).TransparentProxyProvider</string>
 	</dict>
-	<key>XDialSharedKeychainAccessGroup</key>
-	<string>$(XDIAL_SHARED_KEYCHAIN_GROUP)</string>
 </dict>
 </plist>
