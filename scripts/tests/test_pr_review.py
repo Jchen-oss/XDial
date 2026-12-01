@@ -5,10 +5,12 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from unittest import TestCase, main as unittest_main, mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1069,6 +1071,64 @@ class WatchDispatcherTests(TestCase):
         self.assertIn("refusing to run with stale rules", str(ctx.exception))
         self.assertEqual(len(calls), 3)
         self.assertTrue(all("fetch" in cmd for cmd in calls))
+        self.assertTrue(all("+refs/heads/main:refs/remotes/origin/main" in cmd for cmd in calls))
+
+    def test_sync_ops_checkout_updates_origin_main_ref_and_head(self):
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test Bot",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test Bot",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def run_git(cwd: Path, *args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=True,
+                env={**os.environ, **git_env},
+            )
+            return proc.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote.git"
+            seed = root / "seed"
+            ops = root / "ops"
+            remote.mkdir()
+            seed.mkdir()
+
+            run_git(remote, "init", "--bare", "-b", "main")
+            run_git(seed, "init", "-b", "main")
+            run_git(seed, "remote", "add", "origin", str(remote))
+
+            (seed / "rule.txt").write_text("v1\n", encoding="utf-8")
+            run_git(seed, "add", "rule.txt")
+            run_git(seed, "commit", "-m", "v1")
+            commit_v1 = run_git(seed, "rev-parse", "HEAD")
+            run_git(seed, "push", "-q", "origin", "main")
+
+            run_git(root, "clone", "-q", str(remote), str(ops))
+            run_git(ops, "checkout", "-q", "--detach", "refs/remotes/origin/main")
+            # Remove default fetch refspec so plain `git fetch origin main` only updates FETCH_HEAD.
+            run_git(ops, "config", "--unset-all", "remote.origin.fetch")
+
+            (seed / "rule.txt").write_text("v2\n", encoding="utf-8")
+            run_git(seed, "add", "rule.txt")
+            run_git(seed, "commit", "-m", "v2")
+            commit_v2 = run_git(seed, "rev-parse", "HEAD")
+            run_git(seed, "push", "-q", "origin", "main")
+
+            self.assertEqual(run_git(ops, "rev-parse", "refs/remotes/origin/main"), commit_v1)
+            self.assertEqual(run_git(ops, "rev-parse", "HEAD"), commit_v1)
+
+            watch.sync_ops_checkout(ops)
+
+            self.assertEqual(run_git(ops, "rev-parse", "refs/remotes/origin/main"), commit_v2)
+            self.assertEqual(run_git(ops, "rev-parse", "HEAD"), commit_v2)
+            self.assertEqual((ops / "rule.txt").read_text(encoding="utf-8"), "v2\n")
 
     def test_dispatch_prompt_includes_size_and_decision_briefing_requirements(self):
         item = scan.evaluate_pr(_make_pr(number=65), now=NOW)
