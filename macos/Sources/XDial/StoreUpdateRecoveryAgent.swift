@@ -119,15 +119,58 @@ final class StoreUpdateRecoveryCoordinator {
         ))
     }
 
+    private static func registrationStatus(
+        from status: SMAppService.Status
+    ) -> StoreUpdateRecoveryPolicy.LaunchAgentRegistrationStatus {
+        switch status {
+        case .notRegistered:
+            return .notRegistered
+        case .enabled:
+            return .enabled
+        case .requiresApproval:
+            return .requiresApproval
+        case .notFound:
+            return .notFound
+        @unknown default:
+            return .unknown
+        }
+    }
+
     private func registerAgentIfNeeded() {
         guard #available(macOS 13.0, *) else { return }
         let service = SMAppService.agent(plistName: Self.agentPlistName)
-        guard service.status == .notRegistered else { return }
+        let statusBefore = service.status
+        guard StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(
+            status: Self.registrationStatus(from: statusBefore)
+        ) else {
+            return
+        }
         do {
             try service.register()
-            appLog("store update recovery: LaunchAgent registered status=\(service.status.rawValue)")
+            appLog(
+                "store update recovery: LaunchAgent registered "
+                    + "statusBefore=\(statusBefore.rawValue) "
+                    + "statusAfter=\(service.status.rawValue)"
+            )
         } catch {
-            appLog("store update recovery: LaunchAgent register failed: \(error.localizedDescription)")
+            let statusAfter = service.status
+            if ServiceManagementErrorDiagnostics.matches(
+                error, domain: SMAppServiceErrorDomain, code: kSMErrorAlreadyRegistered
+            ) {
+                appLog(
+                    "store update recovery: LaunchAgent already registered "
+                        + "statusBefore=\(statusBefore.rawValue) "
+                        + "statusAfter=\(statusAfter.rawValue)"
+                )
+                return
+            }
+            appLog(
+                "store update recovery: LaunchAgent register failed "
+                    + "statusBefore=\(statusBefore.rawValue) "
+                    + "statusAfter=\(statusAfter.rawValue) "
+                    + "\(ServiceManagementErrorDiagnostics.summary(error)) "
+                    + "description=\(error.localizedDescription)"
+            )
         }
     }
     #else
