@@ -3285,6 +3285,18 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     }
 
     private func publishReport(_ report: ConnectionReport) {
+#if XDIAL_STORE
+        if report.state == .committed,
+           let profileJSON = requestedProfileJSON {
+            _ = MacOnDemandStartEnvelopeStore.save(
+                MacOnDemandStartEnvelope(
+                    scenarioID: report.scenario.id,
+                    profileJSON: profileJSON,
+                    ingress: report.ingress
+                )
+            )
+        }
+#endif
         reportHandler?(report)
         if automaticReconnectInProgress,
            let manager,

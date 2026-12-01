@@ -111,6 +111,12 @@ enum MacOnDemandStartEnvelopeStore {
         }
         var query = baseQuery(accessGroup: accessGroup)
         SecItemDelete(query as CFDictionary)
+        SecItemDelete(
+            baseQuery(
+                accessGroup: accessGroup,
+                account: revocationAccount
+            ) as CFDictionary
+        )
         query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] =
             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
