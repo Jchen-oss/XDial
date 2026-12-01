@@ -119,6 +119,32 @@ enum StoreUpdateRecoveryPolicy {
         let bundleUpdated: Bool
     }
 
+    /// Mirrors `SMAppService.Status` without linking `ServiceManagement` into
+    /// shared/extension targets.
+    enum LaunchAgentRegistrationStatus: Equatable {
+        case notRegistered
+        case enabled
+        case requiresApproval
+        case notFound
+        case unknown
+    }
+
+    /// Returns true when the recovery LaunchAgent should call `register()`.
+    ///
+    /// On macOS, a bundled `SMAppService.agent` that has never been registered
+    /// with `backgroundtaskmanagementd` reports `.notFound` (`BTMErrorDomain -95`)
+    /// rather than `.notRegistered`. Both states require initial registration.
+    static func shouldRegisterLaunchAgent(
+        status: LaunchAgentRegistrationStatus
+    ) -> Bool {
+        switch status {
+        case .notRegistered, .notFound:
+            return true
+        case .enabled, .requiresApproval, .unknown:
+            return false
+        }
+    }
+
     static let sameFingerprintRetryCooldown: TimeInterval = 300
     static let retryIntervalsSeconds: [TimeInterval] = [1, 2, 3, 5, 5, 8, 8, 10, 12, 15, 20]
     static let sameFingerprintSettleDelay: TimeInterval = 6

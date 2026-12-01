@@ -313,4 +313,22 @@ final class StoreUpdateRecoveryTests: XCTestCase {
         StoreUpdateRecoveryStore.clear(at: fileURL)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
+
+    func testLaunchAgentRegistrationPolicyRegistersNotRegisteredAndNotFound() {
+        XCTAssertTrue(
+            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .notRegistered)
+        )
+        XCTAssertTrue(
+            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .notFound)
+        )
+        XCTAssertFalse(
+            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .enabled)
+        )
+        XCTAssertFalse(
+            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .requiresApproval)
+        )
+        XCTAssertFalse(
+            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .unknown)
+        )
+    }
 }
