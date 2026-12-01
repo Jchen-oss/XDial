@@ -15,6 +15,8 @@ final class StoreUpdateRecoveryCoordinator {
     static let agentPlistName = "com.xd.xdial.ios.update-recovery.plist"
     static let agentArgument = "--store-update-recovery"
 
+    private var preserveRecoveryAttemptMetadata = false
+
     private init() {}
 
     #if XDIAL_STORE
@@ -37,6 +39,7 @@ final class StoreUpdateRecoveryCoordinator {
             let scenarioID = !activeScenarioID.isEmpty
                 ? activeScenarioID
                 : (validScenarioIDs.contains(reconnect.scenarioID) ? reconnect.scenarioID : "")
+            preserveRecoveryAttemptMetadata = true
             appLog(
                 "store update recovery: restoring connection on launch "
                     + "bundleUpdated=\(reconnect.bundleUpdated) "
@@ -48,8 +51,8 @@ final class StoreUpdateRecoveryCoordinator {
                 activeScenarioID: scenarioID,
                 hostBundleFingerprint: fingerprint,
                 hostPID: getpid(),
-                lastRecoveredFingerprint: nil,
-                lastRecoveryAttemptAt: nil,
+                lastRecoveredFingerprint: previous?.lastRecoveredFingerprint,
+                lastRecoveryAttemptAt: previous?.lastRecoveryAttemptAt,
                 updatedAt: Date()
             ))
             registerAgentIfNeeded()
@@ -71,14 +74,18 @@ final class StoreUpdateRecoveryCoordinator {
 
     func noteConnectionWanted(scenarioID: String?) {
         let fingerprint = currentFingerprint
+        let previous = StoreUpdateRecoveryStore.load()
+        let preserve = preserveRecoveryAttemptMetadata
+            && previous?.lastRecoveredFingerprint == fingerprint
+        preserveRecoveryAttemptMetadata = false
         StoreUpdateRecoveryStore.save(StoreUpdateRecoveryState(
             wantsConnection: true,
             cleanQuit: false,
             activeScenarioID: scenarioID,
             hostBundleFingerprint: fingerprint,
             hostPID: getpid(),
-            lastRecoveredFingerprint: nil,
-            lastRecoveryAttemptAt: nil,
+            lastRecoveredFingerprint: preserve ? previous?.lastRecoveredFingerprint : nil,
+            lastRecoveryAttemptAt: preserve ? previous?.lastRecoveryAttemptAt : nil,
             updatedAt: Date()
         ))
         registerAgentIfNeeded()
