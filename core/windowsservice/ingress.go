@@ -41,8 +41,9 @@ type SystemIngress interface {
 	AbortSwitch(candidate IngressCandidate)
 }
 
-// UnavailableIngress is the production Windows ingress until a separate driver
-// transaction exists. Every method refuses without touching the network.
+// UnavailableIngress refuses every operation without touching the network.
+// Production Windows uses WFPIngress with AbsentCallout. This type remains for
+// tests that need a scope of none.
 type UnavailableIngress struct{}
 
 func (UnavailableIngress) Scope() string { return "none" }
