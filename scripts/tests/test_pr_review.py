@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
@@ -8,8 +9,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import unittest
-from unittest import mock
+from unittest import TestCase, main as unittest_main, mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PR_REVIEW_DIR = ROOT / "scripts/pr-review"
@@ -182,6 +182,8 @@ def _make_pr(
         "baseRef": {"target": {"oid": base_branch_head_oid}},
         "headRefName": "fix/sample",
         "headRefOid": head_sha,
+        "additions": 42,
+        "deletions": 7,
         "changedFiles": 2,
         "authorAssociation": author_association,
         "isCrossRepository": from_fork,
@@ -246,7 +248,7 @@ def _review(
     }
 
 
-class ReviewMarkerContractTests(unittest.TestCase):
+class ReviewMarkerContractTests(TestCase):
     def test_accepts_only_reviewer_submitted_last_line_matching_head_and_base(self):
         marker_line = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
         reviews = [
@@ -270,7 +272,7 @@ class ReviewMarkerContractTests(unittest.TestCase):
         self.assertEqual(parsed.review_state, "APPROVED")
 
 
-class ForkCISafetyTests(unittest.TestCase):
+class ForkCISafetyTests(TestCase):
     def test_blocks_sensitive_paths_including_case_variants_even_for_org_members(self):
         for bad_path in (
             ".github/workflows/ci.yml",
@@ -350,7 +352,7 @@ class ForkCISafetyTests(unittest.TestCase):
         self.assertEqual(reasons, [])
 
 
-class StateMachineAndMergeGateTests(unittest.TestCase):
+class StateMachineAndMergeGateTests(TestCase):
     def test_fork_bug_pr_uses_narrow_admin_codeql_exception_only_when_all_rules_verified(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
         rules = _xdial_main_rules()
@@ -440,32 +442,38 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         self.assertFalse(ev_req_check["merge_eligibility"]["eligible"])
         self.assertTrue(any("Extra Security Gate" in b for b in ev_req_check["merge_eligibility"]["blockers"]))
 
-        # 5. Strict required status checks with stale base -> fail closed
-        stale_base_pr = _make_pr(
-            from_fork=True,
-            merge_state_status="BLOCKED",
-            base_ref_oid="d" * 40,
-            base_branch_head_oid=BASE_SHA,
-            checks=_all_ci_checks(include_codeql=False),
-            reviews=[_review(state="APPROVED", body=marker)],
+        # 5. Strict required status checks must prove base ancestry (behind_by == 0), not equal baseRefOid
+        strict_rules = _xdial_main_rules(
+            extra_rules=[
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "strict_required_status_checks_policy": True,
+                        "required_status_checks": [{"context": "Go (lint + vet + test)"}],
+                    },
+                }
+            ]
         )
-        ev_strict = scan.evaluate_pr(
-            stale_base_pr,
-            branch_rules=_xdial_main_rules(
-                extra_rules=[
-                    {
-                        "type": "required_status_checks",
-                        "parameters": {
-                            "strict_required_status_checks_policy": True,
-                            "required_status_checks": [{"context": "Go (lint + vet + test)"}],
-                        },
-                    }
-                ]
-            ),
+        # Even when baseRefOid == baseRef.target.oid, behind_by=None or behind_by>0 MUST fail closed
+        for behind in (None, 2):
+            ev_strict = scan.evaluate_pr(
+                base_pr,
+                branch_rules=strict_rules,
+                classic_branch_protection=False,
+                base_behind_by=behind,
+                now=NOW,
+            )
+            self.assertFalse(ev_strict["merge_eligibility"]["eligible"], f"expected behind_by={behind} to fail closed")
+        # Only behind_by == 0 proves base tip is an ancestor of head_sha
+        ev_strict_ok = scan.evaluate_pr(
+            base_pr,
+            branch_rules=strict_rules,
             classic_branch_protection=False,
+            base_behind_by=0,
             now=NOW,
         )
-        self.assertFalse(ev_strict["merge_eligibility"]["eligible"])
+        self.assertTrue(ev_strict_ok["merge_eligibility"]["eligible"])
+        self.assertEqual(ev_strict_ok["merge_eligibility"]["merge_mode"], "admin_fork_codeql")
 
         # 6. Extra approval count (1 + 1 unattributed = 2) not met by 1 approval or outside NONE user
         pr_outside_approver = _make_pr(
@@ -884,7 +892,7 @@ def _make_mock_client(num_dispatches: int, session_id: str = "sess-72") -> tuple
     return cindy_script.DuplexClient(reader=reader, writer=writer), writer
 
 
-class WatchDispatcherTests(unittest.TestCase):
+class WatchDispatcherTests(TestCase):
     def test_dedup_and_reuse_session_and_cleanup_closed(self):
         client, writer = _make_mock_client(2)
 
@@ -1062,6 +1070,105 @@ class WatchDispatcherTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all("fetch" in cmd for cmd in calls))
 
+    def test_dispatch_prompt_includes_size_and_decision_briefing_requirements(self):
+        item = scan.evaluate_pr(_make_pr(number=65), now=NOW)
+        prompt = watch.build_dispatch_prompt(item, ROOT)
+        self.assertIn('"additions": 42', prompt)
+        self.assertIn('"deletions": 7', prompt)
+        self.assertIn('"changed_files_count": 2', prompt)
+        self.assertIn("4 段式决策简报", prompt)
+        self.assertIn("公开仓卫生", prompt)
+        self.assertIn("验证盲区", prompt)
+
+
+class CommitBoundSecurityTests(TestCase):
+    def test_fetch_commit_changed_files_binds_to_immutable_compare_and_detects_truncation(self):
+        captured: list[list[str]] = []
+
+        def fake_run_gh(args: list[str], timeout: int = 90) -> str:
+            captured.append(args)
+            return json.dumps(
+                {
+                    "status": "ahead",
+                    "behind_by": 0,
+                    "files": [
+                        {"filename": "docs/old.txt", "previous_filename": "Makefile"},
+                        {"filename": "core/config/generator.go"},
+                    ],
+                }
+            )
+
+        with mock.patch.object(scan, "run_gh", side_effect=fake_run_gh):
+            paths, truncated = scan.fetch_commit_changed_files(
+                "xindong/XDial",
+                base_sha=BASE_SHA,
+                head_sha=SHA_A,
+                expected_count=2,
+            )
+
+        self.assertFalse(truncated)
+        self.assertIn("Makefile", paths)
+        self.assertIn("docs/old.txt", paths)
+        self.assertTrue(any(f"compare/{BASE_SHA}...{SHA_A}" in arg for arg in captured[0]))
+
+        # 300+ files hits GitHub compare cap -> fails closed as truncated
+        big_files = [{"filename": f"file_{i}.go"} for i in range(scan.COMPARE_FILES_LIMIT)]
+        with mock.patch.object(
+            scan,
+            "run_gh",
+            return_value=json.dumps({"status": "ahead", "behind_by": 0, "files": big_files}),
+        ):
+            _, truncated_big = scan.fetch_commit_changed_files(
+                "xindong/XDial",
+                base_sha=BASE_SHA,
+                head_sha=SHA_A,
+            )
+        self.assertTrue(truncated_big)
+
+    def test_fetch_base_behind_by_reports_ancestry_or_fails_closed(self):
+        with mock.patch.object(
+            scan,
+            "run_gh",
+            return_value=json.dumps({"status": "ahead", "behind_by": 0}),
+        ):
+            self.assertEqual(scan.fetch_base_behind_by("xindong/XDial", base_sha=BASE_SHA, head_sha=SHA_A), 0)
+
+        with mock.patch.object(
+            scan,
+            "run_gh",
+            return_value=json.dumps({"status": "diverged", "behind_by": 4}),
+        ):
+            self.assertEqual(scan.fetch_base_behind_by("xindong/XDial", base_sha=BASE_SHA, head_sha=SHA_A), 4)
+
+        with mock.patch.object(scan, "run_gh", side_effect=scan.CommandError("boom")):
+            self.assertIsNone(scan.fetch_base_behind_by("xindong/XDial", base_sha=BASE_SHA, head_sha=SHA_A))
+
+    def test_cmd_approve_fork_ci_aborts_if_pr_head_changes_during_validation(self):
+        pr_v1 = _make_pr(number=88, author="alice", author_association="MEMBER", head_sha=SHA_A)
+        pr_v2 = _make_pr(number=88, author="alice", author_association="MEMBER", head_sha=SHA_B)
+        args = argparse.Namespace(
+            repo="xindong/XDial",
+            config=None,
+            pr_number=88,
+            head_sha=SHA_A,
+            force_dash_approved=False,
+            dry_run=False,
+        )
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", side_effect=[pr_v1, pr_v2]),
+            mock.patch.object(
+                scan,
+                "fetch_commit_changed_files",
+                return_value=(["core/config/generator.go"], False),
+            ),
+            mock.patch.object(scan, "fetch_action_required_runs") as mock_runs,
+        ):
+            with self.assertRaises(scan.CommandError) as ctx:
+                scan.cmd_approve_fork_ci(args)
+        self.assertIn("head changed during validation", str(ctx.exception))
+        mock_runs.assert_not_called()
+
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest_main()

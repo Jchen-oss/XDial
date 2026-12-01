@@ -55,6 +55,7 @@ REQUIRED_CI_JOBS: tuple[str, ...] = (
     "Store package size (tvOS)",
     "Store package size (macOS)",
     "Linux service package size",
+    "Windows (service control plane)",
 )
 
 CODEQL_WORKFLOW_NAMES = frozenset({"CodeQL", "CodeQL - Code Quality"})
@@ -84,6 +85,7 @@ BENIGN_NON_MERGE_RULE_TYPES = frozenset(
 )
 
 MAX_GRAPHQL_PAGES = 50
+COMPARE_FILES_LIMIT = 300
 
 MARKER_RE = re.compile(
     r"^<!--\s*xdial-review\s+"
@@ -151,6 +153,8 @@ baseRefOid
 baseRef { target { oid } }
 headRefName
 headRefOid
+additions
+deletions
 changedFiles
 authorAssociation
 isCrossRepository
@@ -875,6 +879,16 @@ def _collect_eligible_reviewer_states(
     return all_states, head_states
 
 
+def rules_require_strict_status_checks(branch_rules: list[dict[str, Any]] | None) -> bool:
+    if not branch_rules:
+        return False
+    return any(
+        str(rule.get("type") or "") == "required_status_checks"
+        and bool((rule.get("parameters") or {}).get("strict_required_status_checks_policy"))
+        for rule in branch_rules
+    )
+
+
 def verify_admin_fork_codeql_rules(
     *,
     branch_rules: list[dict[str, Any]] | None,
@@ -885,8 +899,7 @@ def verify_admin_fork_codeql_rules(
     review_decision: str | None,
     unresolved_threads: int,
     checks: dict[str, Any],
-    base_ref_oid: str | None = None,
-    base_branch_head_oid: str | None = None,
+    base_behind_by: int | None = None,
     assume_reviewer_approved: bool = False,
     reviewer: str = DEFAULT_REVIEWER,
 ) -> list[str]:
@@ -970,8 +983,11 @@ def verify_admin_fork_codeql_rules(
                 blockers.append(f"pull_request rule requires {req_count} eligible approval(s), found {actual_count}")
         elif rtype == "required_status_checks":
             if params.get("strict_required_status_checks_policy"):
-                if not base_ref_oid or not base_branch_head_oid or base_ref_oid.lower() != base_branch_head_oid.lower():
-                    blockers.append("strict_required_status_checks_policy requires branch up-to-date with base")
+                if base_behind_by != 0:
+                    blockers.append(
+                        f"strict_required_status_checks_policy requires head to include latest base "
+                        f"(behind_by={base_behind_by})"
+                    )
             for item in params.get("required_status_checks") or []:
                 ctx = str(item.get("context") or "").strip()
                 if ctx and ctx not in passed_names:
@@ -1005,8 +1021,7 @@ def compute_merge_eligibility(
     truncated_fields: list[str] | None = None,
     branch_rules: list[dict[str, Any]] | None = None,
     classic_branch_protection: bool | None = None,
-    base_ref_oid: str | None = None,
-    base_branch_head_oid: str | None = None,
+    base_behind_by: int | None = None,
     reviewer: str = DEFAULT_REVIEWER,
 ) -> dict[str, Any]:
     """Determine whether a PR can merge right now and whether narrow fork-CodeQL bypass applies."""
@@ -1072,8 +1087,7 @@ def compute_merge_eligibility(
                         review_decision=review_decision,
                         unresolved_threads=unresolved_threads,
                         checks=checks,
-                        base_ref_oid=base_ref_oid,
-                        base_branch_head_oid=base_branch_head_oid,
+                        base_behind_by=base_behind_by,
                         assume_reviewer_approved=False,
                         reviewer=reviewer,
                     )
@@ -1091,8 +1105,7 @@ def compute_merge_eligibility(
                         review_decision=review_decision,
                         unresolved_threads=unresolved_threads,
                         checks=checks,
-                        base_ref_oid=base_ref_oid,
-                        base_branch_head_oid=base_branch_head_oid,
+                        base_behind_by=base_behind_by,
                         assume_reviewer_approved=True,
                         reviewer=reviewer,
                     )
@@ -1194,6 +1207,7 @@ def evaluate_pr(
     trusted_fork_authors: set[str] | frozenset[str] = frozenset(),
     branch_rules: list[dict[str, Any]] | None = None,
     classic_branch_protection: bool | None = None,
+    base_behind_by: int | None = None,
     reviewer: str = DEFAULT_REVIEWER,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1207,9 +1221,10 @@ def evaluate_pr(
     number = int(pr["number"])
     author = ((pr.get("author") or {}).get("login") or "").strip()
     base_ref = str(pr.get("baseRefName") or "")
-    base_ref_oid = pr.get("baseRefOid")
-    base_branch_head_oid = ((pr.get("baseRef") or {}).get("target") or {}).get("oid")
     head_sha = str(pr.get("headRefOid") or "").lower()
+    additions = int(pr.get("additions") or 0)
+    deletions = int(pr.get("deletions") or 0)
+    changed_files_count = int(pr.get("changedFiles") or 0)
     is_draft = bool(pr.get("isDraft"))
     from_fork = bool(pr.get("isCrossRepository"))
     mergeable = str(pr.get("mergeable") or "UNKNOWN")
@@ -1267,8 +1282,7 @@ def evaluate_pr(
         truncated_fields=truncated_fields,
         branch_rules=branch_rules,
         classic_branch_protection=classic_branch_protection,
-        base_ref_oid=base_ref_oid,
-        base_branch_head_oid=base_branch_head_oid,
+        base_behind_by=base_behind_by,
         reviewer=reviewer,
     )
 
@@ -1431,6 +1445,9 @@ def evaluate_pr(
         "author_association": author_association,
         "base_ref": base_ref,
         "head_sha": head_sha,
+        "additions": additions,
+        "deletions": deletions,
+        "changed_files_count": changed_files_count,
         "is_draft": is_draft,
         "from_fork": from_fork,
         "labels": sorted(labels),
@@ -1663,33 +1680,61 @@ def fetch_action_required_runs(repo: str) -> dict[str, list[dict[str, Any]]]:
     return by_sha
 
 
-def fetch_pr_changed_files(
+def fetch_commit_changed_files(
     repo: str,
-    number: int,
     *,
+    base_sha: str,
+    head_sha: str,
     expected_count: int | None = None,
 ) -> tuple[list[str], bool]:
-    """Fetch changed file paths (including previous_filename on renames) and truncation flag."""
+    """Fetch changed file paths strictly bound to immutable base_sha...head_sha (including previous_filename)."""
+    if not base_sha or not head_sha:
+        return [], True
     raw = run_gh(
         [
             "api",
             "--hostname",
             "github.com",
-            "--paginate",
-            "--slurp",
-            f"repos/{repo}/pulls/{number}/files?per_page=100",
+            f"repos/{repo}/compare/{quote(base_sha, safe='')}...{quote(head_sha, safe='')}",
         ]
     )
-    pages = json.loads(raw)
-    entries: list[dict[str, Any]] = []
-    if isinstance(pages, list):
-        for page in pages:
-            if isinstance(page, list):
-                entries.extend(item for item in page if isinstance(item, dict))
-            elif isinstance(page, dict):
-                entries.append(page)
-    truncated = bool(expected_count is not None and len(entries) < expected_count)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return [], True
+    status = str(parsed.get("status") or "").lower()
+    files = parsed.get("files")
+    if status not in ("ahead", "diverged", "identical") or not isinstance(files, list):
+        return [], True
+    entries = [item for item in files if isinstance(item, dict)]
+    truncated = len(entries) >= COMPARE_FILES_LIMIT or (
+        expected_count is not None and len(entries) < expected_count
+    )
     return extract_changed_paths(entries), truncated
+
+
+def fetch_base_behind_by(repo: str, *, base_sha: str, head_sha: str) -> int | None:
+    """Return commits head_sha is behind base_sha (0 means base_sha is an ancestor of head_sha)."""
+    if not base_sha or not head_sha:
+        return None
+    try:
+        raw = run_gh(
+            [
+                "api",
+                "--hostname",
+                "github.com",
+                f"repos/{repo}/compare/{quote(base_sha, safe='')}...{quote(head_sha, safe='')}",
+            ]
+        )
+        parsed = json.loads(raw)
+    except (CommandError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = str(parsed.get("status") or "").lower()
+    behind_by = parsed.get("behind_by")
+    if status not in ("ahead", "identical", "behind", "diverged") or not isinstance(behind_by, int):
+        return None
+    return behind_by
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -1716,16 +1761,30 @@ def cmd_scan(args: argparse.Namespace) -> int:
         branch_rules, classic_protection = rules_cache.get(base_ref, (None, None))
 
         head_sha = str(pr.get("headRefOid") or "").lower()
+        base_sha = str(
+            pr.get("baseRefOid") or ((pr.get("baseRef") or {}).get("target") or {}).get("oid") or ""
+        ).strip()
+        base_tip = str(((pr.get("baseRef") or {}).get("target") or {}).get("oid") or "").strip()
+
         req_runs = action_req_by_sha.get(head_sha, [])
         changed_files: list[str] = []
         files_truncated = False
         if req_runs:
             expected_files = pr.get("changedFiles")
-            changed_files, files_truncated = fetch_pr_changed_files(
-                args.repo,
-                int(pr["number"]),
-                expected_count=int(expected_files) if isinstance(expected_files, int) else None,
-            )
+            try:
+                changed_files, files_truncated = fetch_commit_changed_files(
+                    args.repo,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    expected_count=int(expected_files) if isinstance(expected_files, int) else None,
+                )
+            except (CommandError, json.JSONDecodeError):
+                changed_files, files_truncated = [], True
+
+        base_behind_by: int | None = None
+        if rules_require_strict_status_checks(branch_rules) and base_tip and head_sha:
+            base_behind_by = fetch_base_behind_by(args.repo, base_sha=base_tip, head_sha=head_sha)
+
         evaluated.append(
             evaluate_pr(
                 pr,
@@ -1735,6 +1794,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 trusted_fork_authors=trusted_fork_authors,
                 branch_rules=branch_rules,
                 classic_branch_protection=classic_protection,
+                base_behind_by=base_behind_by,
                 reviewer=reviewer,
             )
         )
@@ -1810,10 +1870,14 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
     if str(pr.get("state") or "").upper() != "OPEN" or pr.get("isDraft"):
         raise CommandError(f"PR #{args.pr_number} is closed or draft; refusing CI approval")
 
+    base_sha = str(
+        pr.get("baseRefOid") or ((pr.get("baseRef") or {}).get("target") or {}).get("oid") or ""
+    ).strip()
     expected_files = pr.get("changedFiles")
-    changed_files, files_truncated = fetch_pr_changed_files(
+    changed_files, files_truncated = fetch_commit_changed_files(
         args.repo,
-        args.pr_number,
+        base_sha=base_sha,
+        head_sha=live_sha,
         expected_count=int(expected_files) if isinstance(expected_files, int) else None,
     )
     author = ((pr.get("author") or {}).get("login") or "").strip()
@@ -1829,10 +1893,21 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
             f"refusing automatic fork CI approval for PR #{args.pr_number}: {'; '.join(reasons)}"
         )
 
+    # Re-verify PR head/state right before approving workflow runs to close TOCTOU window.
+    pr_recheck = fetch_single_pr(args.repo, args.pr_number)
+    recheck_sha = str(pr_recheck.get("headRefOid") or "").lower()
+    if recheck_sha != live_sha:
+        raise CommandError(
+            f"PR #{args.pr_number} head changed during validation: validated {live_sha}, live is {recheck_sha}"
+        )
+    if str(pr_recheck.get("state") or "").upper() != "OPEN" or pr_recheck.get("isDraft"):
+        raise CommandError(f"PR #{args.pr_number} became closed or draft during validation; refusing CI approval")
+
     runs = [
         r
         for r in fetch_action_required_runs(args.repo).get(live_sha, [])
         if str(r.get("name") or "") != "Claude PR Review"
+        and str(r.get("head_sha") or "").lower() == live_sha
     ]
     approved_ids: list[int] = []
     for run in runs:
@@ -1879,10 +1954,16 @@ def cmd_merge(args: argparse.Namespace) -> int:
         fetch_branch_rules_state(args.repo, base_ref) if base_ref else (None, None)
     )
 
+    base_tip = str(((pr.get("baseRef") or {}).get("target") or {}).get("oid") or "").strip()
+    base_behind_by: int | None = None
+    if rules_require_strict_status_checks(branch_rules) and base_tip and live_sha:
+        base_behind_by = fetch_base_behind_by(args.repo, base_sha=base_tip, head_sha=live_sha)
+
     evaluated = evaluate_pr(
         pr,
         branch_rules=branch_rules,
         classic_branch_protection=classic_protection,
+        base_behind_by=base_behind_by,
         reviewer=reviewer,
     )
     elig = evaluated["merge_eligibility"]
