@@ -10,46 +10,84 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// keyDescription matches the macOS keychain service and account so a later
-// key import can name the same secret. The key itself stays in the kernel.
+// keyDescription is the session cache name. The durable copy lives in the
+// user secret service, under the same schema and account as the macOS keychain.
 const keyDescription = "com.xd.xdial.configuration:profile-library-key-v1"
 
-// ownerKeyPerm lets this user read and write the key and gives the possessor
-// the usual keyring rights. Group and other have none.
+// ownerKeyPerm lets this user read and write the cached key. Group and other have none.
 const ownerKeyPerm = uint32(0x3f3f0000)
 
-// Keyring stores the library key in the calling user's persistent keyring.
+// Keyring stores the library key in the user secret service. The kernel
+// keyring is only a cache for the current boot; it is not the sole copy.
 type Keyring struct{}
 
 func (Keyring) LoadKey(create bool) ([]byte, error) {
+	key, err := loadDurableKey()
+	switch {
+	case err == nil:
+		cacheKey(key)
+		return key, nil
+	case errors.Is(err, errSecretMissing):
+		if !create {
+			if cached, cerr := loadCachedKey(); cerr == nil {
+				if stored, serr := storeDurableKey(cached); serr == nil {
+					return stored, nil
+				}
+			}
+			return nil, ErrUnreadable
+		}
+		if cached, cerr := loadCachedKey(); cerr == nil {
+			if stored, serr := storeDurableKey(cached); serr == nil {
+				return stored, nil
+			}
+		}
+		fresh := make([]byte, 32)
+		if _, rerr := rand.Read(fresh); rerr != nil {
+			return nil, rerr
+		}
+		stored, serr := storeDurableKey(fresh)
+		if serr != nil {
+			return nil, ErrUnreadable
+		}
+		cacheKey(stored)
+		return stored, nil
+	default:
+		if !create {
+			if cached, cerr := loadCachedKey(); cerr == nil {
+				return cached, nil
+			}
+		}
+		return nil, ErrUnreadable
+	}
+}
+
+func cacheKey(key []byte) {
+	if len(key) != 32 {
+		return
+	}
 	ring, err := unix.KeyctlInt(unix.KEYCTL_GET_PERSISTENT, os.Getuid(), unix.KEY_SPEC_PROCESS_KEYRING, 0, 0)
 	if err != nil {
-		return nil, ErrUnreadable
+		return
+	}
+	id, err := unix.KeyctlSearch(ring, "user", keyDescription, ring)
+	if err == nil {
+		_, _ = unix.KeyctlBuffer(unix.KEYCTL_UPDATE, id, key, 0)
+		return
+	}
+	id, err = unix.AddKey("user", keyDescription, key, ring)
+	if err == nil {
+		_ = unix.KeyctlSetperm(id, ownerKeyPerm)
+	}
+}
+
+func loadCachedKey() ([]byte, error) {
+	ring, err := unix.KeyctlInt(unix.KEYCTL_GET_PERSISTENT, os.Getuid(), unix.KEY_SPEC_PROCESS_KEYRING, 0, 0)
+	if err != nil {
+		return nil, err
 	}
 	id, err := unix.KeyctlSearch(ring, "user", keyDescription, ring)
 	if err != nil {
-		if !create || !notFound(err) {
-			return nil, ErrUnreadable
-		}
-		fresh := make([]byte, 32)
-		if _, err = rand.Read(fresh); err != nil {
-			return nil, err
-		}
-		id, err = unix.AddKey("user", keyDescription, fresh, ring)
-		if err != nil {
-			if !errors.Is(err, unix.EEXIST) {
-				return nil, ErrUnreadable
-			}
-			id, err = unix.KeyctlSearch(ring, "user", keyDescription, ring)
-			if err != nil {
-				return nil, ErrUnreadable
-			}
-			return readKey(id)
-		}
-		if err = unix.KeyctlSetperm(id, ownerKeyPerm); err != nil {
-			return nil, ErrUnreadable
-		}
-		return append([]byte(nil), fresh...), nil
+		return nil, err
 	}
 	return readKey(id)
 }
@@ -61,8 +99,4 @@ func readKey(id int) ([]byte, error) {
 		return nil, ErrUnreadable
 	}
 	return buf, nil
-}
-
-func notFound(err error) bool {
-	return errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.ENOENT)
 }

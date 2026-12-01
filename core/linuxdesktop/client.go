@@ -49,18 +49,19 @@ func (c ServiceClient) Status(ctx context.Context) (serviceStatus, error) {
 }
 
 func (c ServiceClient) Call(ctx context.Context, operation string, status serviceStatus, profile string) (string, serviceStatus, error) {
-	if operation != "disconnect" && len(profile)+64 >= controlpipe.MaxFrame {
-		return "", serviceStatus{}, &OpError{Code: "profile_exceeds_control_limit"}
-	}
 	body := mutation{ExpectedInstance: status.Instance, ExpectedRevision: status.Revision}
 	if operation != "disconnect" {
+		if len(profile) == 0 || len(profile) >= controlpipe.MaxFrame {
+			return "", serviceStatus{}, &OpError{Code: "profile_exceeds_control_limit"}
+		}
 		body.Profile = json.RawMessage(profile)
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return "", serviceStatus{}, err
 	}
-	if len(payload) >= controlpipe.MaxFrame {
+	request, err := json.Marshal(controlpipe.Request{Version: controlpipe.Version, ID: 1, Operation: operation, Payload: payload})
+	if err != nil || len(request) == 0 || len(request) > controlpipe.MaxFrame {
 		return "", serviceStatus{}, &OpError{Code: "profile_exceeds_control_limit"}
 	}
 	response, err := controlpipe.CallUnix(ctx, c.Socket, c.ServerUID, controlpipe.Request{Operation: operation, Payload: payload})

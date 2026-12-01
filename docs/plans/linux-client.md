@@ -40,7 +40,7 @@ PR 1 之后可以并行准备 PR 2 的设计和 PR 3 的打包脚手架，但不
 
 ## PR 1 行为
 
-用户进程拥有 `~/.xdial/configuration/profiles.enc`。信封与 macOS 相同：AES-256-GCM，12 字节 nonce、密文、16 字节 tag，附加数据 `XDial Profile Library v1`。32 字节密钥放在该用户的内核持久 keyring，描述为 `com.xd.xdial.configuration:profile-library-key-v1`，对应钥匙串 service/account，不写在密文旁边。Android 的密钥库和附加数据不同，不能互解。密钥不能跨机器复制时，只保证同一 Linux 用户上的各个版本共用这一份库。
+用户进程拥有 `~/.xdial/configuration/profiles.enc`。信封与 macOS 相同：AES-256-GCM，12 字节 nonce、密文、16 字节 tag，附加数据 `XDial Profile Library v1`。32 字节密钥放在该用户的 Secret Service（schema `com.xd.xdial.configuration`，account `profile-library-key-v1`），对应钥匙串 service/account，不写在密文旁边。内核 keyring 只缓存本次启动读到的密钥，不是唯一副本。Android 的密钥库和附加数据不同，不能互解。密钥不能跨机器复制时，只保证同一 Linux 用户上的各个版本共用这一份库。
 
 文件锁、读入时的密文摘要和损坏拒绝与现有共享库规则一致。读不懂的库不会被空库替换。服务重启后的新 instance 不自动重连。
 
@@ -48,11 +48,11 @@ PR 1 之后可以并行准备 PR 2 的设计和 PR 3 的打包脚手架，但不
 
 界面是托盘加主窗口：状态、场景列表、连接/断开、导入用户选中的 Profile 文件。导入只在用户进程读文件，不把路径交给服务。启动不连接。退出界面不断开服务。没有速率采样接口时不显示伪造速率。自动场景仍不在这一批复制。
 
-构建只链接 `libdl`，运行时再加载系统已安装的 GTK 3 和 Ayatana AppIndicator。这样默认 `go build` 不需要 GTK 头文件，也不会在没有这些库的机器上假装界面可用。`--probe` 只创建控件并退出，不连接服务，也不调用 `gtk_main`。
+构建只链接 `libdl`，运行时再加载系统已安装的 GTK 3 和 Ayatana AppIndicator。这样默认 `go build` 不需要 GTK 头文件，也不会在没有这些库的机器上假装界面可用。`xdial-desktop probe` 只创建控件并退出，不连接服务，也不调用 `gtk_main`。
 
 ## 验证边界
 
 - 单测覆盖配置库往返、篡改拒绝、摘要冲突、场景选择不误连、IPC 的 instance/revision、过大 Profile 在拨号前拒绝。
-- `--probe` 只证明本机能加载界面库。它不是连接、切换或安装验收。
+- `xdial-desktop probe` 只证明本机能加载界面库。它不是连接、切换或安装验收。
 - 不在本机安装 `xdial-service`，不修改宿主 nftables、路由或 DNS。
 - 隔离来宾验收留到对应 PR，并继续复用 `scripts/linux-vm/`。没有来宾证据时不写“已在 Ubuntu/Fedora/Arch 连接通过”。

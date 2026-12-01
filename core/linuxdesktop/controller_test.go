@@ -5,8 +5,10 @@ package linuxdesktop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kafeifei/xdial/core/config"
@@ -250,4 +252,64 @@ func boolJSON(v bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func TestStaleLibraryDoesNotReachService(t *testing.T) {
+	dir := t.TempDir()
+	keys := &MemoryKeys{}
+	store, err := LoadOrCreate(dir, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Load(dir, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := other.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = other.Save(current); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(t.TempDir(), "c.sock")
+	server, err := controlpipe.ListenUnix(socket, uint32(os.Getuid()), func(_ context.Context, _ controlpipe.UnixIdentity, req controlpipe.Request) controlpipe.Response {
+		t.Errorf("stale library reached service: %s", req.Operation)
+		return controlpipe.Response{Code: "ok"}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	controller := New(store, ServiceClient{Socket: socket, ServerUID: uint32(os.Getuid())})
+	_, err = controller.SelectScenario(context.Background(), activeID(t, store))
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err %v", err)
+	}
+	_, err = controller.Connect(context.Background())
+	if !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestOuterFrameLimitRejectedBeforeDial(t *testing.T) {
+	client := ServiceClient{Socket: filepath.Join(t.TempDir(), "missing.sock")}
+	status := serviceStatus{Instance: "inst", Revision: 1}
+	for n := controlpipe.MaxFrame - 180; n < controlpipe.MaxFrame; n++ {
+		profile := `{"k":"` + strings.Repeat("a", n) + `"}`
+		body, err := json.Marshal(mutation{ExpectedInstance: status.Instance, ExpectedRevision: status.Revision, Profile: json.RawMessage(profile)})
+		if err != nil {
+			continue
+		}
+		request, err := json.Marshal(controlpipe.Request{Version: controlpipe.Version, ID: 1, Operation: "connect", Payload: body})
+		if err != nil || len(body) >= controlpipe.MaxFrame || len(request) <= controlpipe.MaxFrame {
+			continue
+		}
+		_, _, err = client.Call(context.Background(), "connect", status, profile)
+		if coded(err) != "profile_exceeds_control_limit" {
+			t.Fatalf("body %d request %d err %v", len(body), len(request), err)
+		}
+		return
+	}
+	t.Fatal("did not find a profile under the payload limit and over the request limit")
 }

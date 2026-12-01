@@ -140,6 +140,11 @@ func (c *Controller) Snapshot(ctx context.Context) View {
 }
 
 func (c *Controller) Connect(ctx context.Context) (View, error) {
+	lease, err := c.store.Lease()
+	if err != nil {
+		return c.fail(err)
+	}
+	defer lease.Close()
 	runtime, err := c.store.Runtime()
 	if err != nil {
 		return c.fail(err)
@@ -168,17 +173,21 @@ func (c *Controller) Disconnect(ctx context.Context) (View, error) {
 // SelectScenario saves a disconnected choice. A desired connection uses switch,
 // or connect when the service is still parked without a core.
 func (c *Controller) SelectScenario(ctx context.Context, id string) (View, error) {
+	lease, err := c.store.Lease()
+	if err != nil {
+		return c.fail(err)
+	}
+	defer lease.Close()
 	next, runtime, err := c.store.PreviewScenario(id)
 	if err != nil {
 		return c.fail(err)
 	}
 	current := c.Snapshot(ctx)
 	if !current.ServiceUp || !current.Desired {
-		if err = c.store.Save(next); err != nil {
+		if err = lease.Commit(next); err != nil {
 			return c.fail(err)
 		}
-		refreshed := c.Snapshot(ctx)
-		return refreshed, nil
+		return c.Snapshot(ctx), nil
 	}
 	op := "switch"
 	if current.Phase != "connected" && current.Phase != "connecting" {
@@ -195,8 +204,8 @@ func (c *Controller) SelectScenario(ctx context.Context, id string) (View, error
 	if err != nil {
 		return view, err
 	}
-	if saveErr := c.store.Save(next); saveErr != nil {
-		return c.fail(saveErr)
+	if err = lease.Commit(next); err != nil {
+		return c.fail(err)
 	}
 	return c.Snapshot(ctx), nil
 }

@@ -171,7 +171,8 @@ static const char *widget_name(void *w) { return w ? p_widget_get_name(w) : ""; 
 static void pack(void *box, void *child, int expand) { p_box_pack_start(box, child, expand, expand, 0); }
 static void *new_indicator(const char *id, const char *icon) { return p_indicator_new(id, icon, 0); }
 static void set_indicator_title(void *w, const char *t) { p_indicator_set_title(w, t); }
-static void set_indicator_status(void *w) { p_indicator_set_status(w, 0); }
+// ACTIVE is 1. PASSIVE 0 hides the icon.
+static void set_indicator_status(void *w) { p_indicator_set_status(w, 1); }
 static void set_indicator_icon(void *w, const char *icon) { p_indicator_set_icon(w, icon); }
 static void set_indicator_menu(void *w, void *menu) { p_indicator_set_menu(w, menu); }
 static void clear_box(void *box) {
@@ -234,6 +235,7 @@ static char *choose_file(void) {
 import "C"
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -257,6 +259,7 @@ type desktopUI struct {
 	indicator  unsafe.Pointer
 	suppress   bool
 	signature  string
+	notice     string
 	last       linuxdesktop.View
 }
 
@@ -388,12 +391,15 @@ func refreshUI() {
 	desktop.last = view
 	setText(desktop.status, view.StatusText())
 	setButtonLabel(desktop.action, view.ActionText())
-	detail := linuxdesktop.Explain(view.Code)
-	if view.Code != "" && view.Code != "ok" {
-		if detail != "" {
-			detail = view.Code + "\n" + detail
-		} else {
-			detail = view.Code
+	detail := desktop.notice
+	if detail == "" {
+		detail = linuxdesktop.Explain(view.Code)
+		if view.Code != "" && view.Code != "ok" {
+			if detail != "" {
+				detail = view.Code + "\n" + detail
+			} else {
+				detail = view.Code
+			}
 		}
 	}
 	setText(desktop.detail, detail)
@@ -494,6 +500,29 @@ func handleAction(name string) {
 	}
 }
 
+func finishAction(err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		desktop.notice = noticeText(err)
+	} else {
+		desktop.notice = ""
+	}
+	desktop.signature = ""
+	refreshUI()
+}
+
+func noticeText(err error) string {
+	var op *linuxdesktop.OpError
+	if errors.As(err, &op) {
+		explained := linuxdesktop.Explain(op.Code)
+		if explained != "" {
+			return op.Code + "\n" + explained
+		}
+		return op.Code
+	}
+	return err.Error()
+}
+
 func toggleConnection() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -503,10 +532,7 @@ func toggleConnection() {
 	} else {
 		_, err = desktop.controller.Connect(ctx)
 	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-	}
-	refreshUI()
+	finishAction(err)
 }
 
 func selectScenario(id string) {
@@ -522,16 +548,14 @@ func selectScenario(id string) {
 		confirmed := false
 		withCString("改为这个场景？当前连接会在准备好后切换。", func(value *C.char) { confirmed = C.confirm_dialog(desktop.window, value) != 0 })
 		if !confirmed {
-			refreshUI()
+			finishAction(nil)
 			return
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := desktop.controller.SelectScenario(ctx, id); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-	}
-	refreshUI()
+	_, err := desktop.controller.SelectScenario(ctx, id)
+	finishAction(err)
 }
 
 func importSelected() {
@@ -544,16 +568,13 @@ func importSelected() {
 	name := strings.TrimSuffix(filepath.Base(chosen), filepath.Ext(chosen))
 	raw, err := linuxdesktop.ReadUserFile(chosen)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		refreshUI()
+		finishAction(err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err = desktop.controller.Import(ctx, string(raw), name); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-	}
-	refreshUI()
+	_, err = desktop.controller.Import(ctx, string(raw), name)
+	finishAction(err)
 }
 
 func withCString(text string, fn func(*C.char)) {

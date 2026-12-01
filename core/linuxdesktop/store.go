@@ -160,29 +160,11 @@ func (s *Store) Save(text string) error {
 }
 
 func (s *Store) commit(text string) error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(s.dir)
+	lock, current, err := s.lockLibrary()
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return ErrUnreadable
-	}
-	lock, err := os.OpenFile(s.lockPath(), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return ErrUnreadable
-	}
-	defer lock.Close()
-	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return ErrConflict
-	}
-	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
-	current, err := readSealed(s.libraryPath())
-	if err != nil {
-		return err
-	}
+	defer unlockLibrary(lock)
 	if current == nil {
 		if !s.absent {
 			return ErrConflict
@@ -190,7 +172,89 @@ func (s *Store) commit(text string) error {
 	} else if sha256.Sum256(current) != s.digest {
 		return ErrConflict
 	}
-	key, err := s.keys.LoadKey(current == nil)
+	return s.writeLocked(text, current == nil)
+}
+
+// Lease is the shared library lock. It must cover a service mutation and the
+// following save so a conflicting writer cannot land between them.
+type Lease struct {
+	store *Store
+	file  *os.File
+}
+
+func (s *Store) Lease() (*Lease, error) {
+	if !s.ready || s.absent {
+		return nil, ErrAbsent
+	}
+	lock, current, err := s.lockLibrary()
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || sha256.Sum256(current) != s.digest {
+		unlockLibrary(lock)
+		return nil, ErrConflict
+	}
+	return &Lease{store: s, file: lock}, nil
+}
+
+func (l *Lease) Close() {
+	if l == nil || l.file == nil {
+		return
+	}
+	unlockLibrary(l.file)
+	l.file = nil
+}
+
+func (l *Lease) Commit(text string) error {
+	if l == nil || l.file == nil {
+		return ErrUnreadable
+	}
+	if len(text) == 0 || len(text) > maxLibrary {
+		return ErrUnreadable
+	}
+	if _, err := config.ProfileLibraryRuntime(text); err != nil {
+		return err
+	}
+	return l.store.writeLocked(text, false)
+}
+
+func (s *Store) lockLibrary() (*os.File, []byte, error) {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return nil, nil, err
+	}
+	info, err := os.Lstat(s.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, ErrUnreadable
+	}
+	lock, err := os.OpenFile(s.lockPath(), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, nil, ErrUnreadable
+	}
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, nil, ErrConflict
+	}
+	current, err := readSealed(s.libraryPath())
+	if err != nil {
+		unlockLibrary(lock)
+		return nil, nil, err
+	}
+	return lock, current, nil
+}
+
+func unlockLibrary(lock *os.File) {
+	if lock == nil {
+		return
+	}
+	_ = unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	lock.Close()
+}
+
+func (s *Store) writeLocked(text string, creating bool) error {
+	key, err := s.keys.LoadKey(creating)
 	if err != nil {
 		return ErrUnreadable
 	}
