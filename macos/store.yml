@@ -13,6 +13,7 @@ settings:
   base:
     XDIAL_ICLOUD_CONTAINER: iCloud.com.xd.xdial
     XDIAL_ICLOUD_ENVIRONMENT: Production
+    XDIAL_SHARED_KEYCHAIN_GROUP: SX9RG894L5.com.xd.xdial.shared
     DEVELOPMENT_TEAM: SX9RG894L5
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
@@ -59,6 +60,7 @@ targets:
         NSLocationUsageDescription: XDial uses Wi-Fi names for automatic scenario selection.
         NSLocationWhenInUseUsageDescription: XDial uses Wi-Fi names for automatic scenario selection.
         XDialTransparentProxyBundleIdentifier: "$(XDIAL_TRANSPARENT_PROXY_BUNDLE_IDENTIFIER)"
+        XDialSharedKeychainAccessGroup: "$(XDIAL_SHARED_KEYCHAIN_GROUP)"
         XDialSourceRevision: "$(XDIAL_SOURCE_REVISION)"
         XDialBuildFlavor: store
         # 与 App Store Connect 填写的隐私政策一致；数据使用说明和设置里链接到这里。
@@ -119,6 +121,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
         CFBundleDisplayName: XDial Network Extension
+        XDialSharedKeychainAccessGroup: "$(XDIAL_SHARED_KEYCHAIN_GROUP)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.app-proxy
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).TransparentProxyProvider"
