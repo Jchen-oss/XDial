@@ -43,6 +43,7 @@ main 回滚过的功能要进 beta，先在 `xdial-beta` 上撤销那次回滚�
 | 所有权、DNS、Underlay、事务与协议边界 | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | 产品表面、状态和交互 | [DESIGN.md](DESIGN.md) |
 | 构建产物、签名与安装副作用 | [本地开发](docs/agent/development-builds.md)、[Makefile](Makefile) |
+| 外部 PR 自动审核与合入流程 | [PR 自动审核](docs/agent/pr-review.md) |
 | 更新协议与发布机制 | [更新与发布](docs/agent/updates.md) |
 | 诊断接口与运行事实 | [Debug Server](docs/agent/debug-server.md)、[Tailscale 证据](docs/verification/tailscale.md) |
 | 架构不变量 | [core/config/invariants_test.go](core/config/invariants_test.go) |
