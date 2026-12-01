@@ -376,7 +376,15 @@ func (s *Store) ImportProfile(raw, name string) error {
 	if err != nil {
 		return err
 	}
-	preview, err := config.PreviewProfileLibraryImport(text, raw, name, sourceID, false)
+	profile, err := config.ImportProfileDocument([]byte(raw), sourceID)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(profile)
+	if err != nil {
+		return err
+	}
+	preview, err := config.PreviewProfileLibraryImport(text, string(encoded), name, sourceID, false)
 	if err != nil {
 		return err
 	}

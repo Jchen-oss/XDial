@@ -182,20 +182,33 @@ func TestDisconnectOmitsProfileAndSwitchUsesService(t *testing.T) {
 	if err = store.ImportProfile(imported, "导入"); err != nil {
 		t.Fatal(err)
 	}
-	view, err = controller.SelectScenario(context.Background(), "extra")
+	scenes, err := store.Scenarios()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var importedID string
+	for _, scene := range scenes {
+		if scene.ID != "default" {
+			importedID = scene.ID
+		}
+	}
+	if importedID == "" || importedID == "extra" {
+		t.Fatalf("import did not convert the document: %+v", scenes)
+	}
+	view, err = controller.SelectScenario(context.Background(), importedID)
 	if err != nil {
 		t.Fatalf("switch %v", err)
 	}
 	if !view.ServiceUp {
 		t.Fatalf("view %+v", view)
 	}
-	scenes, err := store.Scenarios()
+	scenes, err = store.Scenarios()
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := false
 	for _, scene := range scenes {
-		if scene.ID == "extra" && scene.Active {
+		if scene.ID == importedID && scene.Active {
 			found = true
 		}
 	}
@@ -312,4 +325,19 @@ func TestOuterFrameLimitRejectedBeforeDial(t *testing.T) {
 		return
 	}
 	t.Fatal("did not find a profile under the payload limit and over the request limit")
+}
+
+func TestImportConvertsSingBoxDocument(t *testing.T) {
+	store := newStore(t)
+	raw := `{"outbounds":[{"type":"direct","tag":"direct"},{"type":"trojan","tag":"node","server":"192.0.2.10","server_port":443,"password":"test-only","tls":{"enabled":true,"server_name":"proxy.example"}}],"route":{"final":"direct"}}`
+	if err := store.ImportProfile(raw, "文档"); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := store.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(runtime, "192.0.2.10") {
+		t.Fatalf("sing-box document was dropped: %s", runtime)
+	}
 }

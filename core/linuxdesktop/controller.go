@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -189,6 +190,10 @@ func (c *Controller) SelectScenario(ctx context.Context, id string) (View, error
 		}
 		return c.Snapshot(ctx), nil
 	}
+	before, err := c.service.Status(ctx)
+	if err != nil {
+		return c.fail(err)
+	}
 	op := "switch"
 	if current.Phase != "connected" && current.Phase != "connecting" {
 		op = "connect"
@@ -200,6 +205,16 @@ func (c *Controller) SelectScenario(ctx context.Context, id string) (View, error
 			other = "switch"
 		}
 		view, err = c.mutate(ctx, other, runtime)
+	}
+	if err != nil && coded(err) == "service_unavailable" {
+		check, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		after, statusErr := c.service.Status(check)
+		cancel()
+		if statusErr == nil && after.Revision > before.Revision {
+			if commitErr := lease.Commit(next); commitErr == nil {
+				return c.Snapshot(ctx), nil
+			}
+		}
 	}
 	if err != nil {
 		return view, err
