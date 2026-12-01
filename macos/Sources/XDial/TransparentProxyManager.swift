@@ -82,6 +82,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     private var manager: NETransparentProxyManager?
     private var statusObserver: NSObjectProtocol?
+    private var staleOnDemandDisarmInFlight = false
     private var activationRequest: OSSystemExtensionRequest?
     private var activationCompletion: ((Result<Void, Error>) -> Void)?
     private var activationPurpose: ActivationPurpose?
@@ -343,32 +344,55 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         updateReport(transactionID: transactionID) {
             $0.updateTask(id: "underlay:system", state: .running)
         }
-        HostUnderlayCapture.start { [weak self] snapshotResult in
-            guard let self else { return }
-            guard self.startIntentID == intentID else { return }
-            switch snapshotResult {
-            case let .success(snapshot):
-                self.latestCapturedUnderlay = snapshot
-                self.updateReport(transactionID: transactionID) {
-                    $0.updateTask(id: "underlay:system", state: .ready)
-                    $0.setState(.preparing)
+        let beginUnderlayCapture = { [weak self] in
+            guard let self, self.startIntentID == intentID else { return }
+            HostUnderlayCapture.start { [weak self] snapshotResult in
+                guard let self else { return }
+                guard self.startIntentID == intentID else { return }
+                switch snapshotResult {
+                case let .success(snapshot):
+                    self.latestCapturedUnderlay = snapshot
+                    self.updateReport(transactionID: transactionID) {
+                        $0.updateTask(id: "underlay:system", state: .ready)
+                        $0.setState(.preparing)
+                    }
+                    // resolver 一并记录：Underlay 的 DNS 必须是默认接口作用域的那一份。
+                    // 一旦这里出现只在别的虚拟接口上可达的地址，本次事务里归直连
+                    // 裁决的域名就会整片解析失败，而其它线路看起来完全正常。
+                    appLog(
+                        "Transparent Proxy underlay default=\(snapshot.defaultInterface.name)"
+                            + " dns=\(snapshot.systemDNSJSON)"
+                    )
+                    self.checkReadinessAndConfigure(
+                        profileJSON: profileJSON,
+                        underlay: snapshot,
+                        intentID: intentID,
+                        debugFailureStage: failureStage
+                    )
+                case let .failure(error):
+                    let captureError = error as? HostUnderlayCaptureError
+                    if TransparentProxyOnDemandPolicy
+                        .shouldProbePreferencesToDisarmOnUnderlayFailure(
+                            pathStatus: captureError?.evidence.pathStatus
+                        )
+                    {
+                        self.disarmStaleOnDemandFromPreferencesIfNeeded()
+                    }
+                    self.publishFailure(error)
                 }
-                // resolver 一并记录：Underlay 的 DNS 必须是默认接口作用域的那一份。
-                // 一旦这里出现只在别的虚拟接口上可达的地址，本次事务里归直连
-                // 裁决的域名就会整片解析失败，而其它线路看起来完全正常。
-                appLog(
-                    "Transparent Proxy underlay default=\(snapshot.defaultInterface.name)"
-                        + " dns=\(snapshot.systemDNSJSON)"
-                )
-                self.checkReadinessAndConfigure(
-                    profileJSON: profileJSON,
-                    underlay: snapshot,
-                    intentID: intentID,
-                    debugFailureStage: failureStage
-                )
-            case let .failure(error):
-                self.publishFailure(error)
             }
+        }
+        if let manager = self.manager,
+           TransparentProxyOnDemandPolicy.needsDisarm(
+               isOnDemandEnabled: manager.isOnDemandEnabled,
+               onDemandRuleCount: manager.onDemandRules?.count ?? 0
+           )
+        {
+            disarmOnDemandIfNeeded(manager) { _ in
+                beginUnderlayCapture()
+            }
+        } else {
+            beginUnderlayCapture()
         }
     }
 
@@ -969,7 +993,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
 
     #endif
 
-    func stop(preserveOnDemand: Bool = false) {
+    func stop() {
         if activeScenarioSwitch != nil {
             cancelScenarioSwitch(reason: .disconnected)
             if let active = activeScenarioSwitch {
@@ -1026,19 +1050,12 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             // 正常退出发生在 NSApplication 的嵌套 RunLoop 中。此时再调用
             // loadAllFromPreferences 会把真正的 stopVPNTunnel 延后到一个无法
             // 执行的 completion。运行期已经持有精确 manager，必须直接停止。
-            disableOnDemandBeforeStopIfNeeded(
-                manager,
-                preserveOnDemand: preserveOnDemand
-            ) { [weak self] in
+            disarmOnDemandIfNeeded(manager) { [weak self] _ in
                 self?.stopLoadedManager(manager)
             }
             return
         }
-        if !preserveOnDemand {
-#if XDIAL_STORE
-            MacOnDemandStartEnvelopeStore.clear()
-#endif
-        }
+        clearLegacyOnDemandKeychainIfNeeded()
         withExistingManager { [weak self] result in
             guard let self else { return }
             switch result {
@@ -1049,73 +1066,91 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 self.finishOrphanedTransactionIfNeeded()
                 self.publishRuntimeStatus("disconnected", error: nil)
             case let .success(manager?):
-                self.disableOnDemandBeforeStopIfNeeded(
-                    manager,
-                    preserveOnDemand: preserveOnDemand
-                ) { [weak self] in
+                self.disarmOnDemandIfNeeded(manager) { [weak self] _ in
                     self?.stopLoadedManager(manager)
                 }
             }
         }
     }
 
-    private func configureOnDemandIfSupported(
-        _ manager: NETransparentProxyManager,
-        profileJSON: String,
-        scenarioID: String,
-        ingress: ConnectionIngress
-    ) {
+    private func clearLegacyOnDemandKeychainIfNeeded() {
 #if XDIAL_STORE
-        let envelope = MacOnDemandStartEnvelope(
-            scenarioID: scenarioID,
-            profileJSON: profileJSON,
-            ingress: ingress
-        )
-        let status = MacOnDemandStartEnvelopeStore.save(envelope)
-        if status == errSecSuccess {
-            let connectRule = NEOnDemandRuleConnect()
-            connectRule.interfaceTypeMatch = .any
-            manager.onDemandRules = [connectRule]
-            manager.isOnDemandEnabled = true
-        } else {
-            manager.isOnDemandEnabled = false
-            appLog(
-                "Transparent Proxy on-demand envelope save failed status=\(status)"
-            )
-        }
-#else
-        manager.isOnDemandEnabled = false
+        MacLegacyOnDemandKeychainCleaner.clear()
 #endif
     }
 
-    private func disableOnDemandBeforeStopIfNeeded(
+    private func disarmOnDemandIfNeeded(
         _ manager: NETransparentProxyManager,
-        preserveOnDemand: Bool,
-        completion: @escaping () -> Void
+        completion: @escaping (_ disarmed: Bool) -> Void
     ) {
-#if XDIAL_STORE
-        guard !preserveOnDemand else {
-            completion()
-            return
-        }
-        MacOnDemandStartEnvelopeStore.clear()
-        guard manager.isOnDemandEnabled else {
-            completion()
+        clearLegacyOnDemandKeychainIfNeeded()
+        guard TransparentProxyOnDemandPolicy.needsDisarm(
+            isOnDemandEnabled: manager.isOnDemandEnabled,
+            onDemandRuleCount: manager.onDemandRules?.count ?? 0
+        ) else {
+            completion(false)
             return
         }
         manager.isOnDemandEnabled = false
+        manager.onDemandRules = nil
         manager.saveToPreferences { error in
             if let error {
                 appLog(
                     "Transparent Proxy disable on-demand failed: "
                         + error.localizedDescription
                 )
+                DispatchQueue.main.async {
+                    completion(false)
+                }
+                return
             }
-            completion()
+            appLog("Transparent Proxy disarmed stale On-Demand configuration")
+            manager.loadFromPreferences { loadError in
+                if let loadError {
+                    appLog(
+                        "Transparent Proxy reload after On-Demand disarm failed: "
+                            + loadError.localizedDescription
+                    )
+                }
+                DispatchQueue.main.async {
+                    completion(true)
+                }
+            }
         }
-#else
-        completion()
-#endif
+    }
+
+    private func disarmStaleOnDemandFromPreferencesIfNeeded() {
+        guard !staleOnDemandDisarmInFlight else { return }
+        staleOnDemandDisarmInFlight = true
+        withExistingManager { [weak self] result in
+            guard let self else { return }
+            guard case let .success(loaded?) = result else {
+                self.staleOnDemandDisarmInFlight = false
+                return
+            }
+            let target = TransparentProxyOnDemandPolicy.needsDisarm(
+                isOnDemandEnabled: loaded.isOnDemandEnabled,
+                onDemandRuleCount: loaded.onDemandRules?.count ?? 0
+            ) ? loaded : (self.manager ?? loaded)
+            self.disarmOnDemandIfNeeded(target) { [weak self] disarmed in
+                guard let self else { return }
+                self.staleOnDemandDisarmInFlight = false
+                if TransparentProxyOnDemandPolicy
+                    .shouldStopOrphanedSessionAfterDisarm(
+                        disarmedStaleOnDemand: disarmed,
+                        hasActiveHostStartAttempt: self.startAttempt != nil,
+                        sessionState: Self.managerCandidateState(
+                            target.connection.status
+                        )
+                    )
+                {
+                    appLog(
+                        "Transparent Proxy stopping orphaned On-Demand session after requires-connection probe"
+                    )
+                    target.connection.stopVPNTunnel()
+                }
+            }
+        }
     }
 
     /// Closes an open start attempt. Its session may still read inactive
@@ -1186,6 +1221,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 }
                 self.publishFailure(error)
             case .success(nil):
+                self.clearLegacyOnDemandKeychainIfNeeded()
                 self.manager = nil
                 self.finishOrphanedTransactionIfNeeded()
                 self.publishRuntimeStatus("disconnected", error: nil)
@@ -1196,13 +1232,33 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 let manager = self.startAttempt == nil
                     ? loaded
                     : self.manager ?? loaded
-                self.installStatusObserver(for: manager)
-                if self.reconcilePersistedTransactionIfNeeded(
-                    manager
-                ) {
-                    return
+                self.disarmOnDemandIfNeeded(manager) { [weak self] disarmed in
+                    guard let self else { return }
+                    let activeManager = self.startAttempt == nil
+                        ? manager
+                        : self.manager ?? manager
+                    if TransparentProxyOnDemandPolicy
+                        .shouldStopOrphanedSessionAfterDisarm(
+                            disarmedStaleOnDemand: disarmed,
+                            hasActiveHostStartAttempt: self.startAttempt != nil,
+                            sessionState: Self.managerCandidateState(
+                                activeManager.connection.status
+                            )
+                        )
+                    {
+                        appLog(
+                            "Transparent Proxy stopping orphaned On-Demand session after disarm"
+                        )
+                        activeManager.connection.stopVPNTunnel()
+                    }
+                    self.installStatusObserver(for: activeManager)
+                    if self.reconcilePersistedTransactionIfNeeded(
+                        activeManager
+                    ) {
+                        return
+                    }
+                    self.publishStatus(for: activeManager)
                 }
-                self.publishStatus(for: manager)
             }
         }
     }
@@ -1487,14 +1543,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 manager.protocolConfiguration = providerProtocol
                 manager.localizedDescription = self.configurationName
                 manager.isEnabled = true
-                let scenarioID =
-                    ConnectionReportJournal.read()?.scenario.id ?? ""
-                self.configureOnDemandIfSupported(
-                    manager,
-                    profileJSON: profileJSON,
-                    scenarioID: scenarioID,
-                    ingress: self.connectionIngress()
-                )
+                manager.isOnDemandEnabled = false
+                manager.onDemandRules = nil
+                self.clearLegacyOnDemandKeychainIfNeeded()
                 manager.saveToPreferences { [weak self] error in
                     guard let self else { return }
                     guard self.startIntentID == intentID else { return }
@@ -2198,15 +2249,6 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         currentTransactionID = report.transactionID
         currentTransactionSeedJSON = reportJSON
         connectedSessionTransactionID = report.transactionID
-#if XDIAL_STORE
-        _ = MacOnDemandStartEnvelopeStore.save(
-            MacOnDemandStartEnvelope(
-                scenarioID: report.scenario.id,
-                profileJSON: active.profileJSON,
-                ingress: report.ingress
-            )
-        )
-#endif
         do {
             try ConnectionReportJournal.write(report)
         } catch {
@@ -2968,14 +3010,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                !AutomaticReconnectFailurePolicy.isTransient(failure) {
                 MacConnectionContinuityStore.clear(defaults: xdialDefaults)
                 if let manager {
-                    disableOnDemandBeforeStopIfNeeded(
-                        manager,
-                        preserveOnDemand: false
-                    ) {}
+                    disarmOnDemandIfNeeded(manager) { _ in }
                 } else {
-#if XDIAL_STORE
-                    MacOnDemandStartEnvelopeStore.clear()
-#endif
+                    clearLegacyOnDemandKeychainIfNeeded()
                 }
             }
             automaticReconnectInProgress = false
@@ -3285,18 +3322,6 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     }
 
     private func publishReport(_ report: ConnectionReport) {
-#if XDIAL_STORE
-        if report.state == .committed,
-           let profileJSON = requestedProfileJSON {
-            _ = MacOnDemandStartEnvelopeStore.save(
-                MacOnDemandStartEnvelope(
-                    scenarioID: report.scenario.id,
-                    profileJSON: profileJSON,
-                    ingress: report.ingress
-                )
-            )
-        }
-#endif
         reportHandler?(report)
         if automaticReconnectInProgress,
            let manager,
@@ -4683,6 +4708,13 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 let captureError = error as? HostUnderlayCaptureError
                 self.automaticReconnectUnderlayWaitEvidence =
                     captureError?.evidence
+                if TransparentProxyOnDemandPolicy
+                    .shouldProbePreferencesToDisarmOnUnderlayFailure(
+                        pathStatus: captureError?.evidence.pathStatus
+                    )
+                {
+                    self.disarmStaleOnDemandFromPreferencesIfNeeded()
+                }
                 appLog(
                     "Transparent Proxy automatic reconnect waiting for "
                         + "usable Underlay: \(error.localizedDescription) "
@@ -4822,14 +4854,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         if !failureQualified {
             MacConnectionContinuityStore.clear(defaults: xdialDefaults)
             if let manager {
-                disableOnDemandBeforeStopIfNeeded(
-                    manager,
-                    preserveOnDemand: false
-                ) {}
+                disarmOnDemandIfNeeded(manager) { _ in }
             } else {
-#if XDIAL_STORE
-                MacOnDemandStartEnvelopeStore.clear()
-#endif
+                clearLegacyOnDemandKeychainIfNeeded()
             }
         }
         if let incidentID = activeReconnectIncidentID {

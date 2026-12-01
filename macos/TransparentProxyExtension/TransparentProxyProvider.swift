@@ -4,7 +4,6 @@ import Libbox
 import Network
 @preconcurrency import NetworkExtension
 import OSLog
-import SystemConfiguration
 
 private struct ProviderRelayEndpoint: Sendable {
     let port: UInt16
@@ -201,7 +200,6 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
     private var rollbackInProgress = false
     private var rollbackCompletions: [() -> Void] = []
     private var activeCancellation: ConnectionCancellation?
-    private var activeStartFromOnDemand = false
     private var activeScenarioSwitch:
         ProviderScenarioSwitchOperation?
     private var generation = UUID().uuidString
@@ -231,105 +229,19 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         options: [String: Any]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        if let profileJSON = options?[Self.profileOption] as? String,
-           !profileJSON.isEmpty {
-            startProxyWithHostOptions(
-                profileJSON: profileJSON,
-                options: options ?? [:],
-                completionHandler: completionHandler
-            )
+        guard
+            let profileJSON = options?[Self.profileOption] as? String,
+            !profileJSON.isEmpty
+        else {
+            completionHandler(ProviderError.missingProfile)
             return
         }
-#if XDIAL_STORE
-        startProxyFromOnDemandEnvelope(completionHandler: completionHandler)
-#else
-        completionHandler(ProviderError.missingProfile)
-#endif
+        startProxyWithHostOptions(
+            profileJSON: profileJSON,
+            options: options ?? [:],
+            completionHandler: completionHandler
+        )
     }
-
-#if XDIAL_STORE
-    private func startProxyFromOnDemandEnvelope(
-        completionHandler: @escaping (Error?) -> Void
-    ) {
-        switch MacOnDemandStartEnvelopeStore.load() {
-        case let .available(envelope):
-            logger.notice(
-                "on-demand startProxy triggered for scenario=\(envelope.scenarioID, privacy: .public)"
-            )
-            let cancellation = ConnectionCancellation()
-            cancellationLock.lock()
-            activeCancellation = cancellation
-            cancellationLock.unlock()
-            ProviderUnderlayCapture.start { [weak self] result in
-                guard let self else {
-                    completionHandler(ProviderError.deallocated)
-                    return
-                }
-                guard !cancellation.isCancelled else {
-                    completionHandler(ProviderError.cancelledBeforeCommit)
-                    return
-                }
-                switch result {
-                case .failure:
-                    self.logger.notice(
-                        "on-demand startProxy deferred: underlay unavailable"
-                    )
-                    completionHandler(ProviderError.invalidUnderlaySnapshot)
-                case let .success(networkSnapshot):
-                    var planError: NSError?
-                    let planJSON = LibboxGenerateConnectionPlan(
-                        envelope.profileJSON,
-                        &planError
-                    )
-                    guard planError == nil,
-                          let planData = planJSON.data(using: .utf8),
-                          let plan = try? JSONDecoder().decode(
-                              ConnectionPlan.self,
-                              from: planData
-                          ) else {
-                        self.logger.error(
-                            "on-demand startProxy failed: invalid connection plan; clearing envelope"
-                        )
-                        MacOnDemandStartEnvelopeStore.revoke(
-                            scenarioID: envelope.scenarioID
-                        )
-                        MacOnDemandStartEnvelopeStore.clear()
-                        completionHandler(ProviderError.missingTransaction)
-                        return
-                    }
-                    let transactionID = UUID().uuidString
-                    let initialReport = ConnectionReport(
-                        transactionID: transactionID,
-                        plan: plan,
-                        ingress: envelope.ingress
-                    )
-                    self.startProxyWithResolvedInputs(
-                        profileJSON: envelope.profileJSON,
-                        transactionID: transactionID,
-                        initialReport: initialReport,
-                        networkSnapshot: networkSnapshot,
-                        underlayPathIdentity: nil,
-                        debugFailureStage: nil,
-                        startedFromOnDemand: true,
-                        cancellation: cancellation,
-                        completionHandler: completionHandler
-                    )
-                }
-            }
-        case .missing:
-            completionHandler(ProviderError.missingProfile)
-        case .corrupt:
-            logger.error("on-demand startProxy envelope corrupt; clearing")
-            MacOnDemandStartEnvelopeStore.clear()
-            completionHandler(ProviderError.missingProfile)
-        case let .unavailable(status):
-            logger.error(
-                "on-demand startProxy keychain unavailable status=\(status, privacy: .public)"
-            )
-            completionHandler(ProviderError.missingProfile)
-        }
-    }
-#endif
 
     private func startProxyWithHostOptions(
         profileJSON: String,
@@ -401,7 +313,6 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             networkSnapshot: networkSnapshot,
             underlayPathIdentity: underlayPathIdentity,
             debugFailureStage: debugFailureStage,
-            startedFromOnDemand: false,
             completionHandler: completionHandler
         )
     }
@@ -413,15 +324,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         networkSnapshot: InterfaceSnapshot,
         underlayPathIdentity: String?,
         debugFailureStage: String?,
-        startedFromOnDemand: Bool,
-        cancellation: ConnectionCancellation? = nil,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        let cancellation = cancellation ?? ConnectionCancellation()
+        let cancellation = ConnectionCancellation()
         cancellationLock.lock()
         activeCancellation = cancellation
         cancellationLock.unlock()
-        activeStartFromOnDemand = startedFromOnDemand
         outboundProbeGate.invalidate()
         generation = transactionID
         ingress = initialReport.ingress
@@ -713,22 +621,6 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                 } else {
                     reporter.fail(error, code: "prepare-failed")
                 }
-#if XDIAL_STORE
-                if !cancellation.isCancelled,
-                   MacOnDemandFailurePolicy.shouldClearEnvelope(
-                    startedFromOnDemand: startedFromOnDemand,
-                    code: failureCode,
-                    evidence: runtimeFailure?.evidence
-                ) {
-                    self.logger.notice(
-                        "on-demand startProxy terminal failure code=\(failureCode, privacy: .public); clearing envelope"
-                    )
-                    MacOnDemandStartEnvelopeStore.revoke(
-                        scenarioID: initialReport.scenario.id
-                    )
-                    MacOnDemandStartEnvelopeStore.clear()
-                }
-#endif
                 self.logger.error(
                     "start-failed generation=\(generation, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
                 )
@@ -2995,18 +2887,6 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                     taskID: "data-plane:sing-box",
                     evidence: nil
                 )
-            if MacOnDemandFailurePolicy.shouldClearEnvelope(
-                startedFromOnDemand: self.activeStartFromOnDemand,
-                code: failure.code,
-                evidence: failure.evidence
-            ) {
-                if let scenarioID = ConnectionReportJournal.read()?.scenario.id {
-                    MacOnDemandStartEnvelopeStore.revoke(
-                        scenarioID: scenarioID
-                    )
-                }
-                MacOnDemandStartEnvelopeStore.clear()
-            }
             self.session = nil
             reporter.fail(failure)
             if self.settingsCommitInFlight {

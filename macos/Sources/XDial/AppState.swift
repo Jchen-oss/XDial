@@ -844,12 +844,6 @@ final class AppState: ObservableObject {
                 activeScenarioID: profile.activeScenarioID,
                 defaults: xdialDefaults
             )
-#if XDIAL_STORE
-        if MacOnDemandStartEnvelopeStore.consumeRevocation() != nil {
-            MacConnectionContinuityStore.clear(defaults: xdialDefaults)
-            continuityRelaunchDecision = nil
-        }
-#endif
         // 启动时只读取授权状态。位置授权弹窗必须由安装窗口或设置页中
         // 可见、前台的用户动作触发，不能在菜单栏进程初始化时裸请求。
         wifiSSIDMonitor.start()

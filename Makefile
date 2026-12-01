@@ -282,6 +282,9 @@ test-macos-transaction: test-release-contract test-debug-rollback macos-identity
 	@rg -U -q 'private func publishRuntimeStatus\([^}]+TransparentProxyRuntimeGate\.resolve' macos/Sources/XDial/TransparentProxyManager.swift
 	@# Provider messages reuse the held manager; a preferences load per message leaks a NETunnelProviderSession each time.
 	@! rg -n 'withExistingManager\(purpose: \.diagnostics' macos/Sources/XDial/TransparentProxyManager.swift
+	@# macOS NETransparentProxyManager with On-Demand installs a compulsory NECP agent while disconnected/connecting, blackholing host TCP and deadlocking Underlay capture.
+	@! rg -n 'isOnDemandEnabled[[:space:]]*=[[:space:]]*true|NEOnDemandRuleConnect' macos/Sources macos/Shared macos/TransparentProxyExtension
+	@rg -q 'TransparentProxyOnDemandPolicy\.needsDisarm' macos/Sources/XDial/TransparentProxyManager.swift
 	cd macos && xcodegen generate
 	xcodebuild -project macos/XDial.xcodeproj -scheme XDialTests \
 		-configuration Debug -destination 'platform=macOS,arch=arm64' \
