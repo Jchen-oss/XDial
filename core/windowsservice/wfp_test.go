@@ -123,8 +123,9 @@ func TestCommitSwitchRollsBackDNSAndUnderlayChangeExitsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	port.takeoverErr = errors.New("dns refused")
+	port.failTakeovers = 1
 	port.steps = nil
+	port.detail = nil
 	candidate, err := ingress.PrepareSwitch(ctx, lease, IngressRequest{Underlay: "net-a", Profile: []byte("new")})
 	if err != nil {
 		t.Fatal(err)
@@ -132,11 +133,14 @@ func TestCommitSwitchRollsBackDNSAndUnderlayChangeExitsSnapshot(t *testing.T) {
 	if _, err = ingress.CommitSwitch(ctx, candidate); err == nil {
 		t.Fatal("dns failure committed the switch")
 	}
-	if !hasStep(port.detail, "Admit:g1") || !hasStep(port.detail, "RestoreDNS:snap-1") || !hasStep(port.detail, "CloseGeneration:g2") {
-		t.Fatalf("failed switch did not restore the old snapshot: %v", port.steps)
+	if !hasStep(port.detail, "Admit:g1") || !hasStep(port.detail, "RestoreDNS:snap-1") || !hasStep(port.detail, "TakeoverDNS:snap-1") || !hasStep(port.detail, "CloseGeneration:g2") {
+		t.Fatalf("failed switch did not restore the old takeover: %v", port.detail)
 	}
 	if hasStep(port.detail, "CloseGeneration:g1") {
 		t.Fatal("failed switch closed the committed generation")
+	}
+	if port.active != "g1" {
+		t.Fatalf("active DNS = %q", port.active)
 	}
 	port.steps = nil
 	if err = lease.Withdraw(ctx); err != nil || !hasStep(port.detail, "RejectNew:g1") {
@@ -182,6 +186,53 @@ func TestUnderlayChangeCommitsNewSnapshotAfterExitingOld(t *testing.T) {
 	want := []string{"ProtectLoop:g2", "RestoreDNS:snap-1", "Admit:g2", "RejectNew:g1", "TakeoverDNS:snap-2", "Drain:g1", "CloseGeneration:g1"}
 	if strings.Join(port.detail, ",") != strings.Join(want, ",") {
 		t.Fatalf("underlay switch = %v", port.detail)
+	}
+}
+
+func TestFailedCleanupKeepsALeaseAndIgnoresCanceledContext(t *testing.T) {
+	port := &recordingPort{}
+	ingress := NewWFPIngress(port)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	lease, err := ingress.Install(ctx, IngressRequest{Underlay: "net-a", Profile: []byte("profile")})
+	if lease != nil || !errors.Is(err, context.Canceled) || hasStep(port.steps, "CloseCanceled") {
+		t.Fatalf("canceled cleanup lease=%v err=%v steps=%v", lease, err, port.steps)
+	}
+	if !hasStep(port.detail, "CloseGeneration:g1") {
+		t.Fatalf("canceled install left a generation: %v", port.detail)
+	}
+
+	port = &recordingPort{protectErr: errors.New("loop"), closeErr: errors.New("still open")}
+	ingress = NewWFPIngress(port)
+	lease, err = ingress.Install(context.Background(), IngressRequest{Underlay: "net-a", Profile: []byte("profile")})
+	if err == nil || lease == nil {
+		t.Fatalf("close failure dropped the generation lease=%v err=%v", lease, err)
+	}
+	port.closeErr = nil
+	if err = lease.Withdraw(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	port = &recordingPort{}
+	ingress = NewWFPIngress(port)
+	lease, err = ingress.Install(context.Background(), IngressRequest{Underlay: "net-a", Profile: []byte("old")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := ingress.PrepareSwitch(context.Background(), lease, IngressRequest{Underlay: "net-a", Profile: []byte("new")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port.closeErr = errors.New("still open")
+	if err = ingress.AbortSwitch(candidate); err == nil {
+		t.Fatal("abort hid a close failure")
+	}
+	if err = ingress.AbortSwitch(candidate); err == nil {
+		t.Fatal("retained candidate was marked closed")
+	}
+	port.closeErr = nil
+	if err = ingress.ReleasePending(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -237,15 +288,18 @@ func TestSuccessfulSwitchRetiresOldGenerationAfterDNS(t *testing.T) {
 }
 
 type recordingPort struct {
-	present      error
-	readUnderlay string
-	protectErr   error
-	takeoverErr  error
-	steps        []string
-	detail       []string
-	bounds       []time.Duration
-	n            int
-	snapN        int
+	present       error
+	readUnderlay  string
+	protectErr    error
+	closeErr      error
+	takeoverErr   error
+	failTakeovers int
+	active        string
+	steps         []string
+	detail        []string
+	bounds        []time.Duration
+	n             int
+	snapN         int
 }
 
 func (p *recordingPort) Present(context.Context) error {
@@ -281,9 +335,12 @@ func (p *recordingPort) Drain(_ context.Context, gen Generation, bound time.Dura
 	return nil
 }
 
-func (p *recordingPort) CloseGeneration(_ context.Context, gen Generation) error {
+func (p *recordingPort) CloseGeneration(ctx context.Context, gen Generation) error {
 	p.note("CloseGeneration", gen.ID)
-	return nil
+	if ctx.Err() != nil {
+		p.steps = append(p.steps, "CloseCanceled")
+	}
+	return p.closeErr
 }
 
 func (p *recordingPort) ReadDNS(_ context.Context, underlay string) (DNSSnapshot, error) {
@@ -301,11 +358,20 @@ func (p *recordingPort) TakeoverDNS(_ context.Context, snap DNSSnapshot, gen Gen
 	if snap.Underlay == "" || gen.ID == "" {
 		return errors.New("takeover missing facts")
 	}
-	return p.takeoverErr
+	if p.failTakeovers > 0 {
+		p.failTakeovers--
+		return errors.New("dns refused")
+	}
+	if p.takeoverErr != nil {
+		return p.takeoverErr
+	}
+	p.active = gen.ID
+	return nil
 }
 
 func (p *recordingPort) RestoreDNS(_ context.Context, snap DNSSnapshot) error {
 	p.note("RestoreDNS", snap.ID)
+	p.active = ""
 	return nil
 }
 

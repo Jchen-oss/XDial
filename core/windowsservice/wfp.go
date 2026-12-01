@@ -81,7 +81,8 @@ func (AbsentCallout) RestoreDNS(context.Context, DNSSnapshot) error { return Err
 // WFPIngress is the Windows system-ingress adapter. sing-box still owns
 // per-flow DNS, routing, and forwarding once a future callout can deliver flows.
 type WFPIngress struct {
-	port CalloutPort
+	port    CalloutPort
+	pending []*wfpLease
 }
 
 func NewWFPIngress(port CalloutPort) *WFPIngress {
@@ -118,12 +119,17 @@ func (w *WFPIngress) Install(ctx context.Context, req IngressRequest) (IngressLe
 	}
 	gen, snap, err := w.prepare(ctx, nil, req)
 	if err != nil {
-		return nil, err
+		if gen.ID == "" {
+			return nil, err
+		}
+		return &wfpLease{ingress: w, gen: gen, dns: snap}, err
 	}
 	lease := &wfpLease{ingress: w, gen: gen, dns: snap}
 	if err = w.handoff(ctx, nil, lease); err != nil {
-		if !lease.closed {
-			_ = w.port.CloseGeneration(ctx, gen)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cleanErr := lease.Withdraw(cleanCtx); cleanErr != nil || !lease.closed {
+			return lease, errors.Join(err, cleanErr)
 		}
 		return nil, err
 	}
@@ -140,7 +146,10 @@ func (w *WFPIngress) PrepareSwitch(ctx context.Context, current IngressLease, re
 	}
 	gen, snap, err := w.prepare(ctx, old, req)
 	if err != nil {
-		return nil, err
+		if gen.ID == "" {
+			return nil, err
+		}
+		return &wfpCandidate{ingress: w, current: old, gen: gen, dns: snap}, err
 	}
 	return &wfpCandidate{ingress: w, current: old, gen: gen, dns: snap}, nil
 }
@@ -158,21 +167,53 @@ func (w *WFPIngress) CommitSwitch(ctx context.Context, candidate IngressCandidat
 		if next.closed {
 			cand.closed = true
 		}
+		if errors.Is(err, ErrIngressCleanup) && cand.current != nil && !cand.current.closed {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if withdrawErr := cand.current.Withdraw(cleanCtx); withdrawErr != nil {
+				err = errors.Join(err, withdrawErr)
+			}
+		}
 		return nil, err
 	}
 	cand.closed = true
 	return next, nil
 }
 
-func (w *WFPIngress) AbortSwitch(candidate IngressCandidate) {
+func (w *WFPIngress) AbortSwitch(candidate IngressCandidate) error {
 	cand, ok := candidate.(*wfpCandidate)
 	if !ok || cand == nil || cand.closed || cand.ingress != w {
+		return nil
+	}
+	if err := w.closeGeneration(cand.gen); err != nil {
+		if !cand.retained {
+			w.hold(&wfpLease{ingress: w, gen: cand.gen})
+			cand.retained = true
+		}
+		return err
+	}
+	cand.closed = true
+	return nil
+}
+
+func (w *WFPIngress) ReleasePending(ctx context.Context) error {
+	var err error
+	kept := w.pending[:0]
+	for _, lease := range w.pending {
+		if withdrawErr := lease.Withdraw(ctx); withdrawErr != nil {
+			err = errors.Join(err, withdrawErr)
+			kept = append(kept, lease)
+		}
+	}
+	w.pending = kept
+	return err
+}
+
+func (w *WFPIngress) hold(lease *wfpLease) {
+	if lease == nil || lease.closed {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = w.port.CloseGeneration(ctx, cand.gen)
-	cand.closed = true
+	w.pending = append(w.pending, lease)
 }
 
 func (w *WFPIngress) prepare(ctx context.Context, current *wfpLease, req IngressRequest) (Generation, DNSSnapshot, error) {
@@ -185,13 +226,20 @@ func (w *WFPIngress) prepare(ctx context.Context, current *wfpLease, req Ingress
 	}
 	snap, err := w.port.ReadDNS(ctx, req.Underlay)
 	if err != nil {
-		_ = w.port.CloseGeneration(ctx, gen)
+		if closeErr := w.closeGeneration(gen); closeErr != nil {
+			return gen, DNSSnapshot{}, errors.Join(err, closeErr)
+		}
 		return Generation{}, DNSSnapshot{}, err
 	}
 	if snap.ID == "" || snap.Underlay != req.Underlay {
-		_ = w.port.CloseGeneration(ctx, gen)
-		if current != nil && current.dns.Underlay != req.Underlay && !current.closed {
-			_ = w.port.RestoreDNS(ctx, current.dns)
+		if closeErr := w.closeGeneration(gen); closeErr != nil {
+			return gen, snap, errors.Join(ErrStaleDNSSnapshot, closeErr)
+		}
+		if current != nil && current.dnsTaken && current.dns.Underlay != req.Underlay && !current.closed {
+			if restoreErr := w.restoreDNS(current.dns); restoreErr != nil {
+				return Generation{}, DNSSnapshot{}, errors.Join(ErrStaleDNSSnapshot, restoreErr)
+			}
+			current.dnsTaken = false
 		}
 		return Generation{}, DNSSnapshot{}, ErrStaleDNSSnapshot
 	}
@@ -205,27 +253,30 @@ func (w *WFPIngress) handoff(ctx context.Context, old *wfpLease, next *wfpLease)
 	if err := w.port.ProtectLoop(ctx, next.gen); err != nil {
 		return err
 	}
-	if old != nil && !old.closed && old.dns.Underlay != next.dns.Underlay {
-		if err := w.port.RestoreDNS(ctx, old.dns); err != nil {
+	if old != nil && !old.closed && old.dnsTaken && old.dns.Underlay != next.dns.Underlay {
+		if err := w.restoreDNS(old.dns); err != nil {
 			return err
 		}
+		old.dnsTaken = false
 	}
 	if err := w.port.Admit(ctx, next.gen); err != nil {
 		return err
 	}
+	next.admitted = true
 	if old != nil && !old.closed {
 		if err := w.port.RejectNew(ctx, old.gen); err != nil {
-			return errors.Join(err, w.rollbackAdmit(ctx, old, next))
+			return errors.Join(err, w.rollbackAdmit(old, next, false))
 		}
 	}
 	if err := w.port.TakeoverDNS(ctx, next.dns, next.gen); err != nil {
-		return errors.Join(err, w.rollbackAdmit(ctx, old, next))
+		return errors.Join(err, w.rollbackAdmit(old, next, true))
 	}
+	next.dnsTaken = true
 	if old == nil || old.closed {
 		return nil
 	}
 	if err := w.retire(ctx, old); err != nil {
-		return errors.Join(err, w.rollbackAdmit(ctx, old, next))
+		return errors.Join(err, w.rollbackAdmit(old, next, true))
 	}
 	return nil
 }
@@ -238,38 +289,72 @@ func (w *WFPIngress) retire(ctx context.Context, old *wfpLease) error {
 		return err
 	}
 	old.closed = true
+	old.dnsTaken = false
 	return nil
 }
 
-func (w *WFPIngress) rollbackAdmit(ctx context.Context, old *wfpLease, next *wfpLease) error {
+func (w *WFPIngress) rollbackAdmit(old *wfpLease, next *wfpLease, takeoverAttempted bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var err error
+	if old != nil && !old.closed && old.dnsTaken && takeoverAttempted && old.dns.Underlay == next.dns.Underlay {
+		if restoreErr := w.port.RestoreDNS(ctx, old.dns); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+		if takeErr := w.port.TakeoverDNS(ctx, old.dns, old.gen); takeErr != nil {
+			old.dnsTaken = false
+			err = errors.Join(err, takeErr, ErrIngressCleanup)
+		}
+	} else if takeoverAttempted && (old == nil || old.closed || !old.dnsTaken) {
+		if restoreErr := w.port.RestoreDNS(ctx, next.dns); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}
+	if next.admitted {
+		if rejectErr := w.port.RejectNew(ctx, next.gen); rejectErr != nil {
+			err = errors.Join(err, rejectErr)
+		}
+		if drainErr := w.port.Drain(ctx, next.gen, flowDrainBound); drainErr != nil {
+			err = errors.Join(err, drainErr)
+		}
+	}
 	if old != nil && !old.closed {
-		err = w.port.RestoreDNS(ctx, old.dns)
 		if admitErr := w.port.Admit(ctx, old.gen); admitErr != nil {
 			err = errors.Join(err, admitErr)
 		}
-	} else if next.dns.ID != "" {
-		err = w.port.RestoreDNS(ctx, next.dns)
-	}
-	if rejectErr := w.port.RejectNew(ctx, next.gen); rejectErr != nil {
-		err = errors.Join(err, rejectErr)
-	}
-	if drainErr := w.port.Drain(ctx, next.gen, flowDrainBound); drainErr != nil {
-		err = errors.Join(err, drainErr)
 	}
 	if closeErr := w.port.CloseGeneration(ctx, next.gen); closeErr != nil {
 		err = errors.Join(err, closeErr)
 	} else {
 		next.closed = true
+		next.admitted = false
+		next.dnsTaken = false
 	}
 	return err
 }
 
+func (w *WFPIngress) closeGeneration(gen Generation) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return w.port.CloseGeneration(ctx, gen)
+}
+
+func (w *WFPIngress) restoreDNS(snap DNSSnapshot) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return w.port.RestoreDNS(ctx, snap)
+}
+
+// ErrIngressCleanup means a committed generation or its DNS takeover could not be restored.
+var ErrIngressCleanup = errors.New("windows ingress cleanup is incomplete")
+
 type wfpLease struct {
-	ingress *WFPIngress
-	gen     Generation
-	dns     DNSSnapshot
-	closed  bool
+	ingress  *WFPIngress
+	gen      Generation
+	dns      DNSSnapshot
+	admitted bool
+	dnsTaken bool
+	closed   bool
 }
 
 func (l *wfpLease) Withdraw(ctx context.Context) error {
@@ -277,28 +362,35 @@ func (l *wfpLease) Withdraw(ctx context.Context) error {
 		return nil
 	}
 	port := l.ingress.port
-	if err := port.RejectNew(ctx, l.gen); err != nil {
-		return err
+	if l.admitted || l.dnsTaken {
+		if err := port.RejectNew(ctx, l.gen); err != nil {
+			return err
+		}
+		if err := port.Drain(ctx, l.gen, flowDrainBound); err != nil {
+			return err
+		}
 	}
-	if err := port.Drain(ctx, l.gen, flowDrainBound); err != nil {
-		return err
-	}
-	if err := port.RestoreDNS(ctx, l.dns); err != nil {
-		return err
+	if l.dnsTaken {
+		if err := port.RestoreDNS(ctx, l.dns); err != nil {
+			return err
+		}
+		l.dnsTaken = false
 	}
 	if err := port.CloseGeneration(ctx, l.gen); err != nil {
 		return err
 	}
 	l.closed = true
+	l.admitted = false
 	return nil
 }
 
 type wfpCandidate struct {
-	ingress *WFPIngress
-	current *wfpLease
-	gen     Generation
-	dns     DNSSnapshot
-	closed  bool
+	ingress  *WFPIngress
+	current  *wfpLease
+	gen      Generation
+	dns      DNSSnapshot
+	closed   bool
+	retained bool
 }
 
 func leasedGeneration(current IngressLease) (*wfpLease, error) {
