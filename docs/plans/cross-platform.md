@@ -8,7 +8,7 @@ VPN 可连接。AAR、APK 构建成功均不代表全平台完成。
 | 能力 | macOS | iOS | tvOS | Android | Windows | Linux |
 |---|---|---|---|---|---|---|
 | Go 场景/规则编译与协议 | 已有 | 已有 | 已有 | AAR 已构建 arm64/x86_64；运行验收 arm64 | libbox 共享核心已原机处理 TCP/UDP/DNS | libbox 共享核心已原机处理 TCP/UDP/DNS |
-| 系统接入 | Transparent Proxy | Packet Tunnel | Packet Tunnel | VpnService 模拟器 direct DNS/HTTPS 通过 | 原生客户端/安装事务缺失 | 独立服务/TProxy/安装升级恢复；Debian/Fedora 45/Arch 完整来宾的安装、resolved split DNS socket 路径与升级回滚通过；原生 NSS 待做 |
+| 系统接入 | Transparent Proxy | Packet Tunnel | Packet Tunnel | VpnService 模拟器 direct DNS/HTTPS 通过 | SCM 控制面已接线；无驱动/WFP，不能接管系统流量 | 独立服务/TProxy/安装升级恢复；Debian/Fedora 45/Arch 完整来宾的安装、resolved split DNS socket 路径与升级回滚通过；原生 NSS 待做 |
 | 核心进程生命周期 | 已有 | 内嵌核心 | 内嵌核心 | 内嵌核心 | Job 原子创建/独立回收原机通过 | 父死亡信号/直接子进程回收原机通过 |
 | 原生产品 UI | 已有 | 大拨盘/触感 | 遥控器 | 原生拨盘、共享场景编辑、文件/在线来源预览更新、离线规则 | 缺失 | 缺失 |
 | 自动场景 | 已有 | Swift 自动驾驶＋共享 Go picker | 需逐项核对 | 共享 Go 选择器；连接前 SSID/地区已接入，连接中自动观察待做 | 缺失 | 缺失 |
@@ -404,3 +404,7 @@ SHA256 校验后，以只读 base + 一次性 overlay 启动，保留各自内�
 使升级被拒（只放行 `/usr/lib/systemd/system/service.d/*.conf` 的 root 文件）。
 证据见[多发行版验收](../verification/linux-multidistro.md)。强杀矩阵仍只有 Debian；
 原生 NSS 调用者归因、Windows SCM/WFP 与其余目标继续推进。
+
+## 2026-12-01 Windows SCM 控制面
+
+Windows 已接 SCM 生命周期和与 Linux 同源的连接事务，见 [服务边界](../agent/windows-service.md) 与 [交付拆分](windows-client.md)。当前系统入口固定不可用，没有 WFP、安装包或桌面界面。windows-latest 只证明编译和单测，不是真机验收。

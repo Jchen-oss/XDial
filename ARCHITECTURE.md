@@ -78,9 +78,9 @@ IPv6 接口地址（临时地址在稳定网络上轮换）不进入比较；Pro
 macOS 已绑定 flow 的接口是系统既有裁决（上述纯 link-local 绑定流已在接入前留在 Underlay），经认证且有长度上限的 metadata 传给 sing-box；
 Scenario 先选 Line，仅最终属于 Direct 的 flow 恢复该绑定，其他 Line 不继承它。
 
-本机 SOCKS5 由 Provider 持有 `127.0.0.1:<port>`，只接受本机无认证 TCP CONNECT，不设置
-系统代理、不监听其他地址。每条连接在接入时取得当前 generation 的会话入口，与系统 flow
-共用 relay 登记、换代排空和停止关闭；端口不随 Switch 重建。客户端主机名只放行可打印字节，
+本机 SOCKS5 由 Provider 持有 `127.0.0.1:<port>`，只接受本机无认证 TCP CONNECT 与
+UDP ASSOCIATE，不设置系统代理、不监听其他地址。每条连接在接入时取得当前 generation 的会话入口，与系统 flow
+共用 relay 登记、换代排空和停止关闭；端口不随 Switch 重建。客户端主机名在握手与每个 UDP 数据报中都只放行可打印字节，
 不能携带 Provider 的 flow metadata；该入口没有应用身份，只命中 Scenario 的非应用规则。
 
 连接方式是 `ConnectionReport.ingress`，由宿主在完整连接开始时按 App 偏好写入，Switch 沿用
@@ -359,6 +359,8 @@ Box 与候选 Box；平台只提供原始端点和 OS 进程事实，出口/DNS/
 旧流等待平台的有界排空/退休操作；停止先禁止接流，再关闭代际。接流 worker 不持
 系统回调锁，不能从关闭回调同步重入等待该流退出的生命周期操作。此接口的存在
 不代表 OS 拦截器或安装事务已就绪。见 [原生流入口](core/libbox/native_flow.go)。
+
+Windows SCM 控制面见 [服务边界](docs/agent/windows-service.md)。它复用同一连接事务，当前系统入口固定不可用，不安装 WFP、路由或 DNS。
 
 Linux TProxy 适配独立持有稳定 sing-box listener/UDP NAT，内核原目标进入同一
 generation Router；进程事实由 sing-box 从 OS 查询。捕获 mark 与核心/透明回包的
