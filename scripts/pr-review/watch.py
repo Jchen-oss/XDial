@@ -76,7 +76,7 @@ def sync_ops_checkout(ops_dir: Path) -> None:
     last_err = ""
     for _ in range(3):
         proc = subprocess.run(
-            ["git", "-C", str(ops_dir), "fetch", "-q", "origin", "main"],
+            ["git", "-C", str(ops_dir), "fetch", "-q", "origin", "main:refs/remotes/origin/main"],
             capture_output=True,
             text=True,
             timeout=60,
