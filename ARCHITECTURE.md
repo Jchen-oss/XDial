@@ -360,6 +360,8 @@ Box 与候选 Box；平台只提供原始端点和 OS 进程事实，出口/DNS/
 系统回调锁，不能从关闭回调同步重入等待该流退出的生命周期操作。此接口的存在
 不代表 OS 拦截器或安装事务已就绪。见 [原生流入口](core/libbox/native_flow.go)。
 
+Windows SCM 控制面见 [服务边界](docs/agent/windows-service.md)。它复用同一连接事务，当前系统入口固定不可用，不安装 WFP、路由或 DNS。
+
 Linux TProxy 适配独立持有稳定 sing-box listener/UDP NAT，内核原目标进入同一
 generation Router；进程事实由 sing-box 从 OS 查询。捕获 mark 与核心/透明回包的
 绕过 mark 必须由权限事务独立预留，配置和候选均验证完整保护；协议自建 socket

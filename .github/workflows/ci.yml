@@ -210,4 +210,34 @@ jobs:
           paths: |
             build/linux-service/xdial-service-linux-amd64.tar.gz
             build/linux-service/xdial-service-linux-arm64.tar.gz
-      - run: echo "Windows — no distributable client on this revision." >> "$GITHUB_STEP_SUMMARY"
+      - run: echo "Windows service control plane is built by the Windows job. This revision has no distributable client and no WFP ingress." >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows (service control plane)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: prepare patched Go dependencies
+        shell: bash
+        run: bash scripts/prepare-patched-go-mod.sh
+      - name: vet, test, and build the service
+        shell: bash
+        run: |
+          export GOWORK="$(cygpath -w "$PWD/build/patched-go/xdial.work")"
+          export GOFLAGS=
+          # Linux CI already runs gofmt. Windows checkout rewrites LF as CRLF, so
+          # gofmt -l here reports every file and is not a formatting signal.
+          # cmd/xdial still uses Unix flock and is not this service CLI.
+          go vet ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/
+          go test ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/ -count=1
+          mkdir -p build/windows/amd64 build/windows/arm64
+          GOARCH=amd64 go build -o build/windows/amd64/xdial-service.exe ./cmd/xdial-service/
+          GOARCH=arm64 go build -o build/windows/arm64/xdial-service.exe ./cmd/xdial-service/
+      - name: record the control-plane boundary
+        shell: bash
+        run: echo "Windows SCM control plane built. No WFP ingress and no distributable installer on this revision." >> "$GITHUB_STEP_SUMMARY"
