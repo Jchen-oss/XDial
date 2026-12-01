@@ -255,6 +255,17 @@ final class StoreUpdateRecoveryAgent {
                 elapsedSeconds: elapsedSeconds
             )
 
+        case .waitForBundle:
+            // appinstalld can briefly leave Info.plist or the executable
+            // unreadable while replacing the bundle. Keep polling the same
+            // recovery window instead of abandoning the recovery intent.
+            scheduleNextStep(
+                generation: generation,
+                trigger: trigger,
+                stepIndex: stepIndex,
+                elapsedSeconds: elapsedSeconds
+            )
+
         case let .waitAndRetry(targetFingerprint):
             // Give appinstalld a few seconds to swap the bundle on disk before
             // attempting a same-fingerprint relaunch; if the bundle swaps first,

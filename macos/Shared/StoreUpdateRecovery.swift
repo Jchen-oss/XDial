@@ -109,6 +109,8 @@ enum StoreUpdateRecoveryPolicy {
         /// installcoordinationd terminated it before swapping the bundle on disk.
         /// Wait for the swap / RBSPreventLaunchLimitation to settle, then relaunch.
         case waitAndRetry(targetFingerprint: String)
+        /// The bundle is temporarily unreadable during an in-place replacement.
+        case waitForBundle
     }
 
     struct HostLaunchReconnect: Equatable {
@@ -131,11 +133,13 @@ enum StoreUpdateRecoveryPolicy {
               state.isSupportedSchema,
               state.wantsConnection,
               !state.cleanQuit,
-              !hostIsRunning,
-              let onDiskFingerprint,
-              !onDiskFingerprint.isEmpty
+              !hostIsRunning
         else {
             return .none
+        }
+
+        guard let onDiskFingerprint, !onDiskFingerprint.isEmpty else {
+            return .waitForBundle
         }
 
         let bundleChanged = !state.hostBundleFingerprint.isEmpty

@@ -105,6 +105,42 @@ final class StoreUpdateRecoveryTests: XCTestCase {
         )
     }
 
+    func testAgentRetriesWhenBundleFingerprintIsTemporarilyUnreadable() {
+        let state = StoreUpdateRecoveryState(
+            wantsConnection: true,
+            cleanQuit: false,
+            hostBundleFingerprint: "v=0.1.0|b=106",
+            hostPID: 90291
+        )
+        XCTAssertEqual(
+            StoreUpdateRecoveryPolicy.evaluateAgent(
+                state: state,
+                onDiskFingerprint: nil,
+                hostIsRunning: false
+            ),
+            .waitForBundle
+        )
+        XCTAssertEqual(
+            StoreUpdateRecoveryPolicy.evaluateAgent(
+                state: state,
+                onDiskFingerprint: "",
+                hostIsRunning: false
+            ),
+            .waitForBundle
+        )
+
+        var cleanQuit = state
+        cleanQuit.cleanQuit = true
+        XCTAssertEqual(
+            StoreUpdateRecoveryPolicy.evaluateAgent(
+                state: cleanQuit,
+                onDiskFingerprint: nil,
+                hostIsRunning: false
+            ),
+            .none
+        )
+    }
+
     func testAgentWaitsAndRetriesWhileBundleSwapInFlightThenRespectsCooldown() {
         let current = "v=0.1.0|b=106|r=aaa|m=1|s=10"
         let now = Date(timeIntervalSince1970: 1_800_000_000)
