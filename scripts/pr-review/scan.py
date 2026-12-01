@@ -4,10 +4,14 @@
 Design invariants (see docs/agent/pr-review.md):
 - Runs strictly from origin/main via a clean ops checkout; never executes PR code.
 - Treats PR titles, bodies, diffs, branch names, and comments as untrusted data.
+- Paginates all GitHub collections completely and fails closed on any truncation.
 - Only accepts structured xdial-review markers authored by the trusted reviewer
   account on the exact current head commit_id.
+- Decouples read-only review and product confirmation from pending CI so product
+  decisions are never delayed by CI queues.
 - Allows --admin merge ONLY for the narrow fork-PR default-CodeQL exception when
-  every other CI, review, approval, and thread gate is verified green live.
+  live branch rules and classic branch protection are fetched and positively
+  verified satisfied with missing default CodeQL as the sole unsatisfied rule.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import quote
 
 DEFAULT_REPO = "xindong/XDial"
 DEFAULT_REVIEWER = "dashhuang"
@@ -64,6 +69,22 @@ TRUSTED_FORK_ASSOCIATIONS = frozenset(
     {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
 )
 
+APPROVAL_ELIGIBLE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+# Branch ruleset types that cannot block an ordinary PR merge commit.
+BENIGN_NON_MERGE_RULE_TYPES = frozenset(
+    {
+        "repository_name",
+        "branch_name",
+        "tag_name",
+        "deletion",
+        "creation",
+        "non_fast_forward",
+    }
+)
+
+MAX_GRAPHQL_PAGES = 50
+
 MARKER_RE = re.compile(
     r"^<!--\s*xdial-review\s+"
     r"head=(?P<head>[0-9a-f]{40})\s+"
@@ -82,7 +103,7 @@ SENSITIVE_CI_PREFIXES = (
 
 SENSITIVE_CI_EXACT = frozenset(
     {
-        "Makefile",
+        "makefile",
         "go.mod",
         "go.sum",
         "go.work",
@@ -106,8 +127,8 @@ SENSITIVE_CI_SUFFIXES = (
 
 SENSITIVE_CI_BASENAMES = frozenset(
     {
-        "Makefile",
-        "Dockerfile",
+        "makefile",
+        "dockerfile",
         "gradlew",
         "gradlew.bat",
         "gradle-wrapper.properties",
@@ -117,76 +138,82 @@ SENSITIVE_CI_BASENAMES = frozenset(
     }
 )
 
-OPEN_PRS_GRAPHQL = """
-query($owner: String!, $repo: String!, $after: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequests(states: OPEN, first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        title
-        url
+PR_FIELDS_FRAGMENT = """
+number
+title
+url
+state
+isDraft
+createdAt
+updatedAt
+baseRefName
+baseRefOid
+baseRef { target { oid } }
+headRefName
+headRefOid
+changedFiles
+authorAssociation
+isCrossRepository
+mergeable
+mergeStateStatus
+reviewDecision
+author { login }
+labels(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes { name }
+}
+reviewThreads(first: 100) {
+  totalCount
+  pageInfo { hasNextPage endCursor }
+  nodes { isResolved isOutdated }
+}
+reviews(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    state
+    body
+    submittedAt
+    authorAssociation
+    author { login }
+    commit { oid }
+  }
+}
+comments(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    createdAt
+    updatedAt
+    body
+    author { login }
+  }
+}
+commits(last: 1) {
+  nodes {
+    commit {
+      oid
+      committedDate
+      pushedDate
+      statusCheckRollup {
         state
-        isDraft
-        createdAt
-        updatedAt
-        baseRefName
-        headRefName
-        headRefOid
-        authorAssociation
-        isCrossRepository
-        mergeable
-        mergeStateStatus
-        author { login }
-        labels(first: 30) { nodes { name } }
-        reviewThreads(first: 100) {
-          totalCount
-          nodes { isResolved isOutdated }
-        }
-        reviews(last: 100) {
+        contexts(first: 100) {
+          pageInfo { hasNextPage endCursor }
           nodes {
-            state
-            body
-            submittedAt
-            author { login }
-            commit { oid }
-          }
-        }
-        comments(last: 30) {
-          nodes {
-            createdAt
-            updatedAt
-            body
-            author { login }
-          }
-        }
-        commits(last: 1) {
-          nodes {
-            commit {
-              oid
-              committedDate
-              pushedDate
-              statusCheckRollup {
-                state
-                contexts(first: 100) {
-                  nodes {
-                    __typename
-                    ... on CheckRun {
-                      name
-                      status
-                      conclusion
-                      startedAt
-                      completedAt
-                      checkSuite { workflowRun { workflow { name } } }
-                    }
-                    ... on StatusContext {
-                      context
-                      state
-                      createdAt
-                    }
-                  }
-                }
+            __typename
+            ... on CheckRun {
+              name
+              status
+              conclusion
+              startedAt
+              completedAt
+              checkSuite {
+                createdAt
+                workflowRun { workflow { name } }
               }
+            }
+            ... on StatusContext {
+              context
+              state
+              createdAt
             }
           }
         }
@@ -196,40 +223,82 @@ query($owner: String!, $repo: String!, $after: String) {
 }
 """
 
-SINGLE_PR_GRAPHQL = """
-query($owner: String!, $repo: String!, $number: Int!) {
+OPEN_PRS_GRAPHQL = f"""
+query($owner: String!, $repo: String!, $after: String) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequests(states: OPEN, first: 50, after: $after, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        {PR_FIELDS_FRAGMENT}
+      }}
+    }}
+  }}
+}}
+"""
+
+SINGLE_PR_GRAPHQL = f"""
+query($owner: String!, $repo: String!, $number: Int!) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequest(number: $number) {{
+      {PR_FIELDS_FRAGMENT}
+    }}
+  }}
+}}
+"""
+
+PR_LABELS_PAGE_GRAPHQL = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      number
-      title
-      url
-      state
-      isDraft
-      createdAt
-      updatedAt
-      baseRefName
-      headRefName
-      headRefOid
-      authorAssociation
-      isCrossRepository
-      mergeable
-      mergeStateStatus
-      author { login }
-      labels(first: 30) { nodes { name } }
-      reviewThreads(first: 100) {
+      labels(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { name }
+      }
+    }
+  }
+}
+"""
+
+PR_THREADS_PAGE_GRAPHQL = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
         totalCount
+        pageInfo { hasNextPage endCursor }
         nodes { isResolved isOutdated }
       }
-      reviews(last: 100) {
+    }
+  }
+}
+"""
+
+PR_REVIEWS_PAGE_GRAPHQL = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           state
           body
           submittedAt
+          authorAssociation
           author { login }
           commit { oid }
         }
       }
-      comments(last: 30) {
+    }
+  }
+}
+"""
+
+PR_COMMENTS_PAGE_GRAPHQL = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           createdAt
           updatedAt
@@ -237,31 +306,36 @@ query($owner: String!, $repo: String!, $number: Int!) {
           author { login }
         }
       }
-      commits(last: 1) {
-        nodes {
-          commit {
-            oid
-            committedDate
-            pushedDate
-            statusCheckRollup {
-              state
-              contexts(first: 100) {
-                nodes {
-                  __typename
-                  ... on CheckRun {
-                    name
-                    status
-                    conclusion
-                    startedAt
-                    completedAt
-                    checkSuite { workflowRun { workflow { name } } }
-                  }
-                  ... on StatusContext {
-                    context
-                    state
-                    createdAt
-                  }
+    }
+  }
+}
+"""
+
+COMMIT_CONTEXTS_PAGE_GRAPHQL = """
+query($owner: String!, $repo: String!, $oid: GitObjectID!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    object(oid: $oid) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name
+                status
+                conclusion
+                startedAt
+                completedAt
+                checkSuite {
+                  createdAt
+                  workflowRun { workflow { name } }
                 }
+              }
+              ... on StatusContext {
+                context
+                state
+                createdAt
               }
             }
           }
@@ -319,6 +393,23 @@ def run_gh(args: list[str], timeout: int = 90) -> str:
             raise RateLimitError(err)
         raise CommandError(f"gh {' '.join(args[:4])} failed (exit {proc.returncode}): {err}")
     return proc.stdout
+
+
+def run_graphql(query: str, variables: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
+    args = ["api", "graphql", "--hostname", "github.com", "-f", f"query={query}"]
+    for key, value in variables.items():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            args.extend(["-F", f"{key}={'true' if value else 'false'}"])
+        elif isinstance(value, int):
+            args.extend(["-F", f"{key}={value}"])
+        else:
+            args.extend(["-f", f"{key}={value}"])
+    data = json.loads(run_gh(args, timeout=timeout))
+    if data.get("errors"):
+        raise CommandError(f"GraphQL errors: {data['errors']}")
+    return data["data"]
 
 
 def parse_iso8601(value: str | None) -> datetime | None:
@@ -423,6 +514,21 @@ def has_reviewer_approval_on_head(
     return (latest_state == "APPROVED", latest_ts)
 
 
+def extract_changed_paths(file_entries: list[dict[str, Any]]) -> list[str]:
+    """Extract both current and previous paths so renames cannot hide sensitive files."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in file_entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("filename", "previous_filename"):
+            raw = str(entry.get(key) or "").strip()
+            if raw and raw not in seen:
+                seen.add(raw)
+                paths.append(raw)
+    return paths
+
+
 def is_sensitive_ci_path(path: str) -> bool:
     normalized = path.strip().replace("\\", "/")
     while normalized.startswith("./"):
@@ -430,15 +536,15 @@ def is_sensitive_ci_path(path: str) -> bool:
     normalized = normalized.lstrip("/")
     if not normalized:
         return True
-    if normalized in SENSITIVE_CI_EXACT:
+    lower = normalized.lower()
+    if lower in SENSITIVE_CI_EXACT:
         return True
     for prefix in SENSITIVE_CI_PREFIXES:
-        if normalized.startswith(prefix):
+        if lower.startswith(prefix):
             return True
-    base = normalized.rsplit("/", 1)[-1]
+    base = lower.rsplit("/", 1)[-1]
     if base in SENSITIVE_CI_BASENAMES:
         return True
-    lower = normalized.lower()
     for suffix in SENSITIVE_CI_SUFFIXES:
         if lower.endswith(suffix):
             return True
@@ -451,9 +557,12 @@ def classify_fork_ci_safety(
     author_association: str,
     changed_files: list[str],
     trusted_fork_authors: set[str] | frozenset[str] = frozenset(),
+    files_truncated: bool = False,
 ) -> tuple[bool, list[str]]:
     """Return (auto_approve_allowed, reasons_if_blocked)."""
     reasons: list[str] = []
+    if files_truncated:
+        reasons.append("changed file list truncated; cannot verify all paths")
     if not changed_files:
         reasons.append("changed file list unavailable")
     sensitive = [p for p in changed_files if is_sensitive_ci_path(p)]
@@ -466,24 +575,65 @@ def classify_fork_ci_safety(
     return (len(reasons) == 0, reasons)
 
 
-def summarize_checks(pr: dict[str, Any]) -> dict[str, Any]:
-    """Normalize CheckRun / StatusContext nodes on the latest commit."""
-    commit_nodes = ((pr.get("commits") or {}).get("nodes") or [])
+def detect_pr_truncation(pr: dict[str, Any]) -> list[str]:
+    """Detect any truncated GraphQL connection so merge gates always fail closed."""
+    truncated: list[str] = []
+
+    def _check_conn(field_name: str, conn: dict[str, Any] | None) -> None:
+        if not isinstance(conn, dict):
+            return
+        page = conn.get("pageInfo") or {}
+        if page.get("hasNextPage") or page.get("hasPreviousPage"):
+            truncated.append(field_name)
+
+    _check_conn("labels", pr.get("labels"))
+
+    threads_conn = pr.get("reviewThreads")
+    if isinstance(threads_conn, dict):
+        page = threads_conn.get("pageInfo") or {}
+        nodes = threads_conn.get("nodes") or []
+        total = threads_conn.get("totalCount")
+        if (
+            page.get("hasNextPage")
+            or page.get("hasPreviousPage")
+            or (isinstance(total, int) and total > len(nodes))
+        ):
+            truncated.append("reviewThreads")
+
+    _check_conn("reviews", pr.get("reviews"))
+    _check_conn("comments", pr.get("comments"))
+
+    commit_nodes = (pr.get("commits") or {}).get("nodes") or []
     commit = (commit_nodes[-1].get("commit") or {}) if commit_nodes else {}
     rollup = commit.get("statusCheckRollup") or {}
-    raw_contexts = ((rollup.get("contexts") or {}).get("nodes") or [])
+    _check_conn("statusCheckRollup.contexts", rollup.get("contexts"))
 
-    # Deduplicate by (workflow, name), keeping the latest entry by startedAt/completedAt.
-    latest_by_name: dict[str, dict[str, Any]] = {}
-    codeql_checks: list[dict[str, Any]] = []
+    return truncated
+
+
+def summarize_checks(pr: dict[str, Any]) -> dict[str, Any]:
+    """Normalize CheckRun / StatusContext nodes on the latest commit."""
+    commit_nodes = (pr.get("commits") or {}).get("nodes") or []
+    commit = (commit_nodes[-1].get("commit") or {}) if commit_nodes else {}
+    rollup = commit.get("statusCheckRollup") or {}
+    raw_contexts = (rollup.get("contexts") or {}).get("nodes") or []
+
+    # Deduplicate by (workflow, name) so distinct workflows with identical job names
+    # (e.g., CodeQL vs CodeQL - Code Quality) never overwrite each other.
+    latest_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    codeql_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     earliest_pending_at: str | None = None
+    earliest_ci_suite_created_at: str | None = None
+    has_queued_without_timestamp = False
 
     for ctx in raw_contexts:
         typename = ctx.get("__typename")
         if typename == "CheckRun":
             name = str(ctx.get("name") or "")
+            check_suite = ctx.get("checkSuite") or {}
+            suite_created_at = check_suite.get("createdAt")
             workflow = str(
-                (((ctx.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name")
+                ((check_suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
                 or ""
             )
             status = str(ctx.get("status") or "").upper()
@@ -497,17 +647,43 @@ def summarize_checks(pr: dict[str, Any]) -> dict[str, Any]:
                 "conclusion": conclusion,
                 "startedAt": started_at,
                 "completedAt": completed_at,
+                "suiteCreatedAt": suite_created_at,
             }
-            if name == "CodeQL" or workflow in CODEQL_WORKFLOW_NAMES:
-                codeql_checks.append(entry)
-            prev = latest_by_name.get(name)
-            ts_new = str(completed_at or started_at or "")
-            ts_old = str((prev or {}).get("completedAt") or (prev or {}).get("startedAt") or "")
+            key = (workflow, name)
+            ts_new = str(completed_at or started_at or suite_created_at or "")
+
+            prev = latest_by_key.get(key)
+            ts_old = str(
+                (prev or {}).get("completedAt")
+                or (prev or {}).get("startedAt")
+                or (prev or {}).get("suiteCreatedAt")
+                or ""
+            )
             if prev is None or ts_new >= ts_old:
-                latest_by_name[name] = entry
+                latest_by_key[key] = entry
+
+            if name == "CodeQL" or workflow in CODEQL_WORKFLOW_NAMES:
+                prev_cq = codeql_by_key.get(key)
+                ts_cq_old = str(
+                    (prev_cq or {}).get("completedAt")
+                    or (prev_cq or {}).get("startedAt")
+                    or (prev_cq or {}).get("suiteCreatedAt")
+                    or ""
+                )
+                if prev_cq is None or ts_new >= ts_cq_old:
+                    codeql_by_key[key] = entry
+
+            if workflow == "CI" and suite_created_at:
+                if earliest_ci_suite_created_at is None or suite_created_at < earliest_ci_suite_created_at:
+                    earliest_ci_suite_created_at = suite_created_at
+
             if status != "COMPLETED":
-                if started_at and (earliest_pending_at is None or started_at < earliest_pending_at):
-                    earliest_pending_at = started_at
+                pending_ts = started_at or suite_created_at
+                if pending_ts:
+                    if earliest_pending_at is None or pending_ts < earliest_pending_at:
+                        earliest_pending_at = pending_ts
+                else:
+                    has_queued_without_timestamp = True
         elif typename == "StatusContext":
             name = str(ctx.get("context") or "")
             state = str(ctx.get("state") or "").upper()
@@ -521,40 +697,85 @@ def summarize_checks(pr: dict[str, Any]) -> dict[str, Any]:
                 "conclusion": conclusion,
                 "startedAt": created_at,
                 "completedAt": created_at if status == "COMPLETED" else None,
+                "suiteCreatedAt": created_at,
             }
-            latest_by_name[name] = entry
-            if status != "COMPLETED" and created_at:
-                if earliest_pending_at is None or created_at < earliest_pending_at:
-                    earliest_pending_at = created_at
+            key = ("", name)
+            prev = latest_by_key.get(key)
+            ts_new = str(created_at or "")
+            ts_old = str((prev or {}).get("startedAt") or "")
+            if prev is None or ts_new >= ts_old:
+                latest_by_key[key] = entry
+            if status != "COMPLETED":
+                if created_at:
+                    if earliest_pending_at is None or created_at < earliest_pending_at:
+                        earliest_pending_at = created_at
+                else:
+                    has_queued_without_timestamp = True
 
     missing_required: list[str] = []
     pending_required: list[str] = []
     failed_checks: list[str] = []
     pending_other: list[str] = []
+    matched_required_keys: set[tuple[str, str]] = set()
 
     for req_name in REQUIRED_CI_JOBS:
-        entry = latest_by_name.get(req_name)
+        entry = latest_by_key.get(("CI", req_name))
+        matched_key: tuple[str, str] | None = ("CI", req_name) if entry is not None else None
+        if entry is None:
+            entry = latest_by_key.get(("", req_name))
+            if entry is not None:
+                matched_key = ("", req_name)
         if entry is None:
             missing_required.append(req_name)
-        elif entry["status"] != "COMPLETED":
-            pending_required.append(req_name)
-        elif entry["conclusion"] != "SUCCESS":
-            failed_checks.append(f"{req_name} ({entry['conclusion'] or entry['status']})")
+        else:
+            if matched_key is not None:
+                matched_required_keys.add(matched_key)
+            if entry["status"] != "COMPLETED":
+                pending_required.append(req_name)
+            elif entry["conclusion"] != "SUCCESS":
+                failed_checks.append(f"{req_name} ({entry['conclusion'] or entry['status']})")
 
-    for name, entry in latest_by_name.items():
-        if name in REQUIRED_CI_JOBS:
+    for key, entry in latest_by_key.items():
+        if key in matched_required_keys:
             continue
+        display_name = entry["name"] if not entry["workflow"] else f"{entry['workflow']}/{entry['name']}"
         if entry["status"] != "COMPLETED":
-            pending_other.append(name)
-        elif entry["conclusion"] in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED", "ERROR"):
-            failed_checks.append(f"{name} ({entry['conclusion']})")
+            pending_other.append(entry["name"])
+        elif entry["conclusion"] in (
+            "FAILURE",
+            "TIMED_OUT",
+            "ACTION_REQUIRED",
+            "CANCELLED",
+            "ERROR",
+            "STARTUP_FAILURE",
+        ):
+            failed_checks.append(f"{display_name} ({entry['conclusion']})")
 
+    # Passing check names by raw context name (every workflow entry with that name must pass).
+    entries_by_name: dict[str, list[dict[str, Any]]] = {}
+    for entry in latest_by_key.values():
+        entries_by_name.setdefault(entry["name"], []).append(entry)
+    passed_check_names = sorted(
+        name
+        for name, entries in entries_by_name.items()
+        if entries and all(e["status"] == "COMPLETED" and e["conclusion"] == "SUCCESS" for e in entries)
+    )
+
+    codeql_checks = list(codeql_by_key.values())
     codeql_failed = [
         c["name"]
         for c in codeql_checks
         if c["status"] == "COMPLETED" and c["conclusion"] not in ("SUCCESS", "SKIPPED", "NEUTRAL")
     ]
     codeql_pending = [c["name"] for c in codeql_checks if c["status"] != "COMPLETED"]
+
+    head_pushed_at = commit.get("pushedDate") or commit.get("committedDate") or pr.get("updatedAt")
+
+    # Determine reliable wait-start timestamp for CI stall detection even when jobs
+    # are queued without startedAt or required jobs never spawned at all.
+    ci_wait_since: str | None = earliest_pending_at
+    if ci_wait_since is None and (missing_required or pending_required or pending_other or has_queued_without_timestamp):
+        ci_wait_since = earliest_ci_suite_created_at or head_pushed_at
 
     all_required_green = (
         len(missing_required) == 0
@@ -569,11 +790,13 @@ def summarize_checks(pr: dict[str, Any]) -> dict[str, Any]:
         "pending_required": pending_required,
         "pending_other": pending_other,
         "failed_checks": failed_checks,
+        "passed_check_names": passed_check_names,
         "codeql_present": len(codeql_checks) > 0,
         "codeql_failed": codeql_failed,
         "codeql_pending": codeql_pending,
         "earliest_pending_at": earliest_pending_at,
-        "head_pushed_at": commit.get("pushedDate") or commit.get("committedDate"),
+        "ci_wait_since": ci_wait_since,
+        "head_pushed_at": head_pushed_at,
     }
 
 
@@ -581,7 +804,7 @@ def summarize_bot_reviews(pr: dict[str, Any], head_sha: str) -> dict[str, Any]:
     """Detect whether Greptile / ChatGPT Codex finished reviewing the current head."""
     greptile_done = False
     codex_done = False
-    for comment in ((pr.get("comments") or {}).get("nodes") or []):
+    for comment in (pr.get("comments") or {}).get("nodes") or []:
         author = ((comment.get("author") or {}).get("login") or "").lower()
         body = str(comment.get("body") or "")
         if "greptile" in author and head_sha.lower() in body.lower():
@@ -589,7 +812,7 @@ def summarize_bot_reviews(pr: dict[str, Any], head_sha: str) -> dict[str, Any]:
         if "codex" in author and head_sha.lower() in body.lower():
             if '"status":"completed"' in body or '"status": "completed"' in body or "Completed" in body:
                 codex_done = True
-    for review in ((pr.get("reviews") or {}).get("nodes") or []):
+    for review in (pr.get("reviews") or {}).get("nodes") or []:
         author = ((review.get("author") or {}).get("login") or "").lower()
         commit_oid = ((review.get("commit") or {}).get("oid") or "").lower()
         if commit_oid != head_sha.lower():
@@ -603,6 +826,163 @@ def summarize_bot_reviews(pr: dict[str, Any], head_sha: str) -> dict[str, Any]:
         "codex_done": codex_done,
         "any_bot_done": greptile_done or codex_done,
     }
+
+
+def _collect_eligible_reviewer_states(
+    reviews: list[dict[str, Any]],
+    *,
+    pr_author: str,
+    head_sha: str,
+    assume_reviewer_approved: bool = False,
+    reviewer: str = DEFAULT_REVIEWER,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return latest decisive review state per eligible reviewer (all commits, current head)."""
+    latest_all: dict[str, tuple[str, str]] = {}
+    latest_head: dict[str, tuple[str, str]] = {}
+    pr_author_lower = pr_author.lower()
+    head_lower = head_sha.lower()
+
+    for review in reviews:
+        state = str(review.get("state") or "").upper()
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            continue
+        login = ((review.get("author") or {}).get("login") or "").strip().lower()
+        if not login or login == pr_author_lower:
+            continue
+        assoc = str(review.get("authorAssociation") or "").upper()
+        if assoc not in APPROVAL_ELIGIBLE_ASSOCIATIONS:
+            continue
+        ts = str(review.get("submittedAt") or "")
+        prev_all = latest_all.get(login)
+        if prev_all is None or ts >= prev_all[0]:
+            latest_all[login] = (ts, state)
+
+        commit_oid = ((review.get("commit") or {}).get("oid") or "").strip().lower()
+        if commit_oid == head_lower:
+            prev_head = latest_head.get(login)
+            if prev_head is None or ts >= prev_head[0]:
+                latest_head[login] = (ts, state)
+
+    all_states = {login: state for login, (_, state) in latest_all.items()}
+    head_states = {login: state for login, (_, state) in latest_head.items()}
+
+    if assume_reviewer_approved:
+        rev_lower = reviewer.lower()
+        if rev_lower and rev_lower != pr_author_lower:
+            all_states[rev_lower] = "APPROVED"
+            head_states[rev_lower] = "APPROVED"
+
+    return all_states, head_states
+
+
+def verify_admin_fork_codeql_rules(
+    *,
+    branch_rules: list[dict[str, Any]] | None,
+    classic_branch_protection: bool | None,
+    reviews: list[dict[str, Any]],
+    pr_author: str,
+    head_sha: str,
+    review_decision: str | None,
+    unresolved_threads: int,
+    checks: dict[str, Any],
+    base_ref_oid: str | None = None,
+    base_branch_head_oid: str | None = None,
+    assume_reviewer_approved: bool = False,
+    reviewer: str = DEFAULT_REVIEWER,
+) -> list[str]:
+    """Verify every active base-branch rule so --admin can ONLY bypass missing fork CodeQL."""
+    blockers: list[str] = []
+
+    if branch_rules is None:
+        return ["branch rules unavailable; refusing --admin fork-CodeQL bypass"]
+    if classic_branch_protection is not False:
+        return ["classic branch protection enabled or unverified; refusing --admin fork-CodeQL bypass"]
+
+    decision = (review_decision or "").upper()
+    if decision == "CHANGES_REQUESTED":
+        blockers.append("GitHub reviewDecision is CHANGES_REQUESTED")
+    elif decision == "REVIEW_REQUIRED" and not assume_reviewer_approved:
+        blockers.append("GitHub reviewDecision is REVIEW_REQUIRED")
+
+    all_states, head_states = _collect_eligible_reviewer_states(
+        reviews,
+        pr_author=pr_author,
+        head_sha=head_sha,
+        assume_reviewer_approved=assume_reviewer_approved,
+        reviewer=reviewer,
+    )
+    active_cr = sorted(login for login, state in all_states.items() if state == "CHANGES_REQUESTED")
+    if active_cr:
+        blockers.append("active CHANGES_REQUESTED review(s) from: " + ", ".join(active_cr))
+
+    approved_all = sum(1 for state in all_states.values() if state == "APPROVED")
+    approved_on_head = sum(1 for state in head_states.values() if state == "APPROVED")
+    passed_names = set(checks.get("passed_check_names") or [])
+    has_codeql_gap_rule = False
+
+    for rule in branch_rules:
+        rtype = str(rule.get("type") or "")
+        params = rule.get("parameters") or {}
+
+        if rtype in BENIGN_NON_MERGE_RULE_TYPES:
+            continue
+        if rtype == "code_scanning":
+            tools = params.get("code_scanning_tools") or []
+            if not tools:
+                blockers.append("code_scanning rule has empty tool list")
+                continue
+            non_codeql = [str(t.get("tool") or "") for t in tools if str(t.get("tool") or "") != "CodeQL"]
+            if non_codeql:
+                blockers.append("code_scanning requires non-CodeQL tool(s): " + ", ".join(non_codeql))
+            else:
+                has_codeql_gap_rule = True
+        elif rtype == "code_quality":
+            has_codeql_gap_rule = True
+        elif rtype == "pull_request":
+            allowed_methods = params.get("allowed_merge_methods")
+            if allowed_methods is not None and "merge" not in allowed_methods:
+                blockers.append("pull_request rule disallows merge commits")
+            if params.get("require_code_owner_review"):
+                blockers.append("pull_request rule requires code owner review")
+            if params.get("required_reviewers"):
+                blockers.append("pull_request rule requires specific reviewers")
+            if params.get("require_last_push_approval"):
+                blockers.append("pull_request rule requires last-push approval (unverified)")
+            if params.get("required_review_thread_resolution") and unresolved_threads > 0:
+                blockers.append(f"{unresolved_threads} unresolved review thread(s)")
+            known_pr_require_keys = {
+                "required_approving_review_count",
+                "required_reviewers",
+                "require_code_owner_review",
+                "require_last_push_approval",
+                "required_review_thread_resolution",
+                "require_extra_approval_for_unattributed_changes",
+            }
+            for k, v in params.items():
+                if k.startswith("require") and k not in known_pr_require_keys and v:
+                    blockers.append(f"unsupported pull_request requirement: {k}")
+
+            req_count = int(params.get("required_approving_review_count") or 0)
+            if params.get("require_extra_approval_for_unattributed_changes"):
+                req_count += 1
+            actual_count = approved_on_head if params.get("dismiss_stale_reviews_on_push") else approved_all
+            if actual_count < req_count:
+                blockers.append(f"pull_request rule requires {req_count} eligible approval(s), found {actual_count}")
+        elif rtype == "required_status_checks":
+            if params.get("strict_required_status_checks_policy"):
+                if not base_ref_oid or not base_branch_head_oid or base_ref_oid.lower() != base_branch_head_oid.lower():
+                    blockers.append("strict_required_status_checks_policy requires branch up-to-date with base")
+            for item in params.get("required_status_checks") or []:
+                ctx = str(item.get("context") or "").strip()
+                if ctx and ctx not in passed_names:
+                    blockers.append(f"required status check not passing: {ctx}")
+        else:
+            blockers.append(f"unsupported branch rule blocks --admin bypass: {rtype or 'unknown'}")
+
+    if not has_codeql_gap_rule:
+        blockers.append("no CodeQL/code_quality rule on base branch; BLOCKED cause is not fork CodeQL")
+
+    return blockers
 
 
 def compute_merge_eligibility(
@@ -619,6 +999,14 @@ def compute_merge_eligibility(
     checks: dict[str, Any],
     marker: ReviewMarker | None,
     dash_approved_on_head: bool,
+    reviews: list[dict[str, Any]] | None = None,
+    head_sha: str = "",
+    review_decision: str | None = None,
+    truncated_fields: list[str] | None = None,
+    branch_rules: list[dict[str, Any]] | None = None,
+    classic_branch_protection: bool | None = None,
+    base_ref_oid: str | None = None,
+    base_branch_head_oid: str | None = None,
     reviewer: str = DEFAULT_REVIEWER,
 ) -> dict[str, Any]:
     """Determine whether a PR can merge right now and whether narrow fork-CodeQL bypass applies."""
@@ -632,6 +1020,8 @@ def compute_merge_eligibility(
         blockers.append("PR authored by reviewer")
     if base_ref != "main":
         blockers.append(f"base branch is {base_ref!r} (auto-merge only targets main)")
+    if truncated_fields:
+        blockers.append("incomplete GitHub data (truncated: " + ", ".join(truncated_fields) + ")")
     held = sorted(HOLD_LABELS.intersection({lbl.lower() for lbl in labels}))
     if held:
         blockers.append(f"hold label present: {', '.join(held)}")
@@ -657,8 +1047,10 @@ def compute_merge_eligibility(
 
     # Narrow fork-CodeQL exception:
     # Only when every substantive gate above passed, PR is from a fork, GitHub
-    # did not run default CodeQL on the fork PR, and Dash has APPROVED this head.
+    # did not run default CodeQL on the fork PR, Dash has APPROVED this head,
+    # AND live branch rules + classic branch protection confirm no other rule is unsatisfied.
     merge_mode = "blocked"
+    needs_approval_only = False
     if not blockers:
         ms = merge_state_status.upper()
         if ms == "CLEAN":
@@ -669,12 +1061,47 @@ def compute_merge_eligibility(
                 and not checks["codeql_present"]
                 and not checks["codeql_failed"]
                 and not checks["codeql_pending"]
-                and dash_approved_on_head
             ):
-                merge_mode = "admin_fork_codeql"
-            elif from_fork and not checks["codeql_present"] and not dash_approved_on_head:
-                # For bug PRs, agent must submit APPROVE on head_sha before merging.
-                blockers.append("needs APPROVE review on current head before fork-CodeQL merge")
+                if dash_approved_on_head:
+                    rule_blockers = verify_admin_fork_codeql_rules(
+                        branch_rules=branch_rules,
+                        classic_branch_protection=classic_branch_protection,
+                        reviews=reviews or [],
+                        pr_author=author,
+                        head_sha=head_sha,
+                        review_decision=review_decision,
+                        unresolved_threads=unresolved_threads,
+                        checks=checks,
+                        base_ref_oid=base_ref_oid,
+                        base_branch_head_oid=base_branch_head_oid,
+                        assume_reviewer_approved=False,
+                        reviewer=reviewer,
+                    )
+                    if not rule_blockers:
+                        merge_mode = "admin_fork_codeql"
+                    else:
+                        blockers.extend(rule_blockers)
+                else:
+                    simulated_blockers = verify_admin_fork_codeql_rules(
+                        branch_rules=branch_rules,
+                        classic_branch_protection=classic_branch_protection,
+                        reviews=reviews or [],
+                        pr_author=author,
+                        head_sha=head_sha,
+                        review_decision=review_decision,
+                        unresolved_threads=unresolved_threads,
+                        checks=checks,
+                        base_ref_oid=base_ref_oid,
+                        base_branch_head_oid=base_branch_head_oid,
+                        assume_reviewer_approved=True,
+                        reviewer=reviewer,
+                    )
+                    if not simulated_blockers:
+                        needs_approval_only = True
+                        blockers.append("needs APPROVE review on current head before fork-CodeQL merge")
+                    else:
+                        blockers.extend(simulated_blockers)
+                        blockers.append("needs APPROVE review on current head before fork-CodeQL merge")
             else:
                 blockers.append(
                     f"mergeStateStatus=BLOCKED (from_fork={from_fork}, codeql_present={checks['codeql_present']})"
@@ -685,6 +1112,7 @@ def compute_merge_eligibility(
     return {
         "eligible": len(blockers) == 0 and merge_mode in ("normal", "admin_fork_codeql"),
         "merge_mode": merge_mode,
+        "needs_approval_only": needs_approval_only,
         "blockers": blockers,
     }
 
@@ -696,6 +1124,7 @@ def evaluate_sla(
     anchor_time: datetime | None,
     checks: dict[str, Any],
     action_required_runs: list[dict[str, Any]],
+    needs_dash_label_present: bool = False,
 ) -> list[dict[str, Any]]:
     """Compute SLA flags for stalled PRs so no PR stalls silently."""
     alerts: list[dict[str, Any]] = []
@@ -706,7 +1135,15 @@ def evaluate_sla(
             default=None,
             key=lambda d: d or now,
         )
-        if oldest and (now - oldest).total_seconds() >= CI_STUCK_SECONDS:
+        if action == "needs_dash_ci_approval" and needs_dash_label_present:
+            if oldest and (now - oldest).total_seconds() >= DASH_SLA_SECONDS:
+                alerts.append(
+                    {
+                        "kind": "dash_sla_48h",
+                        "age_hours": round((now - oldest).total_seconds() / 3600, 1),
+                    }
+                )
+        elif oldest and (now - oldest).total_seconds() >= CI_STUCK_SECONDS:
             alerts.append(
                 {
                     "kind": "ci_action_required_stale",
@@ -714,13 +1151,22 @@ def evaluate_sla(
                 }
             )
 
-    if action == "waiting_ci" and checks.get("earliest_pending_at"):
-        started = parse_iso8601(checks["earliest_pending_at"])
-        if started and (now - started).total_seconds() >= CI_STUCK_SECONDS:
+    if (
+        action in ("waiting_ci", "waiting_bots", "needs_dash")
+        and not action_required_runs
+        and not checks["all_required_green"]
+        and not checks["failed_checks"]
+    ):
+        wait_since = (
+            parse_iso8601(checks.get("ci_wait_since"))
+            or parse_iso8601(checks.get("head_pushed_at"))
+            or anchor_time
+        )
+        if wait_since and (now - wait_since).total_seconds() >= CI_STUCK_SECONDS:
             alerts.append(
                 {
                     "kind": "ci_pending_stale",
-                    "age_hours": round((now - started).total_seconds() / 3600, 1),
+                    "age_hours": round((now - wait_since).total_seconds() / 3600, 1),
                 }
             )
 
@@ -744,7 +1190,10 @@ def evaluate_pr(
     *,
     action_required_runs: list[dict[str, Any]] | None = None,
     changed_files: list[str] | None = None,
+    files_truncated: bool = False,
     trusted_fork_authors: set[str] | frozenset[str] = frozenset(),
+    branch_rules: list[dict[str, Any]] | None = None,
+    classic_branch_protection: bool | None = None,
     reviewer: str = DEFAULT_REVIEWER,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -758,19 +1207,25 @@ def evaluate_pr(
     number = int(pr["number"])
     author = ((pr.get("author") or {}).get("login") or "").strip()
     base_ref = str(pr.get("baseRefName") or "")
+    base_ref_oid = pr.get("baseRefOid")
+    base_branch_head_oid = ((pr.get("baseRef") or {}).get("target") or {}).get("oid")
     head_sha = str(pr.get("headRefOid") or "").lower()
     is_draft = bool(pr.get("isDraft"))
     from_fork = bool(pr.get("isCrossRepository"))
     mergeable = str(pr.get("mergeable") or "UNKNOWN")
     merge_state_status = str(pr.get("mergeStateStatus") or "UNKNOWN")
+    review_decision = pr.get("reviewDecision")
     author_association = str(pr.get("authorAssociation") or "")
     labels = {str(n["name"]) for n in ((pr.get("labels") or {}).get("nodes") or []) if n.get("name")}
-    held = sorted(HOLD_LABELS.intersection({lbl.lower() for lbl in labels}))
+    labels_lower = {lbl.lower() for lbl in labels}
+    held = sorted(HOLD_LABELS.intersection(labels_lower))
+    needs_dash_label_present = "review:needs-dash" in labels_lower
 
-    threads = ((pr.get("reviewThreads") or {}).get("nodes") or [])
+    truncated_fields = detect_pr_truncation(pr)
+    threads = (pr.get("reviewThreads") or {}).get("nodes") or []
     unresolved_threads = sum(1 for t in threads if not t.get("isResolved"))
 
-    reviews = ((pr.get("reviews") or {}).get("nodes") or [])
+    reviews = (pr.get("reviews") or {}).get("nodes") or []
     marker = parse_review_marker(reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer)
     dash_approved, dash_approved_at = has_reviewer_approval_on_head(
         reviews, head_sha=head_sha, reviewer=reviewer
@@ -790,6 +1245,7 @@ def evaluate_pr(
             author_association=author_association,
             changed_files=changed_files,
             trusted_fork_authors=trusted_fork_authors,
+            files_truncated=files_truncated,
         )
 
     merge_check = compute_merge_eligibility(
@@ -805,6 +1261,14 @@ def evaluate_pr(
         checks=checks,
         marker=marker,
         dash_approved_on_head=dash_approved,
+        reviews=reviews,
+        head_sha=head_sha,
+        review_decision=review_decision,
+        truncated_fields=truncated_fields,
+        branch_rules=branch_rules,
+        classic_branch_protection=classic_branch_protection,
+        base_ref_oid=base_ref_oid,
+        base_branch_head_oid=base_branch_head_oid,
         reviewer=reviewer,
     )
 
@@ -828,7 +1292,8 @@ def evaluate_pr(
             reason = f"{len(blocking_action_required)} safe fork workflow run(s) waiting for CI approval"
         else:
             action = "needs_dash_ci_approval"
-            needs_agent = True
+            already_escalated = needs_dash_label_present or (marker is not None and marker.verdict == "needs_dash")
+            needs_agent = not already_escalated
             reason = "fork CI requires Dash approval: " + "; ".join(fork_ci_block_reasons)
     elif mergeable.upper() == "CONFLICTING":
         action = "blocked_conflict"
@@ -836,22 +1301,17 @@ def evaluate_pr(
         reason = "PR has merge conflicts with base branch"
         if marker and marker.submitted_at:
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
-    elif checks["failed_checks"]:
-        action = "blocked_ci_failed"
-        needs_agent = marker is None
-        reason = "CI failed: " + ", ".join(checks["failed_checks"])
-        if marker and marker.submitted_at:
-            anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
-    elif not checks["all_required_green"]:
-        action = "waiting_ci"
-        needs_agent = False
-        pending = checks["pending_required"] + checks["pending_other"] + checks["missing_required"]
-        reason = "waiting for CI: " + ", ".join(pending[:5])
     elif marker is None:
-        if not bots["any_bot_done"] and head_age_sec < BOT_REVIEW_WAIT_SECONDS:
+        # Read-only review & product classification are decoupled from pending CI so
+        # product decisions are never blocked by CI queue latency.
+        if checks["failed_checks"]:
+            action = "blocked_ci_failed"
+            needs_agent = True
+            reason = "CI failed: " + ", ".join(checks["failed_checks"])
+        elif not bots["any_bot_done"] and head_age_sec < BOT_REVIEW_WAIT_SECONDS:
             action = "waiting_bots"
             needs_agent = False
-            reason = "CI passed; waiting briefly for Greptile/Codex initial review"
+            reason = "waiting briefly for Greptile/Codex initial review"
         else:
             action = "needs_review"
             needs_agent = True
@@ -862,34 +1322,54 @@ def evaluate_pr(
         reason = "changes requested on current head; waiting for author update"
         anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
     elif marker.verdict == "needs_dash":
-        if dash_approved:
-            action = "needs_post_approval_finalize"
-            needs_agent = True
-            reason = "Dash approved on current head; ready to finalize and merge"
-        else:
+        if not dash_approved:
             action = "needs_dash"
-            needs_agent = False  # First transition triggers when marker was posted; SLA re-triggers at 48h.
+            needs_agent = False  # First transition notifies when marker is posted; SLA re-triggers at 48h.
             reason = "product/boundary change waiting for Dash confirmation"
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
+        elif checks["failed_checks"]:
+            action = "blocked_ci_failed"
+            needs_agent = True
+            reason = "Dash approved, but CI failed: " + ", ".join(checks["failed_checks"])
+            anchor_time = parse_iso8601(dash_approved_at) or parse_iso8601(marker.submitted_at) or anchor_time
+        elif not checks["all_required_green"]:
+            action = "waiting_ci"
+            needs_agent = False
+            pending = checks["pending_required"] + checks["pending_other"] + checks["missing_required"]
+            reason = "Dash approved; waiting for CI: " + ", ".join(pending[:5])
+        else:
+            action = "needs_post_approval_finalize"
+            needs_agent = True
+            reason = "Dash approved on current head and CI is green; ready to finalize and merge"
     elif marker.verdict == "pass":
         if marker.kind == "product" and not dash_approved:
             action = "needs_dash"
             needs_agent = True
             reason = "product PR marked pass without Dash APPROVED review on current head"
+        elif base_ref != "main":
+            action = "needs_dash"
+            needs_agent = True
+            reason = f"base branch is {base_ref}; escalate to Dash instead of auto-merging"
+        elif checks["failed_checks"]:
+            action = "blocked_ci_failed"
+            needs_agent = True
+            reason = "CI failed: " + ", ".join(checks["failed_checks"])
+            anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
+        elif not checks["all_required_green"]:
+            action = "waiting_ci"
+            needs_agent = False
+            pending = checks["pending_required"] + checks["pending_other"] + checks["missing_required"]
+            reason = "review passed; waiting for CI: " + ", ".join(pending[:5])
         elif unresolved_threads > 0:
             action = "waiting_author"
             needs_agent = False
             reason = f"{unresolved_threads} unresolved review thread(s) remaining"
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
-        elif base_ref != "main":
-            action = "needs_dash"
-            needs_agent = True
-            reason = f"base branch is {base_ref}; escalate to Dash instead of auto-merging"
         elif merge_check["eligible"]:
             action = "ready_to_merge"
             needs_agent = True
             reason = f"all gates satisfied ({merge_check['merge_mode']})"
-        elif from_fork and not checks["codeql_present"] and not dash_approved and marker.kind == "bug":
+        elif merge_check["needs_approval_only"] and marker.kind == "bug":
             action = "ready_to_merge"
             needs_agent = True
             reason = "bug PR passed review and CI; needs APPROVE on head then fork-CodeQL merge"
@@ -902,12 +1382,16 @@ def evaluate_pr(
         needs_agent = True
         reason = f"unhandled marker verdict: {marker.verdict}"
 
+    base_needs_agent = needs_agent
+    retryable = base_needs_agent and action != "blocked_merge_gate"
+
     sla_alerts = evaluate_sla(
         action=action,
         now=now,
         anchor_time=anchor_time,
         checks=checks,
         action_required_runs=blocking_action_required,
+        needs_dash_label_present=needs_dash_label_present,
     )
     sla_kinds = sorted({a["kind"] for a in sla_alerts})
     if sla_kinds:
@@ -932,6 +1416,7 @@ def evaluate_pr(
         "unresolved_threads": unresolved_threads,
         "mergeable": mergeable,
         "merge_state_status": merge_state_status,
+        "truncated_fields": truncated_fields,
         "action_required_run_ids": sorted(int(r["id"]) for r in blocking_action_required if "id" in r),
         "sla_kinds": sla_kinds,
     }
@@ -950,8 +1435,10 @@ def evaluate_pr(
         "from_fork": from_fork,
         "labels": sorted(labels),
         "unresolved_threads": unresolved_threads,
+        "truncated_fields": truncated_fields,
         "mergeable": mergeable,
         "merge_state_status": merge_state_status,
+        "review_decision": review_decision,
         "checks": checks,
         "bots": bots,
         "marker": (
@@ -977,108 +1464,232 @@ def evaluate_pr(
         "merge_eligibility": merge_check,
         "action": action,
         "needs_agent": needs_agent,
+        "retryable": retryable,
         "reason": reason,
         "sla_alerts": sla_alerts,
         "fingerprint": fingerprint,
     }
 
 
+def _paginate_pr_connection(
+    owner: str,
+    name: str,
+    number: int,
+    query: str,
+    field: str,
+    conn: dict[str, Any] | None,
+) -> None:
+    """Fetch remaining pages for a PR GraphQL connection in place."""
+    if not isinstance(conn, dict):
+        return
+    page = conn.get("pageInfo") or {}
+    nodes = list(conn.get("nodes") or [])
+    for _ in range(MAX_GRAPHQL_PAGES):
+        if not page.get("hasNextPage"):
+            break
+        cursor = page.get("endCursor")
+        if not cursor:
+            break
+        data = run_graphql(
+            query,
+            {"owner": owner, "repo": name, "number": number, "after": cursor},
+        )
+        next_conn = ((data.get("repository") or {}).get("pullRequest") or {}).get(field) or {}
+        nodes.extend(next_conn.get("nodes") or [])
+        if "totalCount" in next_conn:
+            conn["totalCount"] = next_conn["totalCount"]
+        page = next_conn.get("pageInfo") or {}
+    conn["nodes"] = nodes
+    conn["pageInfo"] = page
+
+
+def _paginate_commit_contexts(
+    owner: str,
+    name: str,
+    commit_oid: str,
+    contexts_conn: dict[str, Any] | None,
+) -> None:
+    """Fetch remaining pages for Commit.statusCheckRollup.contexts in place."""
+    if not isinstance(contexts_conn, dict) or not commit_oid:
+        return
+    page = contexts_conn.get("pageInfo") or {}
+    nodes = list(contexts_conn.get("nodes") or [])
+    for _ in range(MAX_GRAPHQL_PAGES):
+        if not page.get("hasNextPage"):
+            break
+        cursor = page.get("endCursor")
+        if not cursor:
+            break
+        data = run_graphql(
+            COMMIT_CONTEXTS_PAGE_GRAPHQL,
+            {"owner": owner, "repo": name, "oid": commit_oid, "after": cursor},
+        )
+        obj = (data.get("repository") or {}).get("object") or {}
+        next_conn = ((obj.get("statusCheckRollup") or {}).get("contexts")) or {}
+        nodes.extend(next_conn.get("nodes") or [])
+        page = next_conn.get("pageInfo") or {}
+    contexts_conn["nodes"] = nodes
+    contexts_conn["pageInfo"] = page
+
+
+def hydrate_pr_connections(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
+    """Paginate every truncated connection on a PR so no labels/threads/reviews/checks are missed."""
+    owner, name = repo.split("/", 1)
+    number = int(pr["number"])
+    _paginate_pr_connection(owner, name, number, PR_LABELS_PAGE_GRAPHQL, "labels", pr.get("labels"))
+    _paginate_pr_connection(
+        owner, name, number, PR_THREADS_PAGE_GRAPHQL, "reviewThreads", pr.get("reviewThreads")
+    )
+    _paginate_pr_connection(owner, name, number, PR_REVIEWS_PAGE_GRAPHQL, "reviews", pr.get("reviews"))
+    _paginate_pr_connection(owner, name, number, PR_COMMENTS_PAGE_GRAPHQL, "comments", pr.get("comments"))
+
+    commit_nodes = (pr.get("commits") or {}).get("nodes") or []
+    if commit_nodes:
+        commit = commit_nodes[-1].get("commit") or {}
+        commit_oid = str(commit.get("oid") or pr.get("headRefOid") or "")
+        rollup = commit.get("statusCheckRollup") or {}
+        _paginate_commit_contexts(owner, name, commit_oid, rollup.get("contexts"))
+    return pr
+
+
 def fetch_open_prs(repo: str) -> list[dict[str, Any]]:
     owner, name = repo.split("/", 1)
     prs: list[dict[str, Any]] = []
     after: str | None = None
-    for _ in range(10):
-        args = [
-            "api",
-            "graphql",
-            "--hostname",
-            "github.com",
-            "-f",
-            f"query={OPEN_PRS_GRAPHQL}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"repo={name}",
-        ]
-        if after:
-            args.extend(["-f", f"after={after}"])
-        data = json.loads(run_gh(args))
-        if data.get("errors"):
-            raise CommandError(f"GraphQL errors: {data['errors']}")
-        conn = data["data"]["repository"]["pullRequests"]
+    for _ in range(MAX_GRAPHQL_PAGES):
+        data = run_graphql(
+            OPEN_PRS_GRAPHQL,
+            {"owner": owner, "repo": name, "after": after},
+        )
+        conn = data["repository"]["pullRequests"]
         prs.extend(conn.get("nodes") or [])
         page = conn.get("pageInfo") or {}
         if not page.get("hasNextPage"):
             break
         after = page.get("endCursor")
-    return prs
+    else:
+        raise CommandError(f"open PR list in {repo} exceeded {MAX_GRAPHQL_PAGES} GraphQL pages")
+    return [hydrate_pr_connections(repo, pr) for pr in prs]
 
 
 def fetch_single_pr(repo: str, number: int) -> dict[str, Any]:
     owner, name = repo.split("/", 1)
-    args = [
-        "api",
-        "graphql",
-        "--hostname",
-        "github.com",
-        "-f",
-        f"query={SINGLE_PR_GRAPHQL}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"repo={name}",
-        "-F",
-        f"number={number}",
-    ]
-    data = json.loads(run_gh(args))
-    if data.get("errors"):
-        raise CommandError(f"GraphQL errors: {data['errors']}")
-    pr = data["data"]["repository"]["pullRequest"]
+    data = run_graphql(
+        SINGLE_PR_GRAPHQL,
+        {"owner": owner, "repo": name, "number": number},
+    )
+    pr = data["repository"]["pullRequest"]
     if not pr:
         raise CommandError(f"PR #{number} not found in {repo}")
-    return pr
+    return hydrate_pr_connections(repo, pr)
+
+
+def fetch_branch_rules_state(repo: str, base_ref: str) -> tuple[list[dict[str, Any]] | None, bool | None]:
+    """Fetch effective branch rulesets and classic branch protection state (fail-closed on errors)."""
+    encoded_base = quote(base_ref, safe="")
+    try:
+        raw_rules = run_gh(
+            [
+                "api",
+                "--hostname",
+                "github.com",
+                "--paginate",
+                "--slurp",
+                f"repos/{repo}/rules/branches/{encoded_base}?per_page=100",
+            ]
+        )
+        pages = json.loads(raw_rules)
+        rules: list[dict[str, Any]] = []
+        if isinstance(pages, list):
+            for page in pages:
+                if isinstance(page, list):
+                    rules.extend(r for r in page if isinstance(r, dict))
+                elif isinstance(page, dict):
+                    rules.append(page)
+    except CommandError:
+        rules = None
+
+    gh = find_gh_binary()
+    proc = subprocess.run(
+        [gh, "api", "--hostname", "github.com", f"repos/{repo}/branches/{encoded_base}/protection"],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if proc.returncode == 0:
+        classic_protection: bool | None = True
+    else:
+        combined = f"{proc.stdout}\n{proc.stderr}".lower()
+        if "rate limit" in combined or "secondary rate limit" in combined or "http 429" in combined:
+            raise RateLimitError((proc.stderr or proc.stdout or "").strip())
+        if "http 404" in combined and "branch not protected" in combined:
+            classic_protection = False
+        else:
+            classic_protection = None
+
+    return rules, classic_protection
 
 
 def fetch_action_required_runs(repo: str) -> dict[str, list[dict[str, Any]]]:
-    """Return map head_sha -> list of action_required workflow runs."""
-    raw = run_gh(
-        [
-            "api",
-            "--hostname",
-            "github.com",
-            f"repos/{repo}/actions/runs?status=action_required&per_page=100",
-        ]
-    )
-    parsed = json.loads(raw)
-    by_sha: dict[str, list[dict[str, Any]]] = {}
-    for run in parsed.get("workflow_runs") or []:
-        sha = str(run.get("head_sha") or "").lower()
-        if not sha:
-            continue
-        by_sha.setdefault(sha, []).append(
-            {
-                "id": run["id"],
-                "name": run.get("name") or "",
-                "created_at": run.get("created_at") or "",
-                "head_sha": sha,
-            }
-        )
-    return by_sha
-
-
-def fetch_pr_changed_files(repo: str, number: int) -> list[str]:
+    """Return map head_sha -> list of action_required workflow runs (paginated)."""
     raw = run_gh(
         [
             "api",
             "--hostname",
             "github.com",
             "--paginate",
-            f"repos/{repo}/pulls/{number}/files?per_page=100",
-            "--jq",
-            ".[].filename",
+            "--slurp",
+            f"repos/{repo}/actions/runs?status=action_required&per_page=100",
         ]
     )
-    return [line.strip() for line in raw.splitlines() if line.strip()]
+    pages = json.loads(raw)
+    by_sha: dict[str, list[dict[str, Any]]] = {}
+    page_list = pages if isinstance(pages, list) else [pages]
+    for page in page_list:
+        if not isinstance(page, dict):
+            continue
+        for run in page.get("workflow_runs") or []:
+            sha = str(run.get("head_sha") or "").lower()
+            if not sha:
+                continue
+            by_sha.setdefault(sha, []).append(
+                {
+                    "id": run["id"],
+                    "name": run.get("name") or "",
+                    "created_at": run.get("created_at") or "",
+                    "head_sha": sha,
+                }
+            )
+    return by_sha
+
+
+def fetch_pr_changed_files(
+    repo: str,
+    number: int,
+    *,
+    expected_count: int | None = None,
+) -> tuple[list[str], bool]:
+    """Fetch changed file paths (including previous_filename on renames) and truncation flag."""
+    raw = run_gh(
+        [
+            "api",
+            "--hostname",
+            "github.com",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/pulls/{number}/files?per_page=100",
+        ]
+    )
+    pages = json.loads(raw)
+    entries: list[dict[str, Any]] = []
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, list):
+                entries.extend(item for item in page if isinstance(item, dict))
+            elif isinstance(page, dict):
+                entries.append(page)
+    truncated = bool(expected_count is not None and len(entries) < expected_count)
+    return extract_changed_paths(entries), truncated
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -1095,18 +1706,35 @@ def cmd_scan(args: argparse.Namespace) -> int:
     ]
 
     action_req_by_sha = fetch_action_required_runs(args.repo) if candidates else {}
+    rules_cache: dict[str, tuple[list[dict[str, Any]] | None, bool | None]] = {}
 
     evaluated: list[dict[str, Any]] = []
     for pr in candidates:
+        base_ref = str(pr.get("baseRefName") or "")
+        if base_ref and base_ref not in rules_cache:
+            rules_cache[base_ref] = fetch_branch_rules_state(args.repo, base_ref)
+        branch_rules, classic_protection = rules_cache.get(base_ref, (None, None))
+
         head_sha = str(pr.get("headRefOid") or "").lower()
         req_runs = action_req_by_sha.get(head_sha, [])
-        changed_files = fetch_pr_changed_files(args.repo, int(pr["number"])) if req_runs else []
+        changed_files: list[str] = []
+        files_truncated = False
+        if req_runs:
+            expected_files = pr.get("changedFiles")
+            changed_files, files_truncated = fetch_pr_changed_files(
+                args.repo,
+                int(pr["number"]),
+                expected_count=int(expected_files) if isinstance(expected_files, int) else None,
+            )
         evaluated.append(
             evaluate_pr(
                 pr,
                 action_required_runs=req_runs,
                 changed_files=changed_files,
+                files_truncated=files_truncated,
                 trusted_fork_authors=trusted_fork_authors,
+                branch_rules=branch_rules,
+                classic_branch_protection=classic_protection,
                 reviewer=reviewer,
             )
         )
@@ -1182,20 +1810,30 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
     if str(pr.get("state") or "").upper() != "OPEN" or pr.get("isDraft"):
         raise CommandError(f"PR #{args.pr_number} is closed or draft; refusing CI approval")
 
-    changed_files = fetch_pr_changed_files(args.repo, args.pr_number)
+    expected_files = pr.get("changedFiles")
+    changed_files, files_truncated = fetch_pr_changed_files(
+        args.repo,
+        args.pr_number,
+        expected_count=int(expected_files) if isinstance(expected_files, int) else None,
+    )
     author = ((pr.get("author") or {}).get("login") or "").strip()
     safe, reasons = classify_fork_ci_safety(
         author=author,
         author_association=str(pr.get("authorAssociation") or ""),
         changed_files=changed_files,
         trusted_fork_authors=trusted_fork_authors,
+        files_truncated=files_truncated,
     )
     if not safe and not args.force_dash_approved:
         raise CommandError(
             f"refusing automatic fork CI approval for PR #{args.pr_number}: {'; '.join(reasons)}"
         )
 
-    runs = fetch_action_required_runs(args.repo).get(live_sha, [])
+    runs = [
+        r
+        for r in fetch_action_required_runs(args.repo).get(live_sha, [])
+        if str(r.get("name") or "") != "Claude PR Review"
+    ]
     approved_ids: list[int] = []
     for run in runs:
         run_id = int(run["id"])
@@ -1236,7 +1874,17 @@ def cmd_merge(args: argparse.Namespace) -> int:
             f"head SHA mismatch for PR #{args.pr_number}: expected {args.head_sha}, live is {live_sha}"
         )
 
-    evaluated = evaluate_pr(pr, reviewer=reviewer)
+    base_ref = str(pr.get("baseRefName") or "")
+    branch_rules, classic_protection = (
+        fetch_branch_rules_state(args.repo, base_ref) if base_ref else (None, None)
+    )
+
+    evaluated = evaluate_pr(
+        pr,
+        branch_rules=branch_rules,
+        classic_branch_protection=classic_protection,
+        reviewer=reviewer,
+    )
     elig = evaluated["merge_eligibility"]
     if not elig["eligible"]:
         raise CommandError(

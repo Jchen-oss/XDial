@@ -12,7 +12,7 @@
 - **合并不等于发版**：本机制只负责审核与合入 `main`，从不打 tag、不运行 `make publish`、不修改仓库或组织设置。
 - **单写者与来源约束**：
   - 本机制固定在单台常驻主机（Dash 的 Mac Studio）上以 Cindy 自动化运行，使用专用的只读干净 worktree 追踪 `origin/main`。
-  - **所有脚本和本手册一律从 `origin/main` 读取执行**，绝不运行 PR 分支上的脚本或手册，防止 PR 修改规则绕过审核。
+  - **所有脚本和本手册一律从 `origin/main` 读取执行**，绝不运行 PR 分支上的脚本或手册，防止 PR 修改规则绕过审核；若 `git fetch origin main` 连续失败，立即 fail-closed 中止本轮，不使用过期的旧规则继续放行 CI 或推进合入。
 
 ## 2. 触发机制与架构
 
@@ -38,7 +38,7 @@
 3. **Fork PR 首次贡献者 CI 放行闸门**：
    - 公开仓的 fork PR 首次提交时，GitHub Actions 会暂停在 `action_required`。
    - 仅当同时满足以下条件时，才允许 `scripts/pr-review/scan.py approve-fork-ci <pr> <head_sha>` 自动批准运行 CI：
-     1. PR 改动文件**不触碰任何 CI / 构建 / 打包 / 脚本 / 依赖敏感路径**（`.github/`、`Makefile`、`scripts/`、`tools/`、`go.mod`、`go.sum`、`third_party/`、`*project.yml`、`*store.yml`、`android/*gradle*`、`*.sh`、`*.py`、`*.js`、`*.mjs`、`*.cjs`）；
+     1. PR 改动文件（含重命名前的 `previous_filename` 与大小写归一路径，且文件列表未截断）**不触碰任何 CI / 构建 / 打包 / 脚本 / 依赖敏感路径**（`.github/`、`Makefile`、`scripts/`、`tools/`、`go.mod`、`go.sum`、`third_party/`、`*project.yml`、`*store.yml`、`android/*gradle*`、`*.sh`、`*.py`、`*.js`、`*.mjs`、`*.cjs`）；
      2. 作者在 GitHub 上的 `authorAssociation` 为 `OWNER`、`MEMBER`、`COLLABORATOR`、`CONTRIBUTOR` 之一，或已登记在本机私有信任清单 `~/.local/state/xdial-pr-review/config.json`（`trusted_fork_authors`）中。
    - 不满足上述条件时（例如陌生外部首次贡献者，或改动触碰了 workflow/构建脚本），**绝不自动放行 CI**，立即打标并通知 Dash 人工确认。
 4. **防审核标记伪造与防 TOCTOU 竞态**：
@@ -132,7 +132,7 @@
 6. `mergeable == MERGEABLE`（无合并冲突）；
 7. **合并方式与 Fork CodeQL 窄例外**：
    - 若 `mergeStateStatus == CLEAN`：常规合并 `gh pr merge --repo xindong/XDial <pr> --merge --match-head-commit <head_sha>`。
-   - **窄例外**：若 `mergeStateStatus == BLOCKED` **且** `from_fork == true` **且** 上述第 1–6 条全部满足 **且** 当前 `<head_sha>` 已有 `dashhuang` 的 `APPROVED` Review **且** 仓库组织规则集 `trunk-guard` 中唯一未满足项是公开仓 fork PR 未触发的默认 `CodeQL` / `CodeQL - Code Quality` 检查（即检查列表中无任何失败的 CodeQL 项，仅因 fork PR 未生成 CodeQL 检查）：允许以 `--admin --merge --match-head-commit <head_sha>` 合入，并在 PR 留收尾说明记录原因。
+   - **窄例外**：若 `mergeStateStatus == BLOCKED` **且** `from_fork == true` **且** 上述第 1–6 条全部满足（含所有 GraphQL 集合完整翻页、无截断）**且** 当前 `<head_sha>` 已有 `dashhuang` 的 `APPROVED` Review **且** 实时查询 `repos/xindong/XDial/rules/branches/main` 与 classic branch protection 确认除公开仓 fork PR 未触发的默认 `CodeQL` / `code_quality` 外，所有其他规则（必过检查、审批人数、未解决线程、允许的合并方式、无其他未知规则或 classic protection、无活跃 `CHANGES_REQUESTED`）全部满足：允许以 `--admin --merge --match-head-commit <head_sha>` 合入，并在 PR 留收尾说明记录原因；若规则无法查询或存在任意其他未满足/未识别规则，强制 fail-closed 拒绝合入。
    - **同仓 PR 绝不绕过**：若非 fork PR 却 `BLOCKED`（例如同仓 PR 的 CodeQL 报错或未跑完），脚本强制拒绝合入，交作者或人工处理。
 
 ## 8. SLA 与防沉底保障
@@ -144,8 +144,9 @@
 | `review:needs-dash` 等待 Dash 确认 | 48 小时 | 在该 PR 专属会话提醒 Dash 一次 |
 | `review:changes-requested` 或合并冲突等待作者 | 7 天 | 在 PR 礼貌提醒作者一次当前卡点 |
 | 等待作者无回应 | 14 天 | 通知 Dash 决定继续等待还是关闭（不擅自关闭） |
-| CI 排队/卡住或 `action_required` 滞留 | 30 分钟 | 自动核查放行或通知 Dash |
-| 扫描脚本或 GitHub API 故障 | 立即 | Fail-closed 中止并通知 Dash（API 限流退出码 3 除外，待下轮重试） |
+| CI 排队/未启动/卡住或 `action_required` 滞留 | 30 分钟 | 自动核查放行或通知 Dash（缺失或未开始作业以 check suite 创建时间 / 提交推送时间兜底计时） |
+| 派发审核/合入会话未推进状态 | 30 分钟冷却，最多 3 次 | 自动重试派发至同一 PR 会话；满 3 次仍未推进则一次性异常升级通知 Dash |
+| 扫描脚本、规则同步或 GitHub API 故障 | 立即 | Fail-closed 中止并通知 Dash（API 限流退出码 3 除外，待下轮重试） |
 
 ## 9. 通知边界
 

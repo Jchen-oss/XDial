@@ -6,8 +6,10 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 PR_REVIEW_DIR = ROOT / "scripts/pr-review"
@@ -29,7 +31,58 @@ watch = _load_module("xdial_pr_watch", PR_REVIEW_DIR / "watch.py")
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+BASE_SHA = "c" * 40
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _xdial_main_rules(
+    *,
+    required_approvals: int = 0,
+    extra_unattributed: bool = True,
+    require_code_owners: bool = False,
+    dismiss_stale: bool = False,
+    include_code_scanning: bool = True,
+    include_code_quality: bool = True,
+    extra_rules: list[dict] | None = None,
+) -> list[dict]:
+    rules: list[dict] = [
+        {"type": "repository_name", "parameters": {"pattern": "^[a-z0-9-]+$"}},
+        {"type": "deletion"},
+        {"type": "non_fast_forward"},
+        {
+            "type": "pull_request",
+            "parameters": {
+                "required_approving_review_count": required_approvals,
+                "dismiss_stale_reviews_on_push": dismiss_stale,
+                "required_reviewers": [],
+                "require_code_owner_review": require_code_owners,
+                "require_last_push_approval": False,
+                "required_review_thread_resolution": True,
+                "require_extra_approval_for_unattributed_changes": extra_unattributed,
+                "allowed_merge_methods": ["merge", "squash", "rebase"],
+            },
+        },
+    ]
+    if include_code_scanning:
+        rules.append(
+            {
+                "type": "code_scanning",
+                "parameters": {
+                    "code_scanning_tools": [
+                        {
+                            "tool": "CodeQL",
+                            "security_alerts_threshold": "medium_or_higher",
+                            "alerts_threshold": "errors_and_warnings",
+                        }
+                    ]
+                },
+            }
+        )
+    if include_code_quality:
+        rules.append({"type": "code_quality", "parameters": {"severity": "warnings"}})
+    if extra_rules:
+        rules.extend(extra_rules)
+    return rules
 
 
 def _all_ci_checks(
@@ -38,7 +91,8 @@ def _all_ci_checks(
     codeql_conclusion: str = "SUCCESS",
     fail_job: str | None = None,
     pending_job: str | None = None,
-    started_at: str = "2026-12-01T11:00:00Z",
+    started_at: str | None = "2026-12-01T11:00:00Z",
+    suite_created_at: str | None = "2026-12-01T11:00:00Z",
 ) -> list[dict]:
     nodes = []
     for name in scan.REQUIRED_CI_JOBS:
@@ -47,11 +101,14 @@ def _all_ci_checks(
                 {
                     "__typename": "CheckRun",
                     "name": name,
-                    "status": "IN_PROGRESS",
+                    "status": "QUEUED" if started_at is None else "IN_PROGRESS",
                     "conclusion": None,
                     "startedAt": started_at,
                     "completedAt": None,
-                    "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}},
+                    "checkSuite": {
+                        "createdAt": suite_created_at,
+                        "workflowRun": {"workflow": {"name": "CI"}},
+                    },
                 }
             )
         else:
@@ -62,9 +119,12 @@ def _all_ci_checks(
                     "name": name,
                     "status": "COMPLETED",
                     "conclusion": conclusion,
-                    "startedAt": started_at,
+                    "startedAt": "2026-12-01T11:00:00Z",
                     "completedAt": "2026-12-01T11:10:00Z",
-                    "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}},
+                    "checkSuite": {
+                        "createdAt": "2026-12-01T11:00:00Z",
+                        "workflowRun": {"workflow": {"name": "CI"}},
+                    },
                 }
             )
     if include_codeql:
@@ -74,9 +134,9 @@ def _all_ci_checks(
                 "name": "CodeQL",
                 "status": "COMPLETED",
                 "conclusion": codeql_conclusion,
-                "startedAt": started_at,
+                "startedAt": "2026-12-01T11:00:00Z",
                 "completedAt": "2026-12-01T11:05:00Z",
-                "checkSuite": {"workflowRun": {"workflow": {"name": ""}}},
+                "checkSuite": {"createdAt": "2026-12-01T11:00:00Z", "workflowRun": None},
             }
         )
     return nodes
@@ -88,16 +148,24 @@ def _make_pr(
     author: str = "colleague",
     author_association: str = "MEMBER",
     base_ref: str = "main",
+    base_ref_oid: str = BASE_SHA,
+    base_branch_head_oid: str = BASE_SHA,
     head_sha: str = SHA_A,
     is_draft: bool = False,
     from_fork: bool = True,
     mergeable: str = "MERGEABLE",
     merge_state_status: str = "CLEAN",
+    review_decision: str | None = None,
     labels: list[str] | None = None,
+    labels_has_next: bool = False,
     unresolved_threads: int = 0,
+    threads_total_count: int | None = None,
+    threads_has_next: bool = False,
     reviews: list[dict] | None = None,
+    reviews_has_next: bool = False,
     comments: list[dict] | None = None,
     checks: list[dict] | None = None,
+    checks_has_next: bool = False,
     pushed_at: str = "2026-12-01T10:00:00Z",
 ) -> dict:
     threads = [{"isResolved": False, "isOutdated": False} for _ in range(unresolved_threads)]
@@ -110,17 +178,34 @@ def _make_pr(
         "createdAt": "2026-11-30T00:00:00Z",
         "updatedAt": pushed_at,
         "baseRefName": base_ref,
+        "baseRefOid": base_ref_oid,
+        "baseRef": {"target": {"oid": base_branch_head_oid}},
         "headRefName": "fix/sample",
         "headRefOid": head_sha,
+        "changedFiles": 2,
         "authorAssociation": author_association,
         "isCrossRepository": from_fork,
         "mergeable": mergeable,
         "mergeStateStatus": merge_state_status,
+        "reviewDecision": review_decision,
         "author": {"login": author},
-        "labels": {"nodes": [{"name": lbl} for lbl in (labels or [])]},
-        "reviewThreads": {"totalCount": len(threads), "nodes": threads},
-        "reviews": {"nodes": reviews or []},
-        "comments": {"nodes": comments or []},
+        "labels": {
+            "pageInfo": {"hasNextPage": labels_has_next, "endCursor": None},
+            "nodes": [{"name": lbl} for lbl in (labels or [])],
+        },
+        "reviewThreads": {
+            "totalCount": len(threads) if threads_total_count is None else threads_total_count,
+            "pageInfo": {"hasNextPage": threads_has_next, "endCursor": None},
+            "nodes": threads,
+        },
+        "reviews": {
+            "pageInfo": {"hasNextPage": reviews_has_next, "endCursor": None},
+            "nodes": reviews or [],
+        },
+        "comments": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": comments or [],
+        },
         "commits": {
             "nodes": [
                 {
@@ -130,7 +215,10 @@ def _make_pr(
                         "pushedDate": pushed_at,
                         "statusCheckRollup": {
                             "state": "SUCCESS",
-                            "contexts": {"nodes": checks if checks is not None else _all_ci_checks()},
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": checks_has_next, "endCursor": None},
+                                "nodes": checks if checks is not None else _all_ci_checks(),
+                            },
                         },
                     }
                 }
@@ -142,6 +230,7 @@ def _make_pr(
 def _review(
     *,
     author: str = "dashhuang",
+    author_association: str = "MEMBER",
     state: str = "COMMENTED",
     commit_oid: str = SHA_A,
     body: str = "",
@@ -151,6 +240,7 @@ def _review(
         "state": state,
         "body": body,
         "submittedAt": submitted_at,
+        "authorAssociation": author_association,
         "author": {"login": author},
         "commit": {"oid": commit_oid},
     }
@@ -160,15 +250,10 @@ class ReviewMarkerContractTests(unittest.TestCase):
     def test_accepts_only_reviewer_submitted_last_line_matching_head_and_base(self):
         marker_line = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
         reviews = [
-            # Spoofed by PR author -> ignored
             _review(author="attacker", state="COMMENTED", body=f"LGTM\n{marker_line}"),
-            # Pending review -> ignored
             _review(author="dashhuang", state="PENDING", body=marker_line),
-            # Marker embedded in middle, not last non-empty line -> ignored
             _review(author="dashhuang", state="COMMENTED", body=f"{marker_line}\nextra trailing text"),
-            # Old commit -> ignored
             _review(author="dashhuang", state="COMMENTED", commit_oid=SHA_B, body=marker_line),
-            # Wrong base -> ignored
             _review(
                 author="dashhuang",
                 state="COMMENTED",
@@ -177,7 +262,6 @@ class ReviewMarkerContractTests(unittest.TestCase):
         ]
         self.assertIsNone(scan.parse_review_marker(reviews, head_sha=SHA_A, base_ref="main"))
 
-        # Valid marker with trailing blank lines is accepted
         reviews.append(_review(author="dashhuang", state="APPROVED", body=f"审核通过\n\n{marker_line}\n  \n"))
         parsed = scan.parse_review_marker(reviews, head_sha=SHA_A, base_ref="main")
         self.assertIsNotNone(parsed)
@@ -187,15 +271,18 @@ class ReviewMarkerContractTests(unittest.TestCase):
 
 
 class ForkCISafetyTests(unittest.TestCase):
-    def test_blocks_sensitive_paths_even_for_org_members(self):
+    def test_blocks_sensitive_paths_including_case_variants_even_for_org_members(self):
         for bad_path in (
             ".github/workflows/ci.yml",
             "./.github/workflows/ci.yml",
             "/.github/actions/package-size/action.yml",
+            ".GITHUB/workflows/ci.yml",
             "Makefile",
+            "makefile",
             "scripts/build-android.py",
             "tools/helper.go",
             "go.mod",
+            "Go.Mod",
             "third_party/sing-box/foo.go",
             "macos/project.yml",
             "android/app/build.gradle.kts",
@@ -208,6 +295,32 @@ class ForkCISafetyTests(unittest.TestCase):
             )
             self.assertFalse(safe, f"expected {bad_path} to be blocked")
             self.assertTrue(any("sensitive" in r for r in reasons))
+
+    def test_rename_from_sensitive_path_and_truncated_file_list_are_blocked(self):
+        paths = scan.extract_changed_paths(
+            [
+                {"filename": "docs/old-build.txt", "previous_filename": "Makefile"},
+                {"filename": "core/config/generator.go"},
+            ]
+        )
+        self.assertIn("Makefile", paths)
+        self.assertIn("docs/old-build.txt", paths)
+        safe, reasons = scan.classify_fork_ci_safety(
+            author="alice",
+            author_association="MEMBER",
+            changed_files=paths,
+        )
+        self.assertFalse(safe)
+        self.assertTrue(any("Makefile" in r for r in reasons))
+
+        safe_trunc, reasons_trunc = scan.classify_fork_ci_safety(
+            author="alice",
+            author_association="MEMBER",
+            changed_files=["core/config/generator.go"],
+            files_truncated=True,
+        )
+        self.assertFalse(safe_trunc)
+        self.assertTrue(any("truncated" in r for r in reasons_trunc))
 
     def test_blocks_untrusted_first_time_author_unless_locally_trusted(self):
         safe, reasons = scan.classify_fork_ci_safety(
@@ -238,30 +351,190 @@ class ForkCISafetyTests(unittest.TestCase):
 
 
 class StateMachineAndMergeGateTests(unittest.TestCase):
-    def test_fork_bug_pr_uses_narrow_admin_codeql_exception_only_after_approval(self):
+    def test_fork_bug_pr_uses_narrow_admin_codeql_exception_only_when_all_rules_verified(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
-        # Before Dash APPROVE review, still needs APPROVE before merge_eligibility turns eligible
+        rules = _xdial_main_rules()
+
         pr_unapproved = _make_pr(
             from_fork=True,
             merge_state_status="BLOCKED",
             checks=_all_ci_checks(include_codeql=False),
             reviews=[_review(state="COMMENTED", body=marker)],
         )
-        ev_unapproved = scan.evaluate_pr(pr_unapproved, now=NOW)
+        ev_unapproved = scan.evaluate_pr(
+            pr_unapproved,
+            branch_rules=rules,
+            classic_branch_protection=False,
+            now=NOW,
+        )
         self.assertEqual(ev_unapproved["action"], "ready_to_merge")
+        self.assertTrue(ev_unapproved["merge_eligibility"]["needs_approval_only"])
         self.assertFalse(ev_unapproved["merge_eligibility"]["eligible"])
 
-        # After Dash APPROVE review on exact head, narrow admin_fork_codeql merge is eligible
         pr_approved = _make_pr(
             from_fork=True,
             merge_state_status="BLOCKED",
             checks=_all_ci_checks(include_codeql=False),
             reviews=[_review(state="APPROVED", body=marker)],
         )
-        ev_approved = scan.evaluate_pr(pr_approved, now=NOW)
+        ev_approved = scan.evaluate_pr(
+            pr_approved,
+            branch_rules=rules,
+            classic_branch_protection=False,
+            now=NOW,
+        )
         self.assertEqual(ev_approved["action"], "ready_to_merge")
         self.assertTrue(ev_approved["merge_eligibility"]["eligible"])
         self.assertEqual(ev_approved["merge_eligibility"]["merge_mode"], "admin_fork_codeql")
+
+    def test_admin_fork_codeql_fails_closed_when_rules_missing_or_any_other_rule_unsatisfied(self):
+        marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        base_pr = _make_pr(
+            from_fork=True,
+            merge_state_status="BLOCKED",
+            checks=_all_ci_checks(include_codeql=False),
+            reviews=[_review(state="APPROVED", body=marker)],
+        )
+
+        # 1. Missing branch rules -> fail closed
+        ev_no_rules = scan.evaluate_pr(base_pr, branch_rules=None, classic_branch_protection=False, now=NOW)
+        self.assertFalse(ev_no_rules["merge_eligibility"]["eligible"])
+        self.assertEqual(ev_no_rules["action"], "blocked_merge_gate")
+
+        # 2. Classic branch protection enabled or unknown -> fail closed
+        for classic in (True, None):
+            ev_classic = scan.evaluate_pr(
+                base_pr,
+                branch_rules=_xdial_main_rules(),
+                classic_branch_protection=classic,
+                now=NOW,
+            )
+            self.assertFalse(ev_classic["merge_eligibility"]["eligible"])
+
+        # 3. No CodeQL / code_quality rule on base -> BLOCKED must be something else -> fail closed
+        ev_no_cq = scan.evaluate_pr(
+            base_pr,
+            branch_rules=_xdial_main_rules(include_code_scanning=False, include_code_quality=False),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_no_cq["merge_eligibility"]["eligible"])
+
+        # 4. Unpassed required status check in ruleset -> fail closed
+        ev_req_check = scan.evaluate_pr(
+            base_pr,
+            branch_rules=_xdial_main_rules(
+                extra_rules=[
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "strict_required_status_checks_policy": False,
+                            "required_status_checks": [{"context": "Extra Security Gate"}],
+                        },
+                    }
+                ]
+            ),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_req_check["merge_eligibility"]["eligible"])
+        self.assertTrue(any("Extra Security Gate" in b for b in ev_req_check["merge_eligibility"]["blockers"]))
+
+        # 5. Strict required status checks with stale base -> fail closed
+        stale_base_pr = _make_pr(
+            from_fork=True,
+            merge_state_status="BLOCKED",
+            base_ref_oid="d" * 40,
+            base_branch_head_oid=BASE_SHA,
+            checks=_all_ci_checks(include_codeql=False),
+            reviews=[_review(state="APPROVED", body=marker)],
+        )
+        ev_strict = scan.evaluate_pr(
+            stale_base_pr,
+            branch_rules=_xdial_main_rules(
+                extra_rules=[
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "strict_required_status_checks_policy": True,
+                            "required_status_checks": [{"context": "Go (lint + vet + test)"}],
+                        },
+                    }
+                ]
+            ),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_strict["merge_eligibility"]["eligible"])
+
+        # 6. Extra approval count (1 + 1 unattributed = 2) not met by 1 approval or outside NONE user
+        pr_outside_approver = _make_pr(
+            from_fork=True,
+            merge_state_status="BLOCKED",
+            checks=_all_ci_checks(include_codeql=False),
+            reviews=[
+                _review(author="dashhuang", author_association="MEMBER", state="APPROVED", body=marker),
+                _review(author="stranger", author_association="NONE", state="APPROVED", body="LGTM"),
+            ],
+        )
+        ev_two_needed = scan.evaluate_pr(
+            pr_outside_approver,
+            branch_rules=_xdial_main_rules(required_approvals=1, extra_unattributed=True),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_two_needed["merge_eligibility"]["eligible"])
+
+        # 7. Unsupported branch rule (e.g. required_signatures) -> fail closed even for unapproved bug PR
+        ev_sig = scan.evaluate_pr(
+            _make_pr(
+                from_fork=True,
+                merge_state_status="BLOCKED",
+                checks=_all_ci_checks(include_codeql=False),
+                reviews=[_review(state="COMMENTED", body=marker)],
+            ),
+            branch_rules=_xdial_main_rules(extra_rules=[{"type": "required_signatures"}]),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_sig["merge_eligibility"]["needs_approval_only"])
+        self.assertEqual(ev_sig["action"], "blocked_merge_gate")
+
+        # 8. Active CHANGES_REQUESTED from another maintainer -> fail closed
+        pr_other_cr = _make_pr(
+            from_fork=True,
+            merge_state_status="BLOCKED",
+            checks=_all_ci_checks(include_codeql=False),
+            reviews=[
+                _review(author="dashhuang", author_association="MEMBER", state="APPROVED", body=marker),
+                _review(author="maintainer2", author_association="MEMBER", state="CHANGES_REQUESTED", body="Fix X"),
+            ],
+        )
+        ev_cr = scan.evaluate_pr(
+            pr_other_cr,
+            branch_rules=_xdial_main_rules(),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_cr["merge_eligibility"]["eligible"])
+        self.assertTrue(any("CHANGES_REQUESTED" in b for b in ev_cr["merge_eligibility"]["blockers"]))
+
+        # 9. Non-CodeQL code_scanning tool -> fail closed
+        ev_semgrep = scan.evaluate_pr(
+            base_pr,
+            branch_rules=_xdial_main_rules(
+                include_code_scanning=False,
+                extra_rules=[
+                    {
+                        "type": "code_scanning",
+                        "parameters": {"code_scanning_tools": [{"tool": "Semgrep"}]},
+                    }
+                ],
+            ),
+            classic_branch_protection=False,
+            now=NOW,
+        )
+        self.assertFalse(ev_semgrep["merge_eligibility"]["eligible"])
 
     def test_same_repo_pr_blocked_by_codeql_is_never_bypassed(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
@@ -271,9 +544,228 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
             checks=_all_ci_checks(include_codeql=False),
             reviews=[_review(state="APPROVED", body=marker)],
         )
-        ev = scan.evaluate_pr(pr, now=NOW)
+        ev = scan.evaluate_pr(
+            pr,
+            branch_rules=_xdial_main_rules(),
+            classic_branch_protection=False,
+            now=NOW,
+        )
         self.assertFalse(ev["merge_eligibility"]["eligible"])
         self.assertEqual(ev["action"], "blocked_merge_gate")
+
+    def test_truncated_collections_block_merge_even_when_first_page_looks_clean(self):
+        marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        cases = [
+            ("reviewThreads", _make_pr(threads_total_count=105, reviews=[_review(state="APPROVED", body=marker)])),
+            ("labels", _make_pr(labels_has_next=True, reviews=[_review(state="APPROVED", body=marker)])),
+            ("reviews", _make_pr(reviews_has_next=True, reviews=[_review(state="APPROVED", body=marker)])),
+            (
+                "statusCheckRollup.contexts",
+                _make_pr(checks_has_next=True, reviews=[_review(state="APPROVED", body=marker)]),
+            ),
+        ]
+        for field, pr in cases:
+            ev = scan.evaluate_pr(
+                pr,
+                branch_rules=_xdial_main_rules(),
+                classic_branch_protection=False,
+                now=NOW,
+            )
+            self.assertIn(field, ev["truncated_fields"])
+            self.assertFalse(ev["merge_eligibility"]["eligible"], f"expected truncation of {field} to block merge")
+            self.assertEqual(ev["action"], "blocked_merge_gate")
+
+    def test_hydrate_pr_connections_paginates_all_collections(self):
+        pr = _make_pr(
+            number=99,
+            labels=["review:bug"],
+            labels_has_next=True,
+            threads_total_count=2,
+            threads_has_next=True,
+            reviews=[_review(state="COMMENTED", body="first")],
+            reviews_has_next=True,
+            checks=_all_ci_checks(),
+            checks_has_next=True,
+        )
+        pr["labels"]["pageInfo"]["endCursor"] = "cur-lbl"
+        pr["reviewThreads"]["nodes"] = [{"isResolved": True, "isOutdated": False}]
+        pr["reviewThreads"]["pageInfo"]["endCursor"] = "cur-thr"
+        pr["reviews"]["pageInfo"]["endCursor"] = "cur-rev"
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"]["endCursor"] = "cur-chk"
+
+        def fake_graphql(query: str, variables: dict, timeout: int = 90):
+            if "labels(" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "labels": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{"name": "on-hold"}],
+                            }
+                        }
+                    }
+                }
+            if "reviewThreads(" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "totalCount": 2,
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{"isResolved": False, "isOutdated": False}],
+                            }
+                        }
+                    }
+                }
+            if "reviews(" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "reviews": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_review(state="APPROVED", body="second")],
+                            }
+                        }
+                    }
+                }
+            if "object(oid:" in query:
+                return {
+                    "repository": {
+                        "object": {
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "Extra Check",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "startedAt": "2026-12-01T11:00:00Z",
+                                            "completedAt": "2026-12-01T11:10:00Z",
+                                            "checkSuite": {"createdAt": "2026-12-01T11:00:00Z", "workflowRun": None},
+                                        }
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                }
+            raise AssertionError(f"unexpected query: {query}")
+
+        with mock.patch.object(scan, "run_graphql", side_effect=fake_graphql):
+            hydrated = scan.hydrate_pr_connections("xindong/XDial", pr)
+
+        self.assertEqual(scan.detect_pr_truncation(hydrated), [])
+        ev = scan.evaluate_pr(hydrated, now=NOW)
+        self.assertIn("on-hold", ev["labels"])
+        self.assertEqual(ev["unresolved_threads"], 1)
+        self.assertTrue(any("Extra Check" in f for f in ev["checks"]["failed_checks"]))
+
+    def test_distinct_workflows_with_same_check_name_do_not_clobber_failures(self):
+        checks = _all_ci_checks() + [
+            {
+                "__typename": "CheckRun",
+                "name": "Analyze (go)",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-01T11:00:00Z",
+                "completedAt": "2026-12-01T11:05:00Z",
+                "checkSuite": {
+                    "createdAt": "2026-12-01T11:00:00Z",
+                    "workflowRun": {"workflow": {"name": "CodeQL - Code Quality"}},
+                },
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Analyze (go)",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-01T11:00:00Z",
+                "completedAt": "2026-12-01T11:06:00Z",
+                "checkSuite": {
+                    "createdAt": "2026-12-01T11:00:00Z",
+                    "workflowRun": {"workflow": {"name": "CodeQL"}},
+                },
+            },
+        ]
+        summary = scan.summarize_checks(_make_pr(checks=checks))
+        self.assertFalse(summary["all_required_green"])
+        self.assertTrue(any("CodeQL - Code Quality/Analyze (go)" in f for f in summary["failed_checks"]))
+
+    def test_read_only_review_and_product_needs_dash_are_not_blocked_by_pending_ci(self):
+        # 1. Unreviewed PR with pending CI -> still dispatches needs_review once bot wait passes
+        pr_unreviewed = _make_pr(
+            number=65,
+            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
+            pushed_at="2026-12-01T11:40:00Z",
+        )
+        ev_unreviewed = scan.evaluate_pr(pr_unreviewed, now=NOW)
+        self.assertEqual(ev_unreviewed["action"], "needs_review")
+        self.assertTrue(ev_unreviewed["needs_agent"])
+
+        # 2. Product PR waiting on Dash while CI is still running stays in needs_dash (with 48h SLA)
+        t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
+        marker_wait = f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->"
+        pr_product_pending = _make_pr(
+            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
+            reviews=[_review(state="COMMENTED", body=marker_wait, submitted_at=t_49h_ago)],
+        )
+        ev_product = scan.evaluate_pr(pr_product_pending, now=NOW)
+        self.assertEqual(ev_product["action"], "needs_dash")
+        self.assertEqual([a["kind"] for a in ev_product["sla_alerts"]], ["dash_sla_48h"])
+        self.assertTrue(ev_product["needs_agent"])
+
+        # 3. Once Dash approves while CI is still running, PR waits for CI (does not merge prematurely)
+        pr_approved_pending = _make_pr(
+            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
+            reviews=[
+                _review(state="COMMENTED", body=marker_wait, submitted_at="2026-12-01T11:00:00Z"),
+                _review(state="APPROVED", body="LGTM", submitted_at="2026-12-01T11:50:00Z"),
+            ],
+        )
+        ev_approved_pending = scan.evaluate_pr(pr_approved_pending, now=NOW)
+        self.assertEqual(ev_approved_pending["action"], "waiting_ci")
+        self.assertFalse(ev_approved_pending["needs_agent"])
+        self.assertFalse(ev_approved_pending["merge_eligibility"]["eligible"])
+
+    def test_missing_or_queued_ci_without_started_at_triggers_ci_pending_stale(self):
+        marker_pass = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        t_45m_ago = (NOW - timedelta(minutes=45)).isoformat().replace("+00:00", "Z")
+        t_5m_ago = (NOW - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+        # 1. Completely missing required CI jobs -> falls back to pushed_at -> triggers ci_pending_stale
+        pr_missing = _make_pr(
+            checks=[],
+            pushed_at=t_45m_ago,
+            reviews=[_review(state="APPROVED", body=marker_pass)],
+        )
+        ev_missing = scan.evaluate_pr(pr_missing, now=NOW)
+        self.assertEqual(ev_missing["action"], "waiting_ci")
+        self.assertEqual([a["kind"] for a in ev_missing["sla_alerts"]], ["ci_pending_stale"])
+        self.assertTrue(ev_missing["needs_agent"])
+
+        # 2. Queued check with startedAt=None and no suite timestamp -> falls back to pushed_at
+        pr_queued_no_ts = _make_pr(
+            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at=None, suite_created_at=None),
+            pushed_at=t_45m_ago,
+            reviews=[_review(state="APPROVED", body=marker_pass)],
+        )
+        ev_queued_no_ts = scan.evaluate_pr(pr_queued_no_ts, now=NOW)
+        self.assertEqual([a["kind"] for a in ev_queued_no_ts["sla_alerts"]], ["ci_pending_stale"])
+        self.assertTrue(ev_queued_no_ts["needs_agent"])
+
+        # 3. Freshly queued fork check uses checkSuite.createdAt (5m ago) rather than 8d-old pushed_at
+        t_8d_ago = (NOW - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+        pr_fresh_queued = _make_pr(
+            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at=None, suite_created_at=t_5m_ago),
+            pushed_at=t_8d_ago,
+            reviews=[_review(state="APPROVED", body=marker_pass)],
+        )
+        ev_fresh = scan.evaluate_pr(pr_fresh_queued, now=NOW)
+        self.assertEqual(ev_fresh["action"], "waiting_ci")
+        self.assertEqual(ev_fresh["sla_alerts"], [])
+        self.assertFalse(ev_fresh["needs_agent"])
 
     def test_product_pr_requires_dash_approval_even_if_ci_green(self):
         marker_wait = f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->"
@@ -287,7 +779,6 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         self.assertFalse(ev_waiting["needs_agent"])
         self.assertFalse(ev_waiting["merge_eligibility"]["eligible"])
 
-        # Once Dash approves on GitHub, scanner wakes agent to finalize and merge
         pr_approved = _make_pr(
             from_fork=True,
             merge_state_status="CLEAN",
@@ -334,6 +825,7 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         )
         self.assertEqual([a["kind"] for a in ev_dash["sla_alerts"]], ["dash_sla_48h"])
         self.assertTrue(ev_dash["needs_agent"])
+        self.assertFalse(ev_dash["retryable"])
 
         t_8d_ago = (NOW - timedelta(days=8)).isoformat().replace("+00:00", "Z")
         marker_cr = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=changes_requested -->"
@@ -343,6 +835,7 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         )
         self.assertEqual([a["kind"] for a in ev_8d["sla_alerts"]], ["author_sla_7d"])
         self.assertTrue(ev_8d["needs_agent"])
+        self.assertFalse(ev_8d["retryable"])
 
         t_15d_ago = (NOW - timedelta(days=15)).isoformat().replace("+00:00", "Z")
         ev_15d = scan.evaluate_pr(
@@ -353,11 +846,13 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         self.assertTrue(ev_15d["needs_agent"])
 
     def test_obsolete_or_non_missing_action_required_run_does_not_block_running_ci(self):
+        marker_pass = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
         pr = _make_pr(
             number=65,
             author="BarneyZhaoooo",
             author_association="FIRST_TIME_CONTRIBUTOR",
             checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
+            reviews=[_review(state="APPROVED", body=marker_pass)],
         )
         ev = scan.evaluate_pr(
             pr,
@@ -372,47 +867,53 @@ class StateMachineAndMergeGateTests(unittest.TestCase):
         self.assertEqual(ev["sla_alerts"], [])
 
 
+def _make_mock_client(num_dispatches: int, session_id: str = "sess-72") -> tuple[cindy_script.DuplexClient, io.StringIO]:
+    host_frames: list[dict] = [{"protocol": "cindy-script/1", "type": "start", "context": {}}]
+    for i in range(1, num_dispatches + 1):
+        host_frames.append(
+            {
+                "protocol": "cindy-script/1",
+                "type": "call_result",
+                "id": f"py-{i}",
+                "ok": True,
+                "result": {"target_session_id": session_id},
+            }
+        )
+    reader = io.StringIO("\n".join(json.dumps(f) for f in host_frames) + "\n")
+    writer = io.StringIO()
+    return cindy_script.DuplexClient(reader=reader, writer=writer), writer
+
+
 class WatchDispatcherTests(unittest.TestCase):
     def test_dedup_and_reuse_session_and_cleanup_closed(self):
-        # Mock Cindy script protocol host responding to two dispatches.
-        host_frames = [
-            {"protocol": "cindy-script/1", "type": "start", "context": {}},
-            {
-                "protocol": "cindy-script/1",
-                "type": "call_result",
-                "id": "py-1",
-                "ok": True,
-                "result": {"target_session_id": "sess-72"},
-            },
-            {
-                "protocol": "cindy-script/1",
-                "type": "call_result",
-                "id": "py-2",
-                "ok": True,
-                "result": {"target_session_id": "sess-72"},
-            },
-        ]
-        reader = io.StringIO("\n".join(json.dumps(f) for f in host_frames) + "\n")
-        writer = io.StringIO()
-        client = cindy_script.DuplexClient(reader=reader, writer=writer)
+        client, writer = _make_mock_client(2)
 
         item_v1 = scan.evaluate_pr(_make_pr(number=72), now=NOW)
         self.assertTrue(item_v1["needs_agent"])
         report_v1 = {"scanned_at": NOW.isoformat(), "prs": [item_v1]}
 
         with sqlite3.connect(":memory:") as db:
-            # First run dispatches new session
             r1 = watch.process_report(db, client, report_v1, ROOT)
             self.assertEqual(r1["dispatched"], [72])
 
-            # Identical fingerprint is skipped (0 dispatch)
-            r2 = watch.process_report(db, client, report_v1, ROOT)
+            # Same fingerprint within cooldown is skipped (0 dispatch)
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=10)).isoformat(), "prs": [item_v1]},
+                ROOT,
+            )
             self.assertEqual(r2["dispatched"], [])
             self.assertEqual(r2["skipped"], 1)
 
             # New commit reuses the same session_id
             item_v2 = scan.evaluate_pr(_make_pr(number=72, head_sha=SHA_B), now=NOW)
-            r3 = watch.process_report(db, client, {"scanned_at": NOW.isoformat(), "prs": [item_v2]}, ROOT)
+            r3 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=12)).isoformat(), "prs": [item_v2]},
+                ROOT,
+            )
             self.assertEqual(r3["dispatched"], [72])
 
             # Closed PR is pruned without dispatching
@@ -424,6 +925,142 @@ class WatchDispatcherTests(unittest.TestCase):
         self.assertEqual(sent[0]["params"]["title"], "XDial PR #72 审核")
         self.assertNotIn("target_session_id", sent[0]["params"])
         self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
+
+    def test_waiting_state_clears_fingerprint_and_resuming_redispatches_same_session(self):
+        client, writer = _make_mock_client(2)
+        item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
+        item_hold = scan.evaluate_pr(_make_pr(number=72, labels=["on-hold"]), now=NOW)
+
+        with sqlite3.connect(":memory:") as db:
+            r1 = watch.process_report(db, client, {"scanned_at": NOW.isoformat(), "prs": [item_review]}, ROOT)
+            self.assertEqual(r1["dispatched"], [72])
+
+            # Transition to waiting state (on-hold) clears actionable fingerprint while preserving session_id
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=2)).isoformat(), "prs": [item_hold]},
+                ROOT,
+            )
+            self.assertEqual(r2["dispatched"], [])
+            self.assertEqual(r2["skipped"], 1)
+
+            # Removing on-hold returns to identical needs_review fingerprint -> must re-dispatch immediately!
+            r3 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=5)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r3["dispatched"], [72])
+
+        sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
+
+    def test_failed_retryable_dispatch_retries_with_cooldown_and_escalates_once(self):
+        client, writer = _make_mock_client(4)
+        item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
+
+        with sqlite3.connect(":memory:") as db:
+            # Attempt 1
+            r1 = watch.process_report(db, client, {"scanned_at": NOW.isoformat(), "prs": [item_review]}, ROOT)
+            self.assertEqual(r1["dispatched"], [72])
+            self.assertEqual(r1["retried"], [])
+
+            # Inside 30m cooldown -> skipped
+            r_cool = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=20)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r_cool["dispatched"], [])
+
+            # Attempt 2 after 35m
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=35)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r2["dispatched"], [72])
+            self.assertEqual(r2["retried"], [72])
+
+            # Attempt 3 after another 35m
+            r3 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=70)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r3["dispatched"], [72])
+            self.assertEqual(r3["retried"], [72])
+
+            # Still stuck after 3 attempts -> escalate once
+            r4 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=105)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r4["dispatched"], [72])
+            self.assertEqual(r4["escalated"], [72])
+
+            # Already escalated -> never infinite-loops
+            r5 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=180)).isoformat(), "prs": [item_review]},
+                ROOT,
+            )
+            self.assertEqual(r5["dispatched"], [])
+
+        sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(sent), 4)
+        self.assertIn("重试派发 2/3", sent[1]["params"]["message"])
+        self.assertIn("重试派发 3/3", sent[2]["params"]["message"])
+        self.assertIn("异常升级", sent[3]["params"]["message"])
+
+    def test_non_retryable_sla_reminder_is_not_re_dispatched_after_cooldown(self):
+        client, _ = _make_mock_client(1)
+        t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
+        marker_dash = f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->"
+        item_sla = scan.evaluate_pr(
+            _make_pr(number=65, reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=t_49h_ago)]),
+            now=NOW,
+        )
+        self.assertTrue(item_sla["needs_agent"])
+        self.assertFalse(item_sla["retryable"])
+
+        with sqlite3.connect(":memory:") as db:
+            r1 = watch.process_report(db, client, {"scanned_at": NOW.isoformat(), "prs": [item_sla]}, ROOT)
+            self.assertEqual(r1["dispatched"], [65])
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(hours=2)).isoformat(), "prs": [item_sla]},
+                ROOT,
+            )
+            self.assertEqual(r2["dispatched"], [])
+
+    def test_sync_ops_checkout_fails_closed_when_fetch_fails(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, returncode=128, stdout="", stderr="network error")
+
+        with (
+            mock.patch.object(subprocess, "check_output", return_value=""),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                watch.sync_ops_checkout(Path("/tmp/fake-ops"))
+
+        self.assertIn("refusing to run with stale rules", str(ctx.exception))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("fetch" in cmd for cmd in calls))
 
 
 if __name__ == "__main__":
