@@ -937,7 +937,7 @@ class WatchDispatcherTests(TestCase):
         self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
 
     def test_waiting_state_clears_fingerprint_and_resuming_redispatches_same_session(self):
-        client, writer = _make_mock_client(2)
+        client, writer = _make_mock_client(3)
         item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
         item_hold = scan.evaluate_pr(_make_pr(number=72, labels=["on-hold"]), now=NOW)
 
@@ -964,9 +964,43 @@ class WatchDispatcherTests(TestCase):
             )
             self.assertEqual(r3["dispatched"], [72])
 
+            held_again = watch.process_report(
+                db, client, {"scanned_at": (NOW + timedelta(minutes=7)).isoformat(), "prs": [item_hold]}, ROOT,
+            )
+            self.assertEqual(held_again["dispatched"], [])
+            resumed_again = watch.process_report(
+                db, client, {"scanned_at": (NOW + timedelta(minutes=8)).isoformat(), "prs": [item_review]}, ROOT,
+            )
+            self.assertEqual(resumed_again["dispatched"], [72])
+
         sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
+        self.assertEqual(len(sent), 3)
+        self.assertEqual([frame["params"]["target_session_id"] for frame in sent[1:]], ["sess-72", "sess-72"])
+        self.assertNotEqual(sent[1]["params"]["idempotency_key"], sent[2]["params"]["idempotency_key"])
+
+    def test_delivery_retry_uses_same_key_even_when_scan_time_changes(self):
+        client = mock.Mock(spec=cindy_script.DuplexClient)
+        client.sessions_dispatch.side_effect = [
+            {"target_session_id": "sess-72"},
+            cindy_script.RpcError("TRANSPORT_CLOSED", "lost receipt"),
+            {"target_session_id": "sess-72"},
+        ]
+        item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
+        item_hold = scan.evaluate_pr(_make_pr(number=72, labels=["on-hold"]), now=NOW)
+
+        with sqlite3.connect(":memory:") as db:
+            def process(item: dict, minutes: int) -> dict:
+                report = {"scanned_at": (NOW + timedelta(minutes=minutes)).isoformat(), "prs": [item]}
+                return watch.process_report(db, client, report, ROOT)
+
+            self.assertEqual(process(item_review, 0)["dispatched"], [72])
+            self.assertEqual(process(item_hold, 2)["dispatched"], [])
+            with self.assertRaisesRegex(cindy_script.RpcError, "lost receipt"):
+                process(item_review, 5)
+            self.assertEqual(process(item_review, 7)["dispatched"], [72])
+
+        failed_delivery, retried_delivery = client.sessions_dispatch.call_args_list[1:]
+        self.assertEqual(failed_delivery.kwargs["idempotency_key"], retried_delivery.kwargs["idempotency_key"])
 
     def test_failed_retryable_dispatch_retries_with_cooldown_and_escalates_once(self):
         client, writer = _make_mock_client(4)

@@ -546,7 +546,7 @@ def process_report(
             message=prompt,
             title=f"XDial PR #{number} 审核",
             target_session_id=existing_session,
-            idempotency_key=f"{number}:{head_sha}:{fingerprint}:{next_attempts}",
+            idempotency_key=f"{number}:{head_sha}:{fingerprint}:{next_attempts}:{row[5]}" if row else None,
         )
         target_session_id = str(
             (receipt or {}).get("target_session_id") or existing_session or ""
