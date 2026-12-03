@@ -95,7 +95,7 @@
 - `verdict=pass`：最终审核无 P0/P1 问题且分类清晰。
   - 若 `kind=bug` 且目标为 `main`，直接提交 `APPROVE`（正文写明认可点与后续建议）并合入。
   - 若 `kind=product` 且 Dash 尚未确认，不得写 `verdict=pass`，应写 `verdict=needs_dash`；待 Dash 在会话或 GitHub 明确批准后，再在最新 `head SHA` 上提交 `APPROVE`（含 `verdict=pass`）并推进合入。
-- `verdict=needs_dash`：归为 `product`、目标非 `main`、最终审核发现 P0/P1，或拿不准时，先提交 `COMMENT` Review（对作者透明说明「已完成最终审核，已转交 @dashhuang 确认」），同时在专属会话向 Dash 汇报并给出建议。
+- `verdict=needs_dash`：归为 `product`、目标非 `main`、最终审核发现 P0/P1，或拿不准时，先提交 `COMMENT` Review（对作者透明说明「已完成最终审核，已转交 @dashhuang 确认」），同时在专属会话向 Dash 汇报并给出建议。后续只接受当前 head 上严格晚于该标记的 Dash 批准；较早、同一时刻或时间不明的批准不能触发收尾及合入。
 - `verdict=changes_requested`：仅在 Dash 决定退回作者时使用。提交 `REQUEST_CHANGES`，只写 Dash 认可的修改项与修法，等作者推送新提交后重新走「作者清零 → 最终审核」流程。
 
 ### 向 Dash 汇报的决策简报标准（产品类 / 边界变更 / 敏感 CI / 异常升级）

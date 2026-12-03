@@ -497,8 +497,9 @@ def has_reviewer_approval_on_head(
     *,
     head_sha: str,
     reviewer: str = DEFAULT_REVIEWER,
+    submitted_after: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Check whether reviewer's latest decisive review on head_sha is APPROVED."""
+    """Check whether the latest decisive review is APPROVED and, if required, newer than an escalation."""
     latest_state: str | None = None
     latest_ts: str | None = None
     for review in reviews:
@@ -515,6 +516,11 @@ def has_reviewer_approval_on_head(
         if latest_ts is None or submitted_at >= latest_ts:
             latest_state = state
             latest_ts = submitted_at
+    if submitted_after is not None:
+        escalation_time = parse_iso8601(submitted_after)
+        review_time = parse_iso8601(latest_ts)
+        if not escalation_time or not review_time or review_time <= escalation_time:
+            return False, None
     return (latest_state == "APPROVED", latest_ts)
 
 
@@ -1243,7 +1249,10 @@ def evaluate_pr(
     reviews = (pr.get("reviews") or {}).get("nodes") or []
     marker = parse_review_marker(reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer)
     dash_approved, dash_approved_at = has_reviewer_approval_on_head(
-        reviews, head_sha=head_sha, reviewer=reviewer
+        reviews,
+        head_sha=head_sha,
+        reviewer=reviewer,
+        submitted_after=marker.submitted_at if marker and marker.verdict == "needs_dash" else None,
     )
     checks = summarize_checks(pr)
     bots = summarize_bot_reviews(pr, head_sha)

@@ -839,6 +839,31 @@ class StateMachineAndMergeGateTests(TestCase):
         self.assertEqual(ev_approved["action"], "needs_post_approval_finalize")
         self.assertTrue(ev_approved["needs_agent"])
 
+    def test_final_review_requires_new_approval_after_needs_dash(self):
+        cases = (
+            ("2026-12-01T11:20:00Z", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:30:00Z", "2026-12-01T11:30:00Z", False),
+            ("", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:45:00Z", "", False),
+            ("2026-12-01T11:45:00Z", "2026-12-01T11:30:00Z", True),
+        )
+        for kind in ("bug", "product"):
+            marker = f"<!-- xdial-review head={SHA_A} base=main kind={kind} verdict=needs_dash -->"
+            for approved_at, escalated_at, authorized in cases:
+                with self.subTest(kind=kind, approved_at=approved_at, escalated_at=escalated_at):
+                    result = scan.evaluate_pr(
+                        _make_pr(reviews=[
+                            _review(state="APPROVED", submitted_at=approved_at),
+                            _review(state="COMMENTED", body=marker, submitted_at=escalated_at),
+                        ]),
+                        now=NOW,
+                    )
+                    self.assertEqual(result["dash_approved_on_head"], authorized)
+                    expected_action = "needs_post_approval_finalize" if authorized else "needs_dash"
+                    self.assertEqual(result["action"], expected_action)
+                    self.assertEqual(result["needs_agent"], authorized)
+                    self.assertFalse(result["merge_eligibility"]["eligible"])
+
     def test_hold_label_and_unresolved_threads_and_non_main_base_block_merge(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
         ev_hold = scan.evaluate_pr(
