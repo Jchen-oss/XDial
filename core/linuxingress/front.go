@@ -26,6 +26,7 @@ const Version = 1
 const MaxFrame = 1024
 
 const socketName = "xdial-nss.sock"
+const controlBuffer = 8192
 const maxName = 255
 const maxConns = 32
 
@@ -114,33 +115,25 @@ func Listen(dir string, handler QueryHandler) (*Front, error) {
 		return nil, ErrSystemPath
 	}
 	socketPath := filepath.Join(real, socketName)
-	if _, err = os.Lstat(socketPath); !os.IsNotExist(err) {
+	var existing unix.Stat_t
+	err = unix.Fstatat(fd, socketName, &existing, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
 		return nil, errors.New("nss ingress socket already exists")
 	}
-	// Bind through the nofollow directory fd so a parent swap cannot redirect
-	// the new socket onto a system path.
+	if !errors.Is(err, unix.ENOENT) {
+		return nil, err
+	}
+	// Bind, chmod and unlink through the nofollow directory fd. A parent
+	// rename must not retarget those operations onto a replacement path.
 	bindPath := "/proc/self/fd/" + itoa(fd) + "/" + socketName
 	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: bindPath, Net: "unixpacket"})
 	if err != nil {
 		return nil, err
 	}
 	l.SetUnlinkOnClose(false)
-	if err = os.Chmod(socketPath, 0660); err != nil {
+	if err = configureSocket(l); err != nil {
 		l.Close()
-		os.Remove(socketPath)
-		return nil, err
-	}
-	raw, err := l.SyscallConn()
-	if err == nil {
-		var inner error
-		err = raw.Control(func(sfd uintptr) {
-			inner = unix.SetsockoptInt(int(sfd), unix.SOL_SOCKET, unix.SO_PASSCRED, 1)
-		})
-		err = errors.Join(err, inner)
-	}
-	if err != nil {
-		l.Close()
-		os.Remove(socketPath)
+		_ = unlinkSocket(fd)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -156,8 +149,8 @@ func (f *Front) Path() string { return f.path }
 func (f *Front) Close() error {
 	f.cancel()
 	err := f.listener.Close()
-	if f.path != "" {
-		if e := os.Remove(f.path); e != nil && !os.IsNotExist(e) && err == nil {
+	if f.dirfd >= 0 {
+		if e := unlinkSocket(f.dirfd); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -171,6 +164,29 @@ func (f *Front) Close() error {
 		f.dirfd = -1
 	}
 	f.wg.Wait()
+	return err
+}
+
+func configureSocket(l *net.UnixListener) error {
+	raw, err := l.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var inner error
+	err = raw.Control(func(sfd uintptr) {
+		inner = unix.Fchmod(int(sfd), 0660)
+		if inner == nil {
+			inner = unix.SetsockoptInt(int(sfd), unix.SOL_SOCKET, unix.SO_PASSCRED, 1)
+		}
+	})
+	return errors.Join(err, inner)
+}
+
+func unlinkSocket(dirfd int) error {
+	err := unix.Unlinkat(dirfd, socketName, 0)
+	if err == nil || errors.Is(err, unix.ENOENT) {
+		return nil
+	}
 	return err
 }
 
@@ -254,8 +270,9 @@ func validQuery(q Query) bool {
 func readQuery(c *net.UnixConn) (Caller, Query, error) {
 	var query Query
 	body := make([]byte, MaxFrame+5)
-	oob := make([]byte, unix.CmsgSpace(unix.SizeofUcred)+unix.CmsgSpace(256))
+	oob := make([]byte, controlBuffer)
 	n, on, flags, _, err := c.ReadMsgUnix(body, oob)
+	closeDeliveredFDs(oob[:on])
 	if err != nil {
 		return Caller{}, query, err
 	}
@@ -269,10 +286,6 @@ func readQuery(c *net.UnixConn) (Caller, Query, error) {
 	var cred *unix.Ucred
 	for _, m := range msgs {
 		if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_RIGHTS {
-			fds, _ := unix.ParseUnixRights(&m)
-			for _, fd := range fds {
-				unix.Close(fd)
-			}
 			return Caller{}, query, errors.New("nss ingress frame rejected")
 		}
 		if m.Header.Level != unix.SOL_SOCKET || m.Header.Type != unix.SCM_CREDENTIALS || cred != nil {
@@ -335,6 +348,8 @@ func Call(ctx context.Context, socketPath string, query Query) (Receipt, error) 
 	}
 	c := conn.(*net.UnixConn)
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	if err = passCred(c); err != nil {
 		return receipt, err
 	}
@@ -348,7 +363,7 @@ func Call(ctx context.Context, socketPath string, query Query) (Receipt, error) 
 	if err = writeQuery(c, query); err != nil {
 		return receipt, err
 	}
-	return readReceipt(c)
+	return readReceipt(c, query.ID)
 }
 
 func writeQuery(c *net.UnixConn, query Query) error {
@@ -358,35 +373,28 @@ func writeQuery(c *net.UnixConn, query Query) error {
 	}
 	var frame [4]byte
 	binary.BigEndian.PutUint32(frame[:], uint32(len(b)))
-	n, _, err := c.WriteMsgUnix(append(frame[:], b...), nil, nil)
-	if err == nil && n != 4+len(b) {
-		err = io.ErrShortWrite
-	}
-	return err
+	return writeMsg(c, append(frame[:], b...), callerCred())
 }
 
-func readReceipt(c *net.UnixConn) (Receipt, error) {
+func readReceipt(c *net.UnixConn, wantID uint64) (Receipt, error) {
 	var receipt Receipt
 	body := make([]byte, MaxFrame+5)
-	oob := make([]byte, unix.CmsgSpace(unix.SizeofUcred)+unix.CmsgSpace(256))
+	oob := make([]byte, controlBuffer)
 	n, on, flags, _, err := c.ReadMsgUnix(body, oob)
+	closeDeliveredFDs(oob[:on])
 	if err != nil {
 		return receipt, err
 	}
 	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || n < 4 {
 		return receipt, errors.New("nss ingress frame rejected")
 	}
-	if msgs, err := unix.ParseSocketControlMessage(oob[:on]); err != nil {
+	msgs, err := unix.ParseSocketControlMessage(oob[:on])
+	if err != nil {
 		return receipt, err
-	} else {
-		for _, m := range msgs {
-			if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_RIGHTS {
-				fds, _ := unix.ParseUnixRights(&m)
-				for _, fd := range fds {
-					unix.Close(fd)
-				}
-				return receipt, errors.New("nss ingress frame rejected")
-			}
+	}
+	for _, m := range msgs {
+		if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_RIGHTS {
+			return receipt, errors.New("nss ingress frame rejected")
 		}
 	}
 	size := binary.BigEndian.Uint32(body[:4])
@@ -398,10 +406,51 @@ func readReceipt(c *net.UnixConn) (Receipt, error) {
 	if err = dec.Decode(&receipt); err != nil {
 		return receipt, errors.New("nss ingress frame rejected")
 	}
-	if receipt.Version != Version || (receipt.Code != "attributed" && receipt.Code != "resolution_not_delegated" && receipt.Code != "rejected") {
+	if err = dec.Decode(new(any)); err != io.EOF {
+		return receipt, errors.New("nss ingress frame rejected")
+	}
+	if receipt.Version != Version || receipt.ID != wantID || !validCode(receipt.Code) {
 		return receipt, errors.New("nss ingress frame rejected")
 	}
 	return receipt, nil
+}
+
+func validCode(code string) bool {
+	return code == "attributed" || code == "resolution_not_delegated" || code == "rejected"
+}
+
+func callerCred() *unix.Ucred {
+	return &unix.Ucred{Pid: int32(os.Getpid()), Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())}
+}
+
+func writeMsg(c *net.UnixConn, payload []byte, cred *unix.Ucred) error {
+	if cred == nil {
+		cred = callerCred()
+	}
+	n, _, err := c.WriteMsgUnix(payload, unix.UnixCredentials(cred), nil)
+	if err == nil && n != len(payload) {
+		err = io.ErrShortWrite
+	}
+	return err
+}
+
+func closeDeliveredFDs(oob []byte) {
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return
+	}
+	for _, m := range msgs {
+		if m.Header.Level != unix.SOL_SOCKET || m.Header.Type != unix.SCM_RIGHTS {
+			continue
+		}
+		fds, err := unix.ParseUnixRights(&m)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			unix.Close(fd)
+		}
+	}
 }
 
 func passCred(c *net.UnixConn) error {

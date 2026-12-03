@@ -175,7 +175,7 @@ func TestInheritedSocketCannotBorrowCaller(t *testing.T) {
 		c := conn.(*net.UnixConn)
 		_ = passCred(c)
 		_ = writeQuery(c, Query{Version: Version, ID: 1, Name: "borrowed.example", Family: "unspec"})
-		_, _ = readReceipt(c)
+		_, _ = readReceipt(c, 1)
 		os.Exit(0)
 	}
 	var calls atomic.Int32
@@ -283,7 +283,7 @@ func writeRawCred(path string, payload []byte, cred *unix.Ucred) error {
 	if _, _, err = conn.WriteMsgUnix(append(frame[:], payload...), oob, nil); err != nil {
 		return err
 	}
-	receipt, err := readReceipt(conn)
+	receipt, err := readReceipt(conn, 1)
 	if err != nil {
 		return err
 	}
@@ -291,4 +291,169 @@ func writeRawCred(path string, payload []byte, cred *unix.Ucred) error {
 		return errors.New("rejected")
 	}
 	return nil
+}
+
+func TestMalformedFrameDoesNotLeakDescriptors(t *testing.T) {
+	front, err := Listen(privateDir(t), func(context.Context, Caller, Query) string {
+		t.Error("handler saw a malformed frame")
+		return "attributed"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { front.Close() })
+	before := openFDCount()
+	for i := 0; i < 32; i++ {
+		if err = sendRights(front.Path(), []byte{0}); err != nil {
+			t.Fatal(err)
+		}
+		if err = sendRights(front.Path(), bytes.Repeat([]byte{0xab}, MaxFrame+64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	after := openFDCount()
+	if after > before+8 {
+		t.Fatalf("descriptor leak: %d -> %d", before, after)
+	}
+}
+
+func TestCloseUnlinksPinnedDirectory(t *testing.T) {
+	parent := privateDir(t)
+	dir := filepath.Join(parent, "live")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	front, err := Listen(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(parent, "old")
+	if err = os.Rename(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	planted := filepath.Join(dir, socketName)
+	if err = os.WriteFile(planted, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = front.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Lstat(planted); err != nil {
+		t.Fatal("removed the replacement socket", err)
+	}
+	if _, err = os.Lstat(filepath.Join(old, socketName)); !os.IsNotExist(err) {
+		t.Fatal("left the original socket", err)
+	}
+}
+
+func TestCallReturnsWhenCanceled(t *testing.T) {
+	dir := privateDir(t)
+	path := filepath.Join(dir, "stall.sock")
+	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			time.Sleep(10 * time.Second)
+			c.Close()
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := Call(ctx, path, Query{Version: Version, ID: 1, Name: "example.com", Family: "unspec"})
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancel returned a receipt")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel left Call waiting")
+	}
+}
+
+func TestReceiptMustMatchRequest(t *testing.T) {
+	for _, body := range []string{
+		`{"version":1,"id":9,"code":"attributed"}`,
+		`{"version":1,"id":1,"code":"attributed"}{"version":1}`,
+	} {
+		path := serveOne(t, body)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := Call(ctx, path, Query{Version: Version, ID: 1, Name: "example.com", Family: "unspec"})
+		cancel()
+		if err == nil {
+			t.Fatalf("accepted %s", body)
+		}
+	}
+}
+
+func TestCallerCredUsesEffectiveIDs(t *testing.T) {
+	cred := callerCred()
+	if cred.Uid != uint32(os.Geteuid()) || cred.Gid != uint32(os.Getegid()) || cred.Pid != int32(os.Getpid()) {
+		t.Fatal(cred)
+	}
+}
+
+func openFDCount() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0
+	}
+	return len(entries)
+}
+
+func sendRights(path string, payload []byte) error {
+	conn, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	defer w.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	_, _, err = conn.WriteMsgUnix(payload, unix.UnixRights(int(r.Fd())), nil)
+	time.Sleep(10 * time.Millisecond)
+	return err
+}
+
+func serveOne(t *testing.T, body string) string {
+	t.Helper()
+	dir := privateDir(t)
+	path := filepath.Join(dir, "reply.sock")
+	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		c, err := l.AcceptUnix()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = passCred(c)
+		buf := make([]byte, MaxFrame+8)
+		oob := make([]byte, controlBuffer)
+		_, _, _, _, _ = c.ReadMsgUnix(buf, oob)
+		frame := make([]byte, 4+len(body))
+		binary.BigEndian.PutUint32(frame[:4], uint32(len(body)))
+		copy(frame[4:], body)
+		_, _, _ = c.WriteMsgUnix(frame, nil, nil)
+	}()
+	return path
 }
