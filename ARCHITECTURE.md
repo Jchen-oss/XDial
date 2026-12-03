@@ -365,7 +365,7 @@ Box 与候选 Box；平台只提供原始端点和 OS 进程事实，出口/DNS/
 系统回调锁，不能从关闭回调同步重入等待该流退出的生命周期操作。此接口的存在
 不代表 OS 拦截器或安装事务已就绪。见 [原生流入口](core/libbox/native_flow.go)。
 
-Windows SCM 控制面见 [服务边界](docs/agent/windows-service.md)。它复用同一连接事务。系统入口是 WFP 事务适配器，签名 callout 不在本仓库，安装前固定不可用，不安装 WFP、路由或 DNS。见 [系统入口](docs/agent/windows-ingress.md)。
+Windows SCM 控制面见 [服务边界](docs/agent/windows-service.md)。它复用同一连接事务。系统入口是 WFP 事务适配器，签名 callout 不在本仓库，安装前固定不可用，不安装 WFP、路由或 DNS。见 [系统入口](docs/agent/windows-ingress.md)。非特权桌面只调用这四个操作并保存用户侧配置库，不决定出口或 DNS，见 [桌面界面](docs/agent/windows-desktop.md)。
 
 Linux TProxy 适配独立持有稳定 sing-box listener/UDP NAT，内核原目标进入同一
 generation Router；进程事实由 sing-box 从 OS 查询。捕获 mark 与核心/透明回包的

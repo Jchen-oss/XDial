@@ -235,11 +235,13 @@ jobs:
           # Linux CI already runs gofmt. Windows checkout rewrites LF as CRLF, so
           # gofmt -l here reports every file and is not a formatting signal.
           # cmd/xdial still uses Unix flock and is not this service CLI.
-          go vet ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/
-          go test ./core/windowsservice/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/ -count=1
+          go vet ./core/windowsservice/ ./core/windowsdesktop/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/ ./cmd/xdial-desktop/
+          go test ./core/windowsservice/ ./core/windowsdesktop/ ./core/controlpipe/ ./core/recovery/ ./cmd/xdial-service/ -count=1
           mkdir -p build/windows/amd64 build/windows/arm64
           GOARCH=amd64 go build -o build/windows/amd64/xdial-service.exe ./cmd/xdial-service/
           GOARCH=arm64 go build -o build/windows/arm64/xdial-service.exe ./cmd/xdial-service/
+          GOARCH=amd64 go build -o build/windows/amd64/xdial-desktop.exe ./cmd/xdial-desktop/
+          GOARCH=arm64 go build -o build/windows/arm64/xdial-desktop.exe ./cmd/xdial-desktop/
       - name: record the control-plane boundary
         shell: bash
-        run: echo "Windows SCM control plane and WFP ingress transaction built. No signed callout is installed, and this job is not transparent-ingress acceptance." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Windows service and unprivileged desktop built. No signed callout is installed, and this job is not tray, install, or transparent-ingress acceptance." >> "$GITHUB_STEP_SUMMARY"
