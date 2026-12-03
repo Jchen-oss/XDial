@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=XDial
+Comment=按场景切换网络裁决
+Exec=xdial-desktop
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+StartupNotify=true

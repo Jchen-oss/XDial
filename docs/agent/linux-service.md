@@ -72,6 +72,8 @@ IPC 使用 Unix seqpacket。每条消息验证内核 SCM_CREDENTIALS，连接时
 
 ## 当前能力和明确缺口
 
+桌面控制面的拆分见 [Linux 客户端计划](../plans/linux-client.md)。本服务仍不保存 Profile 明文，也不改系统 NSS。
+
 - 实现 IPv4 TCP/UDP 透明接入；应用路径/路径前缀/精确进程名交给 sing-box 原生进程搜索器，不信客户端归因。macOS Bundle 和进程名通配符尚未适配，明确拒绝。
 - Direct DNS 与代理服务器 bootstrap 使用捕获的系统 resolver；应用代理 DNS 仍由共享编译器绑定精确 Line。标记套接字由内核按目标选择完整 Underlay，不虚构默认网卡、不重排路由。
 - 普通 resolver 文件仍仅支持一个非 loopback IPv4 nameserver；另外支持标准 `/run/systemd/resolve/stub-resolv.conf` 链接和真实 systemd-resolved 服务，保留系统的 per-link/split DNS。仅支持 DNS socket 入口；`nss-resolve`、未知 NSS hosts 模块和 nscd 共享缓存返回 `unsupported_native_resolver_ingress`，不能把共享进程查询冒充原应用身份。原生 NSS 适配仍待完成，服务不会替用户改写这些系统配置。
