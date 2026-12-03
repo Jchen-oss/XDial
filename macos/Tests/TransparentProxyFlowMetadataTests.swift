@@ -432,3 +432,173 @@ final class TransparentProxyFlowMetadataTests: XCTestCase {
         XCTAssertEqual(selectedAddress, resolver)
     }
 }
+
+final class FlowSystemInterfaceTests: XCTestCase {
+    func testBoundFlowKeepsItsBinding() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: "utun12"),
+            .bound("utun12")
+        )
+    }
+
+    func testBoundFlowWithoutInterfaceIsInvalid() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: nil),
+            .invalid
+        )
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: true, interfaceName: ""),
+            .invalid
+        )
+        XCTAssertEqual(
+            FlowSystemInterface(
+                isBound: true,
+                interfaceName: "an-interface-name-too-long"
+            ),
+            .invalid
+        )
+    }
+
+    /// An unbound socket to a Tailnet or MagicDNS address (e.g. standalone
+    /// Tailscale.app with 100.64.0.0/10 on utun12) was routed to the VPN's
+    /// utun by the system table; Direct must not send it out en0/en1.
+    func testUnboundFlowCarriesTheRoutedInterface() {
+        let choice = FlowSystemInterface(isBound: false, interfaceName: "utun12")
+        XCTAssertEqual(choice, .routed("utun12"))
+        XCTAssertEqual(choice.name, "utun12")
+    }
+
+    func testUnboundFlowWithoutUsableInterfaceKeepsTheDefault() {
+        XCTAssertEqual(
+            FlowSystemInterface(isBound: false, interfaceName: nil),
+            .none
+        )
+        XCTAssertEqual(
+            FlowSystemInterface(
+                isBound: false,
+                interfaceName: "an-interface-name-too-long"
+            ),
+            .none
+        )
+        XCTAssertNil(FlowSystemInterface.none.name)
+    }
+
+    func testRoutedInterfaceTravelsInTheSameEnvelopeAsABinding() throws {
+        let tailnet = try XCTUnwrap(IPv4Address("100.68.10.114"))
+        let choice = FlowSystemInterface(isBound: false, interfaceName: "utun12")
+        let interfaceName = try XCTUnwrap(choice.name)
+        let routed = TransparentProxyFlowMetadata.encodeBoundFlow(
+            hostname: nil,
+            endpointHost: .ipv4(tailnet),
+            boundInterface: interfaceName
+        )
+        let bound = TransparentProxyFlowMetadata.encodeBoundFlow(
+            hostname: nil,
+            endpointHost: .ipv4(tailnet),
+            boundInterface: "utun12"
+        )
+        XCTAssertNotNil(routed)
+        XCTAssertEqual(routed, bound)
+        XCTAssertNotNil(
+            TransparentProxyFlowMetadata.encodeBoundAssociation(
+                boundInterface: interfaceName
+            )
+        )
+        XCTAssertNotNil(
+            TransparentProxyFlowMetadata.boundAssociationMarkerDatagram(
+                boundInterface: interfaceName
+            )
+        )
+    }
+
+    /// Regression for standalone Tailscale.app (100.64.0.0/10 on utun12):
+    /// an unbound SSH TCP flow to a Tailnet peer must carry utun12 into
+    /// sing-box so Direct dials through utun12 instead of the default NIC.
+    func testTCPRelayPreservesRoutedUtunInterfaceForUnboundTailnetFlow() throws {
+        let tailnetPeer = try XCTUnwrap(IPv4Address("100.68.10.114"))
+        let encoded = try XCTUnwrap(
+            try TCPFlowSOCKSRelay.encodeFlowMetadata(
+                hostname: nil,
+                endpointHost: .ipv4(tailnetPeer),
+                isBound: false,
+                interfaceName: "utun12"
+            )
+        )
+        let expected = try XCTUnwrap(
+            TransparentProxyFlowMetadata.encodeBoundFlow(
+                hostname: nil,
+                endpointHost: .ipv4(tailnetPeer),
+                boundInterface: "utun12"
+            )
+        )
+        XCTAssertEqual(encoded, expected)
+    }
+
+    func testTCPRelayKeepsDefaultForUnboundConnectByNameFlow() throws {
+        let encoded = try TCPFlowSOCKSRelay.encodeFlowMetadata(
+            hostname: "example.com",
+            endpointHost: .name("example.com", nil),
+            isBound: false,
+            interfaceName: "en1"
+        )
+        XCTAssertNil(encoded)
+    }
+
+    func testTCPRelayFramesRoutedMetadataPastSOCKSAddressLimit() throws {
+        let address = try XCTUnwrap(IPv6Address("fd7a:115c:a1e0::53"))
+        let label = String(repeating: "a", count: 63)
+        for hostnameLength in [225, 226, 230] {
+            let hostname = [label, label, label, String(repeating: "b", count: hostnameLength - 192)]
+                .joined(separator: ".")
+            let encoded = try XCTUnwrap(TCPFlowSOCKSRelay.encodeFlowMetadata(
+                hostname: hostname,
+                endpointHost: .ipv6(address),
+                isBound: false,
+                interfaceName: "utun12"
+            ))
+            XCTAssertEqual(encoded.count, hostnameLength + 30)
+            XCTAssertEqual(encoded.subdata(in: 23 ..< 23 + hostnameLength), Data(hostname.utf8))
+            XCTAssertEqual(encoded.suffix(6), Data("utun12".utf8))
+
+            let request = try TCPFlowSOCKSRelay.connectRequest(
+                host: hostname,
+                port: 443,
+                encodedFlowMetadata: encoded,
+                authenticated: true
+            )
+            if encoded.count == 255 {
+                XCTAssertEqual(request, Data([5, 1, 0, 3, 255]) + encoded + Data([1, 187]))
+            } else {
+                XCTAssertEqual(
+                    request,
+                    Data([5, 1, 0, 3, 4, 0, 0x58, 0x44, 2, 1, 187, 1, UInt8(encoded.count - 256)]) + encoded
+                )
+                XCTAssertThrowsError(try TCPFlowSOCKSRelay.connectRequest(
+                    host: hostname,
+                    port: 443,
+                    encodedFlowMetadata: encoded,
+                    authenticated: false
+                ))
+            }
+        }
+    }
+
+    func testTCPRelayFailsClosedForBoundFlowWithoutEncodableMetadata() {
+        XCTAssertThrowsError(
+            try TCPFlowSOCKSRelay.encodeFlowMetadata(
+                hostname: nil,
+                endpointHost: .ipv4(IPv4Address("100.68.10.114")!),
+                isBound: true,
+                interfaceName: nil
+            )
+        )
+        XCTAssertThrowsError(
+            try TCPFlowSOCKSRelay.encodeFlowMetadata(
+                hostname: "example.com",
+                endpointHost: .name("example.com", nil),
+                isBound: true,
+                interfaceName: "utun12"
+            )
+        )
+    }
+}
