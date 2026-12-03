@@ -71,7 +71,7 @@ REQUIRED_CI_JOBS: tuple[str, ...] = (
 
 CODEQL_WORKFLOW_NAMES = frozenset({"CodeQL", "CodeQL - Code Quality"})
 
-BOT_REVIEW_WAIT_SECONDS = 10 * 60
+BOT_REVIEW_WAIT_SECONDS = 60 * 60
 CI_STUCK_SECONDS = 30 * 60
 DASH_SLA_SECONDS = 48 * 3600
 AUTHOR_REMIND_SLA_SECONDS = 7 * 24 * 3600
@@ -567,8 +567,9 @@ def has_reviewer_approval_on_head(
     *,
     head_sha: str,
     reviewer: str = DEFAULT_REVIEWER,
+    submitted_after: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Check whether reviewer's latest decisive review on head_sha is APPROVED."""
+    """Check whether the latest decisive review is APPROVED and, if required, newer than an escalation."""
     latest_state: str | None = None
     latest_ts: str | None = None
     for review in reviews:
@@ -585,6 +586,11 @@ def has_reviewer_approval_on_head(
         if latest_ts is None or submitted_at >= latest_ts:
             latest_state = state
             latest_ts = submitted_at
+    if submitted_after is not None:
+        escalation_time = parse_iso8601(submitted_after)
+        review_time = parse_iso8601(latest_ts)
+        if not escalation_time or not review_time or review_time <= escalation_time:
+            return False, None
     return (latest_state == "APPROVED", latest_ts)
 
 
@@ -1323,7 +1329,10 @@ def evaluate_pr(
     reviews = (pr.get("reviews") or {}).get("nodes") or []
     marker = parse_review_marker(reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer)
     dash_approved, dash_approved_at = has_reviewer_approval_on_head(
-        reviews, head_sha=head_sha, reviewer=reviewer
+        reviews,
+        head_sha=head_sha,
+        reviewer=reviewer,
+        submitted_after=marker.submitted_at if marker and marker.verdict == "needs_dash" else None,
     )
     checks = summarize_checks(pr)
     bots = summarize_bot_reviews(pr, head_sha)
@@ -1331,6 +1340,8 @@ def evaluate_pr(
 
     head_pushed_at = parse_iso8601(checks.get("head_pushed_at")) or parse_iso8601(pr.get("updatedAt"))
     head_age_sec = (now - head_pushed_at).total_seconds() if head_pushed_at else BOT_REVIEW_WAIT_SECONDS
+    # Both bots must finish on this head, but an offline bot never blocks forever.
+    bots_settled = (bots["greptile_done"] and bots["codex_done"]) or head_age_sec >= BOT_REVIEW_WAIT_SECONDS
 
     fork_ci_safe: bool | None = None
     fork_ci_block_reasons: list[str] = []
@@ -1411,26 +1422,37 @@ def evaluate_pr(
             needs_agent = not already_escalated
             reason = "fork CI requires Dash approval: " + "; ".join(fork_ci_block_reasons)
     elif mergeable.upper() == "CONFLICTING":
+        # Authors resolve conflicts on their own; only the author SLA speaks up.
         action = "blocked_conflict"
-        needs_agent = marker is None or marker.verdict != "changes_requested"
-        reason = "PR has merge conflicts with base branch"
+        needs_agent = False
+        reason = "PR has merge conflicts with base branch; waiting for author"
         if marker and marker.submitted_at:
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
     elif marker is None:
-        # Read-only review & product classification are decoupled from pending CI so
-        # product decisions are never blocked by CI queue latency.
+        # The final review only starts after the author has cleared every CI failure
+        # and reviewer thread and the bots have finished. Until then stay silent and
+        # let the author SLA reminders handle stalls.
         if checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "CI failed: " + ", ".join(checks["failed_checks"])
-        elif not bots["any_bot_done"] and head_age_sec < BOT_REVIEW_WAIT_SECONDS:
+            needs_agent = False
+            reason = "CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
+        elif unresolved_threads > 0:
+            action = "waiting_author"
+            needs_agent = False
+            reason = f"{unresolved_threads} unresolved review thread(s); waiting for author"
+        elif not checks["all_required_green"]:
+            action = "waiting_ci"
+            needs_agent = False
+            pending = checks["pending_required"] + checks["pending_other"] + checks["missing_required"]
+            reason = "waiting for CI before final review: " + ", ".join(pending[:5])
+        elif not bots_settled:
             action = "waiting_bots"
             needs_agent = False
-            reason = "waiting briefly for Greptile/Codex initial review"
+            reason = "waiting for Greptile/Codex to finish reviewing the current head"
         else:
             action = "needs_review"
             needs_agent = True
-            reason = "no xdial-review marker on current head"
+            reason = "CI green, bot reviews finished and all threads resolved; ready for final review"
     elif marker.verdict == "changes_requested":
         action = "waiting_author"
         needs_agent = False
@@ -1444,8 +1466,8 @@ def evaluate_pr(
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
         elif checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "Dash approved, but CI failed: " + ", ".join(checks["failed_checks"])
+            needs_agent = False
+            reason = "Dash approved, but CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
             anchor_time = parse_iso8601(dash_approved_at) or parse_iso8601(marker.submitted_at) or anchor_time
         elif not checks["all_required_green"]:
             action = "waiting_ci"
@@ -1467,8 +1489,8 @@ def evaluate_pr(
             reason = f"base branch is {base_ref}; escalate to Dash instead of auto-merging"
         elif checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "CI failed: " + ", ".join(checks["failed_checks"])
+            needs_agent = False
+            reason = "CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
         elif not checks["all_required_green"]:
             action = "waiting_ci"

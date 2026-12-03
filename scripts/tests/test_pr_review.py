@@ -703,16 +703,54 @@ class StateMachineAndMergeGateTests(TestCase):
         self.assertFalse(summary["all_required_green"])
         self.assertTrue(any("CodeQL - Code Quality/Analyze (go)" in f for f in summary["failed_checks"]))
 
-    def test_read_only_review_and_product_needs_dash_are_not_blocked_by_pending_ci(self):
-        # 1. Unreviewed PR with pending CI -> still dispatches needs_review once bot wait passes
-        pr_unreviewed = _make_pr(
-            number=65,
-            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
-            pushed_at="2026-12-01T11:40:00Z",
+    def test_final_review_waits_silently_until_author_clears_ci_threads_conflicts_and_bots(self):
+        t_70m_ago = (NOW - timedelta(minutes=70)).isoformat().replace("+00:00", "Z")
+        t_20m_ago = (NOW - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        greptile_done = {"author": {"login": "greptile-apps[bot]"}, "body": f"Reviewed {SHA_A}"}
+        codex_done = {
+            "author": {"login": "chatgpt-codex-connector[bot]"},
+            "body": f'{{"commit_sha":"{SHA_A}","status":"completed"}}',
+        }
+
+        cases = [
+            ("failed CI", dict(checks=_all_ci_checks(fail_job="Go (lint + vet + test)")), "blocked_ci_failed"),
+            ("unresolved threads", dict(unresolved_threads=2), "waiting_author"),
+            (
+                "pending CI",
+                dict(checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z")),
+                "waiting_ci",
+            ),
+            ("conflict", dict(mergeable="CONFLICTING"), "blocked_conflict"),
+            ("bots still running", dict(pushed_at=t_20m_ago, comments=[greptile_done]), "waiting_bots"),
+        ]
+        for label, kwargs, expected in cases:
+            with self.subTest(label):
+                ev = scan.evaluate_pr(_make_pr(**kwargs), now=NOW)
+                self.assertEqual(ev["action"], expected)
+                self.assertFalse(ev["needs_agent"])
+                self.assertEqual(ev["sla_alerts"], [])
+
+        # Everything cleared and both bots done on a fresh head -> final review dispatched.
+        ev_ready = scan.evaluate_pr(
+            _make_pr(pushed_at=t_20m_ago, comments=[greptile_done, codex_done]), now=NOW
         )
-        ev_unreviewed = scan.evaluate_pr(pr_unreviewed, now=NOW)
-        self.assertEqual(ev_unreviewed["action"], "needs_review")
-        self.assertTrue(ev_unreviewed["needs_agent"])
+        self.assertEqual(ev_ready["action"], "needs_review")
+        self.assertTrue(ev_ready["needs_agent"])
+
+        # An offline bot never blocks forever: after 60 minutes the final review proceeds.
+        ev_bot_timeout = scan.evaluate_pr(_make_pr(pushed_at=t_70m_ago, comments=[greptile_done]), now=NOW)
+        self.assertEqual(ev_bot_timeout["action"], "needs_review")
+
+        # Waiting on the author past 7 days triggers the one-off reminder.
+        t_8d_ago = (NOW - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+        ev_stale = scan.evaluate_pr(
+            _make_pr(pushed_at=t_8d_ago, checks=_all_ci_checks(fail_job="Go (lint + vet + test)")), now=NOW
+        )
+        self.assertEqual([a["kind"] for a in ev_stale["sla_alerts"]], ["author_sla_7d"])
+        self.assertTrue(ev_stale["needs_agent"])
+        self.assertFalse(ev_stale["retryable"])
+
+    def test_product_needs_dash_and_approval_wait_for_ci(self):
 
         # 2. Product PR waiting on Dash while CI is still running stays in needs_dash (with 48h SLA)
         t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
@@ -800,6 +838,31 @@ class StateMachineAndMergeGateTests(TestCase):
         ev_approved = scan.evaluate_pr(pr_approved, now=NOW)
         self.assertEqual(ev_approved["action"], "needs_post_approval_finalize")
         self.assertTrue(ev_approved["needs_agent"])
+
+    def test_final_review_requires_new_approval_after_needs_dash(self):
+        cases = (
+            ("2026-12-01T11:20:00Z", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:30:00Z", "2026-12-01T11:30:00Z", False),
+            ("", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:45:00Z", "", False),
+            ("2026-12-01T11:45:00Z", "2026-12-01T11:30:00Z", True),
+        )
+        for kind in ("bug", "product"):
+            marker = f"<!-- xdial-review head={SHA_A} base=main kind={kind} verdict=needs_dash -->"
+            for approved_at, escalated_at, authorized in cases:
+                with self.subTest(kind=kind, approved_at=approved_at, escalated_at=escalated_at):
+                    result = scan.evaluate_pr(
+                        _make_pr(reviews=[
+                            _review(state="APPROVED", submitted_at=approved_at),
+                            _review(state="COMMENTED", body=marker, submitted_at=escalated_at),
+                        ]),
+                        now=NOW,
+                    )
+                    self.assertEqual(result["dash_approved_on_head"], authorized)
+                    expected_action = "needs_post_approval_finalize" if authorized else "needs_dash"
+                    self.assertEqual(result["action"], expected_action)
+                    self.assertEqual(result["needs_agent"], authorized)
+                    self.assertFalse(result["merge_eligibility"]["eligible"])
 
     def test_hold_label_and_unresolved_threads_and_non_main_base_block_merge(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
@@ -1173,6 +1236,9 @@ class WatchDispatcherTests(TestCase):
         self.assertIn("4 段式决策简报", prompt)
         self.assertIn("公开仓卫生", prompt)
         self.assertIn("验证盲区", prompt)
+        self.assertIn("最终审核", prompt)
+        self.assertIn("不要直接退回作者", prompt)
+        self.assertNotIn("即使 CI 尚未跑完", prompt)
 
 
 class CommitBoundSecurityTests(TestCase):
