@@ -40,10 +40,24 @@ struct ConnectionView: View {
                 .font(.title)
                 .foregroundStyle(.primary)
 
+            if let loginFailure {
+                Text(loginFailure.advice(tr: app.tr))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 960)
+            }
+
             Text(scenarioSubtitle)
                 .font(.title3)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var loginFailure: AnyConnectLoginFailure? {
+        guard !app.isConnected, !app.isBusy, !app.waitingForNetwork,
+              let error = app.engine.lastError else { return nil }
+        return AnyConnectLoginFailure(message: error)
     }
 
     private var statusIcon: String {

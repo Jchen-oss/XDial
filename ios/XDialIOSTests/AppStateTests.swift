@@ -1736,6 +1736,17 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(app.statusText.contains("AnyConnect"))
     }
 
+    func testStatusTextSummarizesAnyConnectRejectedSession() {
+        let engine = NoopTunnelEngine()
+        let app = AppState(engine: engine, persistence: makePersistence())
+        engine.lastError = "连接启动失败\n诊断：stage=engine_failed, code=2, error=anyconnect dial: AnyConnect connect: tunnel negotiation failed 401 Cookie is not acceptable"
+
+        app.language = .zh
+        XCTAssertEqual(app.statusText, "VPN 网关拒绝了本次连接")
+        app.language = .en
+        XCTAssertEqual(app.statusText, "VPN gateway rejected this connection")
+    }
+
     func testCancelledConnectDoesNotOverwriteVisibleError() {
         let engine = NoopTunnelEngine()
         let manager = CancellingTunnelManager()

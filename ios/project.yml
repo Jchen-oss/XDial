@@ -173,6 +173,7 @@ targets:
 
       - path: ../appletv/XDialTV/OnDemandStartEnvelope.swift
       - path: ../appletv/XDialTV/TunnelManager.swift
+      - path: ../macos/Shared/AnyConnectLoginFailure.swift
       - path: ../macos/Shared/AutomaticConnectionPolicy.swift
     info:
       path: XDialIOS/Info.plist

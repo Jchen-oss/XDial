@@ -161,7 +161,11 @@ final class MobileIntentHost: XDialIntentHosting {
     // MARK: Helpers
 
     private func connectionFailure() -> XDialIntentError {
-        .failed(app.engine.lastError.map(userFacingConnectionText)
+        if let raw = app.engine.lastError,
+           let loginFailure = AnyConnectLoginFailure(message: raw) {
+            return .failed(loginFailure.reason(tr: app.tr) + app.tr("。", ". ") + loginFailure.advice(tr: app.tr))
+        }
+        return .failed(app.engine.lastError.map(userFacingConnectionText)
             ?? app.tr("连接失败，请打开 XDial 查看。", "Connection failed. Open XDial for details."))
     }
 
