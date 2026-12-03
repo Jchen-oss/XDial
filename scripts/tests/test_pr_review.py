@@ -1230,5 +1230,362 @@ class CommitBoundSecurityTests(TestCase):
         mock_runs.assert_not_called()
 
 
+class UpgradedWorkflowContractTests(TestCase):
+    def test_author_display_resolves_local_aliases_and_org_membership(self):
+        pr_member = _make_pr(author="AliceDev", author_association="MEMBER")
+        ev_aliased = scan.evaluate_pr(
+            pr_member,
+            author_aliases={"alicedev": "爱丽丝"},
+            now=NOW,
+        )
+        self.assertEqual(ev_aliased["author_alias"], "爱丽丝")
+        self.assertEqual(ev_aliased["author_display"], "爱丽丝 (@AliceDev, MEMBER)")
+        self.assertTrue(ev_aliased["is_org_member"])
+
+        ev_unaliased = scan.evaluate_pr(pr_member, now=NOW)
+        self.assertIsNone(ev_unaliased["author_alias"])
+        self.assertIn("组织成员 MEMBER", ev_unaliased["author_display"])
+
+        pr_ext = _make_pr(author="stranger", author_association="NONE")
+        ev_ext = scan.evaluate_pr(pr_ext, external_pr_policy="review", now=NOW)
+        self.assertFalse(ev_ext["is_org_member"])
+        self.assertIn("外部账号 NONE", ev_ext["author_display"])
+
+    def test_non_org_external_fork_policy_hold_close_and_opt_in_resume(self):
+        pr_ext = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+        )
+
+        # Default hold policy -> zero-token external action, no LLM dispatch
+        ev_hold = scan.evaluate_pr(pr_ext, now=NOW)
+        self.assertEqual(ev_hold["action"], "external_pr_hold")
+        self.assertFalse(ev_hold["needs_agent"])
+        self.assertTrue(ev_hold["needs_external_action"])
+
+        # Close policy -> zero-token external close
+        ev_close = scan.evaluate_pr(pr_ext, external_pr_policy="close", now=NOW)
+        self.assertEqual(ev_close["action"], "external_pr_close")
+        self.assertFalse(ev_close["needs_agent"])
+        self.assertTrue(ev_close["needs_external_action"])
+
+        # Trusted fork author bypasses external hold
+        ev_trusted = scan.evaluate_pr(pr_ext, trusted_fork_authors={"outsider"}, now=NOW)
+        self.assertEqual(ev_trusted["action"], "needs_review")
+        self.assertTrue(ev_trusted["needs_agent"])
+        self.assertFalse(ev_trusted["needs_external_action"])
+
+        # Once hold has been applied (review:external + on-hold), PR stays silently on_hold
+        # even when stale action_required fork CI runs exist (>30m old).
+        t_2h_ago = (NOW - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        stale_action_req = [{"id": 777, "name": "CI", "created_at": t_2h_ago}]
+        pr_ext_no_checks = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            checks=[],
+        )
+        ev_hold_with_stale_ci = scan.evaluate_pr(
+            pr_ext_no_checks,
+            action_required_runs=stale_action_req,
+            now=NOW,
+        )
+        self.assertEqual(ev_hold_with_stale_ci["action"], "external_pr_hold")
+        self.assertEqual(ev_hold_with_stale_ci["sla_alerts"], [])
+        self.assertFalse(ev_hold_with_stale_ci["needs_agent"])
+
+        pr_held = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            labels=["review:external", "on-hold"],
+            checks=[],
+        )
+        ev_held = scan.evaluate_pr(
+            pr_held,
+            action_required_runs=stale_action_req,
+            now=NOW,
+        )
+        self.assertEqual(ev_held["action"], "on_hold")
+        self.assertEqual(ev_held["sla_alerts"], [])
+        self.assertFalse(ev_held["needs_agent"])
+        self.assertFalse(ev_held["needs_external_action"])
+
+        # If Dash manually removes on-hold while review:external stays, it enters normal review
+        pr_resumed = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            labels=["review:external"],
+        )
+        ev_resumed = scan.evaluate_pr(pr_resumed, now=NOW)
+        self.assertEqual(ev_resumed["action"], "needs_review")
+        self.assertTrue(ev_resumed["needs_agent"])
+
+    def test_watch_handles_external_pr_at_zero_tokens_without_session_dispatch(self):
+        client, writer = _make_mock_client(0)
+        ext_item = scan.evaluate_pr(
+            _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True),
+            external_pr_policy="hold",
+            now=NOW,
+        )
+        handled_calls: list[tuple[int, str, str]] = []
+
+        def fake_ext(ops_dir: Path, number: int, head_sha: str, mode: str) -> dict:
+            handled_calls.append((number, head_sha, mode))
+            return {"ok": True}
+
+        with sqlite3.connect(":memory:") as db:
+            res = watch.process_report(
+                db,
+                client,
+                {"scanned_at": NOW.isoformat(), "prs": [ext_item]},
+                ROOT,
+                external_handler=fake_ext,
+            )
+        self.assertEqual(res["external_handled"], [90])
+        self.assertEqual(res["dispatched"], [])
+        self.assertEqual(handled_calls, [(90, SHA_A, "hold")])
+        self.assertEqual(writer.getvalue().strip(), "")
+
+    def test_mergeable_unknown_churn_does_not_retrigger_needs_dash_sla_or_false_block(self):
+        t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
+        marker_dash = f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->"
+
+        ev_unknown = scan.evaluate_pr(
+            _make_pr(
+                number=83,
+                mergeable="UNKNOWN",
+                merge_state_status="UNKNOWN",
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=t_49h_ago)],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW,
+        )
+        ev_mergeable = scan.evaluate_pr(
+            _make_pr(
+                number=83,
+                mergeable="MERGEABLE",
+                merge_state_status="BLOCKED",
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=t_49h_ago)],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW + timedelta(minutes=5),
+        )
+        self.assertEqual(ev_unknown["fingerprint"], ev_mergeable["fingerprint"])
+        self.assertFalse(ev_unknown["base_needs_agent"])
+
+        # Sibling PR also waiting on Dash is surfaced in lightweight SLA prompt
+        sibling = scan.evaluate_pr(
+            _make_pr(
+                number=92,
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=NOW.isoformat().replace("+00:00", "Z"))],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW,
+        )
+
+        client, writer = _make_mock_client(1, session_id="sess-83")
+        with sqlite3.connect(":memory:") as db:
+            r1 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": NOW.isoformat(), "prs": [ev_unknown, sibling]},
+                ROOT,
+            )
+            self.assertEqual(r1["dispatched"], [83])
+            self.assertEqual(r1["sla_reminded"], [83])
+
+            # 5 minutes later, mergeable flips + even if fingerprint were forced different,
+            # sent_sla_alerts still prevents any second 48h reminder for the same head_sha.
+            mutated = dict(ev_mergeable, fingerprint="forced-diff-fp")
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=5)).isoformat(), "prs": [mutated, sibling]},
+                ROOT,
+            )
+            self.assertEqual(r2["dispatched"], [])
+            self.assertEqual(r2["sla_reminded"], [])
+
+            # Closing PR #83 cleans up both pr_sessions and sent_sla_alerts
+            r3 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=10)).isoformat(), "prs": [sibling]},
+                ROOT,
+            )
+            self.assertEqual(r3["cleaned_closed"], [83])
+            remaining_sla = db.execute("SELECT * FROM sent_sla_alerts WHERE number = 83").fetchall()
+            self.assertEqual(remaining_sla, [])
+
+        sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(sent), 1)
+        msg = sent[0]["params"]["message"]
+        self.assertIn("一次性 SLA 提醒", msg)
+        self.assertIn("小明 (@colleague, MEMBER)", msg)
+        self.assertIn("不要调用 `schedule_notify_current_run`", msg)
+        self.assertIn('"number": 92', msg)
+        self.assertNotIn("idempotency_key", sent[0]["params"])
+
+        # Transient mergeable=UNKNOWN on an otherwise ready bug PR waits quietly instead of blocked_merge_gate
+        marker_pass = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        ev_wait_mergeable = scan.evaluate_pr(
+            _make_pr(
+                mergeable="UNKNOWN",
+                merge_state_status="UNKNOWN",
+                reviews=[_review(state="APPROVED", body=marker_pass)],
+            ),
+            now=NOW,
+        )
+        self.assertEqual(ev_wait_mergeable["action"], "waiting_mergeable")
+        self.assertFalse(ev_wait_mergeable["needs_agent"])
+
+    def test_post_review_validates_newlines_markers_product_guard_and_syncs_labels(self):
+        # Reject double-escaped literal \n with no real newlines
+        with self.assertRaises(ValueError):
+            scan.build_review_body_with_marker(
+                "line1\\nline2",
+                head_sha=SHA_A,
+                base_ref="main",
+                kind="product",
+                verdict="needs_dash",
+            )
+
+        # Strips duplicate trailing marker and appends exact verified marker
+        assembled = scan.build_review_body_with_marker(
+            f"初审完成。\n\n<!-- xdial-review head={SHA_B} base=main kind=bug verdict=pass -->\n",
+            head_sha=SHA_A,
+            base_ref="main",
+            kind="product",
+            verdict="needs_dash",
+        )
+        lines = [line for line in assembled.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            lines[-1],
+            f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->",
+        )
+
+        # Product APPROVE without --dash-confirmed is rejected before touching GitHub
+        args_unconfirmed = argparse.Namespace(
+            repo="xindong/XDial",
+            pr_number=83,
+            head_sha=SHA_A,
+            event="APPROVE",
+            kind="product",
+            verdict="pass",
+            body="批准合入",
+            body_file=None,
+            dash_confirmed=False,
+            sync_labels=True,
+            dry_run=False,
+        )
+        with self.assertRaises(scan.CommandError) as ctx:
+            scan.cmd_post_review(args_unconfirmed)
+        self.assertIn("--dash-confirmed", str(ctx.exception))
+
+        # Product APPROVE with --dash-confirmed posts JSON via stdin and syncs review:* labels only
+        gh_calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_gh(cmd: list[str], timeout: int = 90, *, stdin_text: str | None = None) -> str:
+            gh_calls.append((cmd, stdin_text))
+            if "pulls/83/reviews" in " ".join(cmd):
+                return json.dumps({"id": 999, "html_url": "https://github.com/xindong/XDial/pull/83#r999"})
+            if "repos/xindong/XDial/labels?per_page=100" in " ".join(cmd):
+                return "review:product\nreview:approved\nreview:needs-dash\non-hold\n"
+            return "{}"
+
+        pr_live = _make_pr(number=83, head_sha=SHA_A, labels=["review:product", "review:needs-dash", "custom"])
+        args_confirmed = argparse.Namespace(
+            repo="xindong/XDial",
+            pr_number=83,
+            head_sha=SHA_A,
+            event="APPROVE",
+            kind="product",
+            verdict="pass",
+            body="Dash 已确认批准。\n\n认可点：边界清晰。",
+            body_file=None,
+            dash_confirmed=True,
+            sync_labels=True,
+            dry_run=False,
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "run_gh", side_effect=fake_run_gh),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            rc = scan.cmd_post_review(args_confirmed)
+        self.assertEqual(rc, 0)
+        receipt = json.loads(stdout_buf.getvalue())
+        self.assertEqual(receipt["labels"], {"added": ["review:approved"], "removed": ["review:needs-dash"]})
+        review_payload = json.loads(gh_calls[0][1])
+        self.assertEqual(review_payload["commit_id"], SHA_A)
+        self.assertEqual(review_payload["event"], "APPROVE")
+        self.assertTrue(
+            review_payload["body"].endswith(
+                f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=pass -->"
+            )
+        )
+
+    def test_handle_external_is_idempotent_and_refuses_internal_members(self):
+        pr_member = _make_pr(number=83, author="colleague", author_association="MEMBER", from_fork=True)
+        args = argparse.Namespace(
+            repo="xindong/XDial",
+            reviewer="dashhuang",
+            config=None,
+            pr_number=83,
+            head_sha=SHA_A,
+            mode="hold",
+            dry_run=False,
+        )
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_member),
+        ):
+            with self.assertRaises(scan.CommandError):
+                scan.cmd_handle_external(args)
+
+        # External PR in hold mode posts notice once and applies review:external + on-hold
+        pr_ext = _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True)
+        gh_calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_gh(cmd: list[str], timeout: int = 90, *, stdin_text: str | None = None) -> str:
+            gh_calls.append((cmd, stdin_text))
+            if "repos/xindong/XDial/labels?per_page=100" in " ".join(cmd):
+                return "review:external\non-hold\n"
+            return "{}"
+
+        stdout_buf = io.StringIO()
+        args_ext = argparse.Namespace(
+            repo="xindong/XDial",
+            reviewer="dashhuang",
+            config=None,
+            pr_number=90,
+            head_sha=SHA_A,
+            mode="hold",
+            dry_run=False,
+        )
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_ext),
+            mock.patch.object(scan, "run_gh", side_effect=fake_run_gh),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            rc = scan.cmd_handle_external(args_ext)
+        self.assertEqual(rc, 0)
+        receipt = json.loads(stdout_buf.getvalue())
+        self.assertTrue(receipt["commented"])
+        self.assertFalse(receipt["closed"])
+        self.assertEqual(receipt["labels"], {"added": ["on-hold", "review:external"], "removed": []})
+        self.assertIn(scan.EXTERNAL_NOTICE_MARKER, json.loads(gh_calls[0][1])["body"])
+
+
 if __name__ == "__main__":
     unittest_main()
