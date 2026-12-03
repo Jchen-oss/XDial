@@ -394,14 +394,19 @@ func (s *Session) switchProfile(ctx context.Context, profile json.RawMessage, id
 		err = s.ctx.Err()
 	}
 	if err != nil {
-		if candidate != nil {
-			s.ingress.AbortSwitch(candidate)
+		if s.abortCandidate(candidate) {
+			return CodeCleanupRequired
 		}
 		return CodeSwitchFailed
 	}
 	next, err := s.ingress.CommitSwitch(ctx, candidate)
 	if err != nil || next == nil {
-		s.ingress.AbortSwitch(candidate)
+		if errors.Is(err, ErrIngressCleanup) {
+			_ = s.withdraw()
+		}
+		if s.abortCandidate(candidate) || s.cleanup {
+			return CodeCleanupRequired
+		}
 		return CodeSwitchFailed
 	}
 	s.lease = next
@@ -453,7 +458,30 @@ func (s *Session) cancelRecovery() {
 
 func (s *Session) disconnect() error {
 	s.cancelRecovery()
-	return s.withdraw()
+	err := s.withdraw()
+	if cleaner, ok := s.ingress.(pendingCleaner); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if perr := cleaner.ReleasePending(ctx); perr != nil {
+			s.cleanup = true
+			err = errors.Join(err, perr)
+		}
+	}
+	return err
+}
+
+func (s *Session) abortCandidate(candidate IngressCandidate) bool {
+	if candidate == nil {
+		return s.cleanup
+	}
+	if err := s.ingress.AbortSwitch(candidate); err != nil {
+		s.cleanup = true
+	}
+	return s.cleanup
+}
+
+type pendingCleaner interface {
+	ReleasePending(context.Context) error
 }
 
 func (s *Session) withdraw() error {

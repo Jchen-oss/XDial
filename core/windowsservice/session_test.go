@@ -94,7 +94,7 @@ func (f *fakeIngress) CommitSwitch(context.Context, IngressCandidate) (IngressLe
 	f.nextID++
 	return &fakeLease{id: f.nextID}, nil
 }
-func (f *fakeIngress) AbortSwitch(IngressCandidate) { f.aborts++ }
+func (f *fakeIngress) AbortSwitch(IngressCandidate) error { f.aborts++; return nil }
 
 type scriptedUnderlay struct {
 	mu     sync.Mutex

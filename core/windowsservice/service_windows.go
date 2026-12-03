@@ -82,7 +82,7 @@ func Open(root string) (*Service, error) {
 		}
 	}()
 	service.session, err = New(Options{
-		Ingress:       UnavailableIngress{},
+		Ingress:       NewWFPIngress(AbsentCallout{}),
 		ReadUnderlay:  readInterfaceUnderlay,
 		Maintenance:   func() (func(), error) { return maintenanceLease(root) },
 		UnderlayScope: "interfaces-only",

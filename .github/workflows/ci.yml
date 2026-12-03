@@ -212,7 +212,7 @@ jobs:
           paths: |
             build/linux-service/xdial-service-linux-amd64.tar.gz
             build/linux-service/xdial-service-linux-arm64.tar.gz
-      - run: echo "Windows service control plane is built by the Windows job. This revision has no distributable client and no WFP ingress." >> "$GITHUB_STEP_SUMMARY"
+      - run: echo "Windows service control plane and the WFP ingress transaction are built by the Windows job. This revision has no signed callout, no distributable client, and no transparent ingress." >> "$GITHUB_STEP_SUMMARY"
 
   windows:
     name: Windows (service control plane)
@@ -242,4 +242,4 @@ jobs:
           GOARCH=arm64 go build -o build/windows/arm64/xdial-service.exe ./cmd/xdial-service/
       - name: record the control-plane boundary
         shell: bash
-        run: echo "Windows SCM control plane built. No WFP ingress and no distributable installer on this revision." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Windows SCM control plane and WFP ingress transaction built. No signed callout is installed, and this job is not transparent-ingress acceptance." >> "$GITHUB_STEP_SUMMARY"

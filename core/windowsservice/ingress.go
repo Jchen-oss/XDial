@@ -38,11 +38,12 @@ type SystemIngress interface {
 	Install(ctx context.Context, req IngressRequest) (IngressLease, error)
 	PrepareSwitch(ctx context.Context, current IngressLease, req IngressRequest) (IngressCandidate, error)
 	CommitSwitch(ctx context.Context, candidate IngressCandidate) (IngressLease, error)
-	AbortSwitch(candidate IngressCandidate)
+	AbortSwitch(candidate IngressCandidate) error
 }
 
-// UnavailableIngress is the production Windows ingress until a separate driver
-// transaction exists. Every method refuses without touching the network.
+// UnavailableIngress refuses every operation without touching the network.
+// Production Windows uses WFPIngress with AbsentCallout. This type remains for
+// tests that need a scope of none.
 type UnavailableIngress struct{}
 
 func (UnavailableIngress) Scope() string { return "none" }
@@ -58,4 +59,4 @@ func (UnavailableIngress) PrepareSwitch(context.Context, IngressLease, IngressRe
 func (UnavailableIngress) CommitSwitch(context.Context, IngressCandidate) (IngressLease, error) {
 	return nil, ErrIngressUnavailable
 }
-func (UnavailableIngress) AbortSwitch(IngressCandidate) {}
+func (UnavailableIngress) AbortSwitch(IngressCandidate) error { return nil }
