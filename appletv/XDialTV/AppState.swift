@@ -1212,7 +1212,12 @@ final class AppState: ObservableObject {
         case "disconnecting": return tr("正在断开…", "Disconnecting…")
         case "reconnecting": return tr("正在重连…", "Reconnecting…")
         default:
-            if let err = engine.lastError { return userFacingConnectionText(err) }
+            if let err = engine.lastError {
+                if let loginFailure = AnyConnectLoginFailure(message: err) {
+                    return loginFailure.reason(tr: tr)
+                }
+                return userFacingConnectionText(err)
+            }
             return tr("未连接", "Not Connected")
         }
     }

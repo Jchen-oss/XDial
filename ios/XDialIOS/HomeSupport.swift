@@ -5,6 +5,8 @@ struct ConnectionProblem: Equatable {
     enum Kind: Equatable {
         /// 账号或密码不对，需要重新登录。
         case credentials
+        /// 网关拒绝建立本次会话或登录未返回会话凭据（例如同账号设备数已达上限）。
+        case sessionRejected
         /// 网络不通或太慢。
         case network
         /// 服务器地址或证书有问题。
@@ -37,8 +39,17 @@ struct ConnectionProblem: Equatable {
                 detail: detail
             )
         }
+        if let loginFailure = AnyConnectLoginFailure(message: detail) {
+            let tr: (String, String) -> String = { zh, en in isChinese ? zh : en }
+            return ConnectionProblem(
+                kind: .sessionRejected,
+                title: loginFailure.reason(tr: tr),
+                advice: loginFailure.advice(tr: tr),
+                detail: detail
+            )
+        }
         if has("login failed", "enter your password", "enter your username", "authentication failed",
-               "账号或密码", "认证失败", "permission denied") {
+               "anyconnect connect: auth error 401", "账号或密码", "认证失败", "permission denied") {
             return ConnectionProblem(
                 kind: .credentials,
                 title: isChinese ? "账号或密码不正确" : "Wrong username or password",

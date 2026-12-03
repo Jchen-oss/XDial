@@ -76,6 +76,7 @@ targets:
         optional: true
         buildPhase: resources
       - path: ../ios/XDialShared/XDialIdentity.swift
+      - path: ../macos/Shared/AnyConnectLoginFailure.swift
       - path: ../macos/Shared/AutomaticConnectionPolicy.swift
       - path: ../ios/XDialIOS/MobileSeed.swift
       - path: ../ios/XDialIOS/MobileConfigurationSupport.swift

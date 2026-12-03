@@ -645,7 +645,7 @@ struct HomeView: View {
                 Button(app.tr("恢复默认配置", "Restore Defaults")) { isConfirmingReset = true }
                     .buttonStyle(XDialPillButtonStyle(tint: XDialTheme.danger))
                     .accessibilityIdentifier("home-problem-action")
-            case .network, .other:
+            case .sessionRejected, .network, .other:
                 if app.canConnect {
                     Button(app.tr("再试一次", "Try Again")) { app.connect() }
                         .buttonStyle(XDialPillButtonStyle())
