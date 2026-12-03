@@ -457,3 +457,37 @@ func serveOne(t *testing.T, body string) string {
 	}()
 	return path
 }
+
+func TestSocketFileModeIgnoresUmask(t *testing.T) {
+	for _, mask := range []int{0, 0o022} {
+		old := unix.Umask(mask)
+		mode, err := listenSocketMode(t)
+		unix.Umask(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode != 0o660 {
+			t.Fatalf("umask %#o left socket mode %#o", mask, mode)
+		}
+	}
+}
+
+func listenSocketMode(t *testing.T) (uint32, error) {
+	t.Helper()
+	dir := privateDir(t)
+	front, err := Listen(dir, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer front.Close()
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err = unix.Fstatat(fd, socketName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	return st.Mode & 0o777, nil
+}

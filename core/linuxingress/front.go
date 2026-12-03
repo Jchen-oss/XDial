@@ -131,7 +131,7 @@ func Listen(dir string, handler QueryHandler) (*Front, error) {
 		return nil, err
 	}
 	l.SetUnlinkOnClose(false)
-	if err = configureSocket(l); err != nil {
+	if err = configureSocket(l, fd); err != nil {
 		l.Close()
 		_ = unlinkSocket(fd)
 		return nil, err
@@ -167,19 +167,28 @@ func (f *Front) Close() error {
 	return err
 }
 
-func configureSocket(l *net.UnixListener) error {
+func configureSocket(l *net.UnixListener, dirfd int) error {
 	raw, err := l.SyscallConn()
 	if err != nil {
 		return err
 	}
 	var inner error
 	err = raw.Control(func(sfd uintptr) {
-		inner = unix.Fchmod(int(sfd), 0660)
-		if inner == nil {
-			inner = unix.SetsockoptInt(int(sfd), unix.SOL_SOCKET, unix.SO_PASSCRED, 1)
-		}
+		inner = unix.SetsockoptInt(int(sfd), unix.SOL_SOCKET, unix.SO_PASSCRED, 1)
 	})
-	return errors.Join(err, inner)
+	if err = errors.Join(err, inner); err != nil {
+		return err
+	}
+	// fchmod on the socket fd changes only the sockfs inode. connect checks
+	// the directory entry, so set that mode through the retained directory.
+	var st unix.Stat_t
+	if err = unix.Fstatat(dirfd, socketName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return errors.New("nss ingress socket was replaced")
+	}
+	return unix.Fchmodat(dirfd, socketName, 0660, 0)
 }
 
 func unlinkSocket(dirfd int) error {
