@@ -6,9 +6,9 @@
 
 - **仓库定位与内外分流**：本仓库为心动公司内部维护和使用的工具，不对外提供支持，也不接受外部功能 PR（外部定制需求欢迎按 MIT 协议自行 fork 维护）。
   - **内部同事（`OWNER` / `MEMBER` / `COLLABORATOR`）及本机白名单（`trusted_fork_authors`）**：纳入自动审核流程；建议直接在本仓开分支提 PR，避免 fork CI 审批与 fork 缺 CodeQL 带来的额外门禁处理。
-  - **非组织成员的外部 fork PR**（且不在 `trusted_fork_authors`、无 Dash 既有评审记录、未挂 `review:external`）：由零 Token 扫描层直接调用 `scripts/pr-review/scan.py handle-external` 按本机配置 `external_pr_policy` 处置，**不放行 CI、不创建审核会话、不打扰 Dash**：
+  - **未被放行的非组织成员外部 fork PR**（不在 `trusted_fork_authors`、当前提交无 Dash 既有评审记录）：由零 Token 扫描层直接调用 `scripts/pr-review/scan.py handle-external` 按本机配置 `external_pr_policy` 处置，**不放行 CI、不创建审核会话、不打扰 Dash**：
     - `hold`（默认）：礼貌留言说明本仓仅限内部使用（若为同事请改用 `xindong` 组织账号提交或联系维护者加白），打 `review:external` 与 `on-hold` 静默挂起；若 Dash 后续手动移除 `on-hold` 则重新进入常规审核流。
-    - `close`：礼貌留言说明、打 `review:external` 并自动关闭 PR。
+    - `close`：礼貌留言说明、打 `review:external` 并自动关闭 PR。仅有 `review:external` 不代表关闭完成；关闭失败后仍开放、且不受 `on-hold` 等暂缓标签保护的 PR 会在下一轮重试关闭。
     - `review`：临时回退为人工确认模式（按 `needs_dash_ci_approval` / `needs_review` 升级给 Dash）。
   - `dashhuang` 自己提交的 PR 仍由各任务自身的 `/pr` 跟进流程处理，本机制不介入，避免双写冲突。
 - **目标分支**：
@@ -90,7 +90,7 @@
    - 架构不变量与历史事故回归（参见 `core/config/invariants_test.go` 与 `docs/incidents/`）。
    - 只报告可证明的 P0/P1 阻断问题（写清文件位置、根因、影响和修法）；非阻断建议明确标注为 P2/建议，不无故阻塞合入。
 3. **统一通过 `scan.py post-review` 提交结构化评审标记**：
-   - 每次对新 `head SHA` 完成审核时，使用 `python3 <ops_dir>/scripts/pr-review/scan.py post-review <pr> <head_sha> --event <APPROVE|REQUEST_CHANGES|COMMENT> --kind <bug|product> --verdict <pass|changes_requested|needs_dash> --body-file - --sync-labels` 提交 Review 并原子同步 `review:*` 标签。
+   - 每次对新 `head SHA` 完成审核时，使用 `python3 <ops_dir>/scripts/pr-review/scan.py post-review <pr> <head_sha> --event <APPROVE|REQUEST_CHANGES|COMMENT> --kind <bug|product> --verdict <pass|changes_requested|needs_dash> --body-file - --sync-labels` 提交 Review 并同步 `review:*` 标签。同一账号重跑与自己最新已提交 Review 完全相同的请求时，不重复发布，只补齐标签。
    - 脚本会自动校验真实换行（拦截字面量 `\n`）、绑定实时 `commit_id` 与 `base`、在正文末行追加并校验合法标记：
 
 ```text
@@ -165,7 +165,7 @@
 
 ## 8. SLA 与防沉底保障
 
-为保证所有内部 PR 都能有明确结果且**绝不重复刷屏**，扫描器在 `state.sqlite3` 中按 `(pr_number, head_sha, sla_kind)` 持久化去重，且 `needs_dash` / 等待态的指纹不纳入瞬态 `mergeable` / `mergeStateStatus`，同时纯 SLA 提醒走轻量 prompt（不重做全量 diff 审查）：
+为保证所有内部 PR 都能有明确结果且**绝不重复刷屏**，扫描器在 `state.sqlite3` 中按 `(pr_number, head_sha, sla_kind)` 持久化去重，且 `needs_dash` / 等待态的指纹不纳入瞬态 `mergeable` / `mergeStateStatus`。纯 SLA 提醒走轻量 prompt（不重做全量 diff 审查）；与普通审核同时触发时，派发内容附上尚未发送的提醒动作：
 
 | 场景 | 阈值 | 动作 |
 |---|---|---|

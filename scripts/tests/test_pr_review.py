@@ -1446,6 +1446,31 @@ class UpgradedWorkflowContractTests(TestCase):
         self.assertEqual(ev_wait_mergeable["action"], "waiting_mergeable")
         self.assertFalse(ev_wait_mergeable["needs_agent"])
 
+    def test_normal_dispatch_includes_unsent_sla_instructions_only_once(self):
+        item = dict(
+            scan.evaluate_pr(_make_pr(number=83), now=NOW),
+            action="blocked_ci_failed",
+            needs_agent=True,
+            base_needs_agent=True,
+            sla_alerts=[{"kind": "author_sla_14d", "age_hours": 360}],
+        )
+        client, writer = _make_mock_client(2, session_id="sess-83")
+        with sqlite3.connect(":memory:") as db:
+            first = watch.process_report(db, client, {"prs": [item]}, ROOT)
+            self.assertEqual(first["dispatched"], [83])
+            self.assertEqual(watch._get_sent_sla_kinds(db, 83, SHA_A), {"author_sla_14d"})
+
+            changed_item = dict(item, fingerprint="changed-action-fingerprint")
+            second = watch.process_report(db, client, {"prs": [changed_item]}, ROOT)
+            self.assertEqual(second["dispatched"], [83])
+
+        first_message, second_message = [
+            json.loads(line)["params"]["message"] for line in writer.getvalue().splitlines()
+        ]
+        self.assertIn("blocked_ci_failed", first_message)
+        self.assertIn("请 Dash 决定继续等待还是关闭", first_message)
+        self.assertNotIn("author_sla_14d", second_message)
+
     def test_post_review_validates_newlines_markers_product_guard_and_syncs_labels(self):
         # Reject double-escaped literal \n with no real newlines
         with self.assertRaises(ValueError):
@@ -1534,6 +1559,36 @@ class UpgradedWorkflowContractTests(TestCase):
             )
         )
 
+    def test_post_review_retries_label_sync_without_reposting_review(self):
+        args = argparse.Namespace(
+            repo="xindong/XDial", pr_number=83, head_sha=SHA_A, event="COMMENT",
+            kind="product", verdict="needs_dash", body="请 Dash 确认。", body_file=None,
+            dash_confirmed=False, sync_labels=True, dry_run=False,
+        )
+        pr_live = _make_pr(number=83, head_sha=SHA_A)
+        reviews = pr_live["reviews"]["nodes"]
+        labels_result = {"added": ["review:product", "review:needs-dash"], "removed": []}
+
+        def publish_review(cmd, *, stdin_text):
+            payload = json.loads(stdin_text)
+            reviews.append(dict(_review(body=payload["body"]), viewerDidAuthor=True, fullDatabaseId="999"))
+            return json.dumps({"id": 999})
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "run_gh", side_effect=publish_review) as publish,
+            mock.patch.object(scan, "sync_pr_labels", side_effect=[scan.CommandError("temporary error"), labels_result]) as sync,
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            with self.assertRaisesRegex(scan.CommandError, "temporary error"):
+                scan.cmd_post_review(args)
+            self.assertEqual(scan.cmd_post_review(args), 0)
+
+        publish.assert_called_once()
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(json.loads(stdout_buf.getvalue())["review_id"], 999)
+
     def test_handle_external_is_idempotent_and_refuses_internal_members(self):
         pr_member = _make_pr(number=83, author="colleague", author_association="MEMBER", from_fork=True)
         args = argparse.Namespace(
@@ -1585,6 +1640,44 @@ class UpgradedWorkflowContractTests(TestCase):
         self.assertFalse(receipt["closed"])
         self.assertEqual(receipt["labels"], {"added": ["on-hold", "review:external"], "removed": []})
         self.assertIn(scan.EXTERNAL_NOTICE_MARKER, json.loads(gh_calls[0][1])["body"])
+
+    def test_external_close_failure_stays_eligible_without_reposting_notice(self):
+        pr_live = _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True)
+        args = argparse.Namespace(
+            repo="xindong/XDial", reviewer="dashhuang", config=None, pr_number=90,
+            head_sha=SHA_A, mode="close", dry_run=False,
+        )
+        gh_writes = []
+
+        def apply_write(cmd, *, stdin_text):
+            endpoint = cmd[5]
+            gh_writes.append(endpoint)
+            if endpoint.endswith("/comments"):
+                pr_live["comments"]["nodes"].append(json.loads(stdin_text))
+            elif endpoint.endswith("/labels"):
+                pr_live["labels"]["nodes"].extend({"name": name} for name in json.loads(stdin_text)["labels"])
+            elif gh_writes.count(endpoint) == 1:
+                raise scan.CommandError("temporary close failure")
+            else:
+                pr_live["state"] = "CLOSED"
+            return "{}"
+
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "ensure_labels_exist"),
+            mock.patch.object(scan, "run_gh", side_effect=apply_write),
+            mock.patch.object(sys, "stdout", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(scan.CommandError, "temporary close failure"):
+                scan.cmd_handle_external(args)
+            evaluated = scan.evaluate_pr(pr_live, external_pr_policy="close", now=NOW)
+            self.assertEqual(evaluated["action"], "external_pr_close")
+            self.assertFalse(evaluated["needs_agent"])
+            self.assertEqual(scan.cmd_handle_external(args), 0)
+
+        self.assertEqual(pr_live["state"], "CLOSED")
+        self.assertEqual([endpoint.split("/")[-1] for endpoint in gh_writes], ["comments", "labels", "90", "90"])
 
 
 if __name__ == "__main__":

@@ -180,7 +180,6 @@ def _build_snapshot_summary(
         "fork_ci_safe": item["fork_ci_safe"],
         "fork_ci_block_reasons": item["fork_ci_block_reasons"],
         "merge_eligibility": item["merge_eligibility"],
-        "sla_alerts": item["sla_alerts"],
         "other_waiting_dash": other_waiting_dash or [],
     }
 
@@ -193,12 +192,21 @@ def build_dispatch_prompt(
     max_attempts: int = MAX_DISPATCH_ATTEMPTS,
     escalate: bool = False,
     other_waiting_dash: list[dict[str, Any]] | None = None,
+    unsent_alerts: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build an untrusted-input-safe prompt referencing only verified metadata."""
     number = item["number"]
     url = item["url"]
     head_sha = item["head_sha"]
     summary = _build_snapshot_summary(item, other_waiting_dash=other_waiting_dash)
+    summary["sla_alerts"] = unsent_alerts or []
+    sla_instructions = ""
+    if unsent_alerts:
+        kinds = [str(alert["kind"]) for alert in unsent_alerts]
+        sla_instructions = (
+            "\n\n本轮同时有一次性 SLA 提醒；核对仍适用后处理以下动作，不要重复通知：\n"
+            + build_sla_instructions(kinds, ops_dir, number, head_sha)
+        )
 
     preamble = ""
     if escalate:
@@ -245,6 +253,7 @@ def build_dispatch_prompt(
         f"- `blocked_conflict` / `blocked_ci_failed`：如当前 head 尚未提醒过作者，用 `scan.py post-review --event COMMENT --verdict changes_requested --sync-labels` 留下清晰中文说明。\n"
         f"- `blocked_merge_gate`：检查 `merge_eligibility.blockers`，在会话中向 Dash 说明被合入门禁拦截的具体原因。\n"
         f"- 纯 `bug` 类已顺利放行/合入且无需 Dash 处理时保持简洁收尾；需 Dash 确认或遇异常时明确提示需要 Dash 做的决定。"
+        f"{sla_instructions}"
     )
 
 
@@ -277,6 +286,18 @@ def build_sla_reminder_prompt(
         "other_waiting_dash": other_waiting_dash or [],
     }
 
+    return (
+        f"【一次性 SLA 提醒】{url}（作者：{author_display}）触发告警：{', '.join(kinds)}。\n\n"
+        f"快照：\n```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"处理要求：\n"
+        + build_sla_instructions(kinds, ops_dir, number, head_sha)
+        + "\n- 本轮由 `sessions.dispatch` 派发，无绑定的 schedule run，**不要调用 `schedule_notify_current_run` / `schedule_silence_current_run`**，也不要开启 `/pr` 自动跟进或修改 `"
+        + str(ops_dir)
+        + "`。"
+    )
+
+
+def build_sla_instructions(kinds: list[str], ops_dir: Path, number: int, head_sha: str) -> str:
     instructions: list[str] = []
     if "dash_sla_48h" in kinds:
         instructions.append(
@@ -300,15 +321,7 @@ def build_sla_reminder_prompt(
     if not instructions:
         instructions.append("- 按手册第 8 节处理上述一次性 SLA 告警，避免重复刷屏。")
 
-    return (
-        f"【一次性 SLA 提醒】{url}（作者：{author_display}）触发告警：{', '.join(kinds)}。\n\n"
-        f"快照：\n```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
-        f"处理要求：\n"
-        + "\n".join(instructions)
-        + "\n- 本轮由 `sessions.dispatch` 派发，无绑定的 schedule run，**不要调用 `schedule_notify_current_run` / `schedule_silence_current_run`**，也不要开启 `/pr` 自动跟进或修改 `"
-        + str(ops_dir)
-        + "`。"
-    )
+    return "\n".join(instructions)
 
 
 def init_db(db: sqlite3.Connection) -> None:
@@ -451,20 +464,18 @@ def process_report(
         base_needs_agent = bool(item.get("base_needs_agent", not bool(sla_alerts)))
         existing_session = row[0] if row else None
         other_waiting_dash = [p for p in waiting_dash_index if p["number"] != number]
+        sent_kinds = _get_sent_sla_kinds(db, number, head_sha) if sla_alerts else set()
+        unsent_alerts = [alert for alert in sla_alerts if alert.get("kind") and alert["kind"] not in sent_kinds]
+        unsent_kinds = sorted({str(alert["kind"]) for alert in unsent_alerts})
 
         # One-time SLA-only reminder path (e.g. needs_dash + dash_sla_48h):
         # persisted in sent_sla_alerts by (number, head_sha, sla_kind) so
         # transient PR metadata changes can never re-send the same alert.
         if not base_needs_agent and sla_alerts:
-            sent_kinds = _get_sent_sla_kinds(db, number, head_sha)
-            unsent_alerts = [
-                a for a in sla_alerts if str(a.get("kind") or "") not in sent_kinds
-            ]
             if not unsent_alerts:
                 skipped += 1
                 continue
 
-            unsent_kinds = sorted(str(a["kind"]) for a in unsent_alerts if a.get("kind"))
             prompt = build_sla_reminder_prompt(
                 item,
                 ops_dir,
@@ -529,6 +540,7 @@ def process_report(
             max_attempts=max_dispatch_attempts,
             escalate=is_escalation,
             other_waiting_dash=other_waiting_dash,
+            unsent_alerts=unsent_alerts,
         )
         receipt = client.sessions_dispatch(
             message=prompt,
@@ -543,14 +555,8 @@ def process_report(
             raise RuntimeError(f"sessions.dispatch returned no target_session_id for PR #{number}")
 
         with db:
-            if sla_alerts:
-                _record_sent_sla_kinds(
-                    db,
-                    number,
-                    head_sha,
-                    [str(a["kind"]) for a in sla_alerts if a.get("kind")],
-                    now_iso,
-                )
+            if unsent_kinds:
+                _record_sent_sla_kinds(db, number, head_sha, unsent_kinds, now_iso)
             db.execute(
                 """
                 INSERT OR REPLACE INTO pr_sessions

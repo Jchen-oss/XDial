@@ -199,6 +199,9 @@ reviewThreads(first: 100) {
 reviews(first: 100) {
   pageInfo { hasNextPage endCursor }
   nodes {
+    fullDatabaseId
+    url
+    viewerDidAuthor
     state
     body
     submittedAt
@@ -309,6 +312,9 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
       reviews(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          fullDatabaseId
+          url
+          viewerDidAuthor
           state
           body
           submittedAt
@@ -446,6 +452,12 @@ def format_author_display(
     else:
         display = f"@{author} (外部账号 {assoc or 'NONE'})"
     return alias, display, is_org_member
+
+
+def external_policy_already_handled(mode: str, labels_lower: set[str]) -> bool:
+    return bool(HOLD_LABELS.intersection(labels_lower)) or (
+        mode == "hold" and "review:external" in labels_lower
+    )
 
 
 def normalize_external_pr_policy(value: str | None) -> str:
@@ -1303,7 +1315,6 @@ def evaluate_pr(
     labels_lower = {lbl.lower() for lbl in labels}
     held = sorted(HOLD_LABELS.intersection(labels_lower))
     needs_dash_label_present = "review:needs-dash" in labels_lower
-    external_label_present = "review:external" in labels_lower
 
     truncated_fields = detect_pr_truncation(pr)
     threads = (pr.get("reviewThreads") or {}).get("nodes") or []
@@ -1367,7 +1378,6 @@ def evaluate_pr(
         and author.lower() not in trusted_lower
         and marker is None
         and not dash_approved
-        and not external_label_present
     )
 
     if is_draft:
@@ -1378,7 +1388,11 @@ def evaluate_pr(
         action = "on_hold"
         needs_agent = False
         reason = f"held by label: {', '.join(held)}"
-    elif policy in ("hold", "close") and is_untrusted_external_fork:
+    elif (
+        policy in ("hold", "close")
+        and is_untrusted_external_fork
+        and not external_policy_already_handled(policy, labels_lower)
+    ):
         action = "external_pr_close" if policy == "close" else "external_pr_hold"
         needs_agent = False
         needs_external_action = True
@@ -2120,7 +2134,29 @@ def cmd_post_review(args: argparse.Namespace) -> int:
 
     review_id: int | None = None
     html_url: str | None = None
+    already_submitted = False
     if not args.dry_run:
+        expected_state = {
+            "APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMENT": "COMMENTED",
+        }[event]
+        latest_review = next(
+            (
+                review for review in reversed((pr.get("reviews") or {}).get("nodes") or [])
+                if review.get("viewerDidAuthor") and review.get("submittedAt")
+            ),
+            {},
+        )
+        if (
+            latest_review.get("state") == expected_state
+            and (latest_review.get("commit") or {}).get("oid") == live_sha
+            and str(latest_review.get("body") or "").replace("\r\n", "\n").strip() == final_body
+        ):
+            already_submitted = True
+            if latest_review.get("fullDatabaseId") is not None:
+                review_id = int(latest_review["fullDatabaseId"])
+            html_url = latest_review.get("url")
+
+    if not args.dry_run and not already_submitted:
         payload = {
             "commit_id": live_sha,
             "event": event,
@@ -2181,7 +2217,7 @@ def cmd_post_review(args: argparse.Namespace) -> int:
 
 def build_external_pr_notice(mode: str) -> str:
     action_zh = (
-        "已自动关闭此 PR，未触发自动 CI。"
+        "此 PR 将按仓库政策关闭，不会由审核流程放行 CI。"
         if mode == "close"
         else "已为此 PR 挂上 `review:external` 与 `on-hold` 标签，暂不触发 CI 或自动审核。"
     )
@@ -2234,7 +2270,7 @@ def cmd_handle_external(args: argparse.Namespace) -> int:
         str(n["name"]) for n in ((pr.get("labels") or {}).get("nodes") or []) if n.get("name")
     }
     labels_lower = {lbl.lower() for lbl in current_labels}
-    if "review:external" in labels_lower or HOLD_LABELS.intersection(labels_lower):
+    if external_policy_already_handled(mode, labels_lower):
         print(
             json.dumps(
                 {
