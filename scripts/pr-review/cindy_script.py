@@ -111,12 +111,15 @@ class DuplexClient:
         message: str,
         title: str = "",
         target_session_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"message": message}
         if title:
             params["title"] = title
         if target_session_id:
             params["target_session_id"] = target_session_id
+            if idempotency_key:
+                params["idempotency_key"] = idempotency_key
         return self.call("sessions.dispatch", params)
 
     def emit_complete(
