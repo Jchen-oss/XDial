@@ -41,8 +41,6 @@ RETRYABLE_ACTIONS = frozenset(
         "needs_review",
         "ready_to_merge",
         "needs_post_approval_finalize",
-        "blocked_conflict",
-        "blocked_ci_failed",
         "needs_dash",
     }
 )
@@ -192,12 +190,12 @@ def build_dispatch_prompt(
         f"2. 依据 `action` 与手册执行对应步骤：\n"
         f"   - `needs_ci_approval`：调用 `python3 {ops_dir}/scripts/pr-review/scan.py approve-fork-ci {number} {item['head_sha']}` 放行安全 fork CI。\n"
         f"   - `needs_dash_ci_approval`：不放行 CI，打 `review:needs-dash` 标签，只读预览 diff，按手册 §5 的 4 段式决策简报向 Dash 汇报（触发限制原因、改了什么与爆炸半径、安全/公开仓卫生风险、是否建议放行 CI 并初步判断是 bug 还是产品调整）。\n"
-        f"   - `needs_review`：只读审查 diff 与仓库规范，严格判定 `bug` 或 `product`（拿不准按 `product`），提交绑定 `commit_id` 且末行含 `<!-- xdial-review ... -->` 的 Review 并更新 `review:*` 标签（即使 CI 尚未跑完也先完成只读分类与评审）：\n"
-        f"     - 发现 P0/P1 代码/安全/架构问题：提交 `REQUEST_CHANGES`（`verdict=changes_requested`），清晰说明位置与修法。\n"
-        f"     - 明确 `bug` 且无阻断问题：提交 `APPROVE`（`verdict=pass`）并打 `review:bug` / `review:approved`；若此时 `checks.all_required_green` 已为 `true` 且线程清零，立即运行 `python3 {ops_dir}/scripts/pr-review/scan.py merge {number} {item['head_sha']}` 合入 `main` 并留收尾说明（合并不发版）；若 CI 仍在运行，则等待 CI 完成后由下一轮 `ready_to_merge` 推进合入。\n"
-        f"     - 属于 `product` / 边界变更 / 目标非 `main`：提交 `COMMENT`（`verdict=needs_dash`）透明告知作者已转交 Dash，打 `review:product` / `review:needs-dash`，立即在本会话按手册 §5 给出高信息密度的 4 段式决策简报（1. 人话版改了什么 + 体量/影响端与未触碰范围/是否改 CI 与脚本；2. 需要 Dash 拍板的 1–3 个核心产品/架构/路线/维护成本决策点及文案或行为前后对比；3. 安全边界、未覆盖的真机或实网验证盲区、公开仓卫生扫查如内部域名/私有痕迹、Bot 审查与 CI 实况；4. 明确推荐结论、区分阻塞与非阻塞体验建议及拍板选项，不因 CI 尚未完成而延迟拍板）。\n"
+        f"   - `needs_review`（最终审核）：扫描器只在作者已让 CI 全绿、机器人审查结束、review 线程清零且无冲突后才派发。先实时核对这些前置条件仍成立；任一不成立则不留评、不打标，直接结束本轮等待作者。随后只读审查 diff 与仓库规范，严格判定 `bug` 或 `product`（拿不准按 `product`），提交绑定 `commit_id` 且末行含 `<!-- xdial-review ... -->` 的 Review 并更新 `review:*` 标签：\n"
+        f"     - 明确 `bug`、目标为 `main` 且未发现 P0/P1 问题：提交 `APPROVE`（`verdict=pass`，正文写明认可点与后续建议）并打 `review:bug` / `review:approved`，随即运行 `python3 {ops_dir}/scripts/pr-review/scan.py merge {number} {item['head_sha']}` 合入 `main` 并留收尾说明（合并不发版）。\n"
+        f"     - 其他情况（`product` / 边界变更 / 目标非 `main` / 审查发现 P0/P1 / 拿不准）：不要直接退回作者。提交 `COMMENT`（`verdict=needs_dash`）告知作者已完成最终审核并转交 Dash，打 `review:product`（或 `review:bug`）/ `review:needs-dash`，立即在本会话按手册 §5 给出高信息密度的 4 段式决策简报（1. 人话版改了什么 + 体量/影响端与未触碰范围/是否改 CI 与脚本；2. 需要 Dash 拍板的 1–3 个核心产品/架构/路线/维护成本决策点及文案或行为前后对比；3. 安全边界、未覆盖的真机或实网验证盲区、公开仓卫生扫查如内部域名/私有痕迹、Bot 审查结论；4. 明确推荐结论，把审查发现的 P0/P1 列为阻塞项并给出修法建议，区分非阻塞体验建议，给出拍板选项）。\n"
         f"   - `ready_to_merge` / `needs_post_approval_finalize`：核对 `head_sha` 未变；如尚未在当前 head 上提交 `APPROVE`（`verdict=pass`）则先补齐（并在 Review 正文向作者留下认可点与具体后续改进/验收建议），再调用 `scan.py merge {number} {item['head_sha']}` 合入并留收尾说明。\n"
-        f"   - `blocked_conflict` / `blocked_ci_failed`：如当前 head 尚未提醒过作者，在 PR 留下清晰中文说明（含 `verdict=changes_requested` 标记）并打 `review:changes-requested`。\n"
+        f"   - `needs_dash` 期间 Dash 决定退回作者：提交 `REQUEST_CHANGES`（`verdict=changes_requested`），只写 Dash 认可的修改项与修法，并打 `review:changes-requested`。\n"
+        f"   - 冲突、CI 失败、未解决 review 线程、CI/机器人未完成：由作者自行处理，不留评、不打标；仅在 `sla_alerts` 出现时按手册第 8 节处理。\n"
         f"   - `blocked_merge_gate`：检查 `merge_eligibility.blockers`，在会话中向 Dash 说明被合入门禁拦截的具体原因。\n"
         f"   - `sla_alerts` 非空：按手册第 8 节执行一次性提醒或向 Dash 升级，不重复刷屏。\n"
         f"3. 纯 `bug` 类已顺利放行/合入且无需 Dash 处理时保持简洁收尾；需 Dash 确认或遇异常时明确提示需要 Dash 做的决定。"

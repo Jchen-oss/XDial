@@ -23,8 +23,8 @@
    - **每 15 分钟定时兜底**：覆盖主机短暂休眠、CI 完成、机器人审完、Dash 在 GitHub 直接 Approve 以及 SLA 超时检测。
 2. **零 Token 扫描层**（`scripts/pr-review/watch.py` + `scripts/pr-review/scan.py`）：
    - 扫描全部 `open` 且 `author != dashhuang` 的 PR，计算确定性状态与指纹。
-   - 没有新状态变化或处于纯等待态（如草稿、CI 仍在正常排队、等待作者修复且未超 SLA）时直接退出，**0 Token 消耗**。
-   - 仅当存在待执行动作（需放行 fork CI、需审核/复审、可合并、需找 Dash 确认、达到 SLA 提醒阈值）时，通过 `sessions.dispatch` 创建或唤醒该 PR 的专属 Cindy 会话（标题 `XDial PR #<number> 审核`）。
+   - 没有新状态变化或处于纯等待态（如草稿、CI 仍在正常排队、作者尚未修完 CI 失败 / 机器人审查意见 / 合并冲突且未超 SLA）时直接退出，**0 Token 消耗**。
+   - 仅当存在待执行动作（需放行 fork CI、作者已清零全部问题可做最终审核、可合并、需找 Dash 确认、达到 SLA 提醒阈值）时，通过 `sessions.dispatch` 创建或唤醒该 PR 的专属 Cindy 会话（标题 `XDial PR #<number> 审核`）。
 3. **独立审核 Agent**：
    - 收到派发后先核对实时 PR 状态与 `head SHA`，严格按本手册执行只读代码审查、分类、留评、放行 CI、向 Dash 汇报或调用 `scripts/pr-review/scan.py merge` 合入。
 
@@ -74,23 +74,29 @@
 
 ## 5. 审查与评审标记规范
 
-1. **参考现有机器人意见**：关注 `greptile-apps[bot]` 与 `chatgpt-codex-connector[bot]` 的审查结论；若它们尚未完成且 PR 刚更新不足 10 分钟，先等待一轮再做最终判定（不因机器人离线而永久卡死）。
+1. **作者先清零，再做最终审核**：在作者把问题全部处理完之前，自动化不做代码审查、不留评、不打标，保持静默（仅第 8 节的超时提醒例外）。扫描器只有在当前 head 同时满足以下条件时才派发最终审核（`needs_review`）：
+   - 无合并冲突；
+   - 全部 CI 与其他检查（含 `Greptile Review`）已完成且成功；
+   - 所有 review thread（含机器人与人工、active 与 outdated）已解决；
+   - `greptile-apps[bot]` 与 `chatgpt-codex-connector[bot]` 都已审完当前 head；若某个机器人在 head 推送 60 分钟后仍未完成，不再等待（不因机器人离线而永久卡死）。
+   审核会话开始前须实时复核上述条件；任一不再成立则不留评、不打标，直接结束本轮。
 2. **审查重点**：
    - 正确性 bug（空指针、越界、竞态、资源泄漏、错误 API 假设、Swift 无单测路径推演）；
    - 安全与隐私（凭据落盘、注入、特权权限面、公开仓敏感信息 `public-content-gate`）；
    - 架构不变量与历史事故回归（参见 `core/config/invariants_test.go` 与 `docs/incidents/`）。
    - 只报告可证明的 P0/P1 阻断问题（写清文件位置、根因、影响和修法）；非阻断建议明确标注为 P2/建议，不无故阻塞合入。
+   - 最终审核发现的 P0/P1 不直接退回作者，而是写进给 Dash 的决策简报，由 Dash 决定退回修改还是接受。
 3. **结构化评审标记**：每次对新 `head SHA` 完成审核时，提交一条绑定 `commit_id` 的 GitHub Review，正文最后一个非空行必须是：
 
 ```text
 <!-- xdial-review head=<40位head_sha> base=<目标分支> kind=<bug|product> verdict=<pass|changes_requested|needs_dash> -->
 ```
 
-- `verdict=pass`：代码审查无阻断问题且分类清晰。
-  - 若 `kind=bug` 且所有门禁已满足，直接提交 `APPROVE` 并合入。
+- `verdict=pass`：最终审核无 P0/P1 问题且分类清晰。
+  - 若 `kind=bug` 且目标为 `main`，直接提交 `APPROVE`（正文写明认可点与后续建议）并合入。
   - 若 `kind=product` 且 Dash 尚未确认，不得写 `verdict=pass`，应写 `verdict=needs_dash`；待 Dash 在会话或 GitHub 明确批准后，再在最新 `head SHA` 上提交 `APPROVE`（含 `verdict=pass`）并推进合入。
-- `verdict=changes_requested`：存在可证明的 P0/P1 代码、安全、架构或 CI 问题，提交 `REQUEST_CHANGES`（或行级评论），等作者修复推送新提交后自动复审。
-- `verdict=needs_dash`：归为 `product`（或高风险/拿不准），先提交 `COMMENT` Review（对作者透明说明「已完成初审，因涉及产品/边界调整，已转交 @dashhuang 确认」），同时在专属会话向 Dash 汇报。
+- `verdict=needs_dash`：归为 `product`、目标非 `main`、最终审核发现 P0/P1，或拿不准时，先提交 `COMMENT` Review（对作者透明说明「已完成最终审核，已转交 @dashhuang 确认」），同时在专属会话向 Dash 汇报并给出建议。
+- `verdict=changes_requested`：仅在 Dash 决定退回作者时使用。提交 `REQUEST_CHANGES`，只写 Dash 认可的修改项与修法，等作者推送新提交后重新走「作者清零 → 最终审核」流程。
 
 ### 向 Dash 汇报的决策简报标准（产品类 / 边界变更 / 敏感 CI / 异常升级）
 
@@ -108,7 +114,7 @@
    - **安全与权限面**：监听范围、认证/ACL/SID、输入校验、防伪造/防注入边界是否严密；
    - **未覆盖的验证盲区**：明确点出哪些关键验证**尚未执行**（例如仅在 CI Runner / 假入口 / 交叉编译下验证，尚未做真机安装、实网转发或回滚验收）；
    - **公开仓卫生扫查**：主动扫描 diff 检查是否存在内部域名（如 `*.xdrnd.cn` / 内网主机名）、私有配置痕迹、调试遗留或异常测试数据，命中则给出精确文件与内容；
-   - **Bot 与 CI 实况**：汇总 Greptile / Codex 曾指出的关键问题及修复核验结果、CI 各作业状态（不因 CI 尚未跑完而阻塞产品方向拍板）。
+   - **Bot 审查回顾**：汇总 Greptile / Codex 曾指出的关键问题，以及作者的修复是否真正解决（不只看线程是否已标记解决）。
 4. **判断结论、体验建议与给作者的反馈要点**
    - 直接给出推荐结论（**建议 Approve 直接合入** / **建议先让作者改完指定项再合** / **建议暂缓或关闭**）及核心理由；
    - 明确区分**阻塞项**与**非阻塞的体验/卫生改进建议**；
@@ -122,7 +128,7 @@
 |---|---|
 | `review:bug` | 判定为纯 Bug 修复 / 工程维护 |
 | `review:product` | 判定为产品调整 / 架构边界 / 高风险变更，需 Dash 确认 |
-| `review:changes-requested` | 审核发现阻断问题、CI 失败或冲突，等待作者修改 |
+| `review:changes-requested` | Dash 决定退回，等待作者按指定项修改（作者自行处理 CI / 机器人意见 / 冲突期间不打此标签） |
 | `review:needs-dash` | 等待 Dash 确认产品方向、放行敏感 CI 或决策超时 PR |
 | `review:approved` | 审核与授权已完成，待门禁齐备即合入 |
 | `on-hold` | 人工暂缓；挂此标签（或 `hold` / `do-not-merge`）时绝不自动合入 |
@@ -157,7 +163,7 @@
 | 场景 | 阈值 | 动作 |
 |---|---|---|
 | `review:needs-dash` 等待 Dash 确认 | 48 小时 | 在该 PR 专属会话提醒 Dash 一次 |
-| `review:changes-requested` 或合并冲突等待作者 | 7 天 | 在 PR 礼貌提醒作者一次当前卡点 |
+| 等待作者处理 CI 失败、未解决 review 线程、合并冲突或 Dash 退回的修改项 | 7 天 | 在 PR 礼貌提醒作者一次当前卡点（列出失败检查与未解决线程） |
 | 等待作者无回应 | 14 天 | 通知 Dash 决定继续等待还是关闭（不擅自关闭） |
 | CI 排队/未启动/卡住或 `action_required` 滞留 | 30 分钟 | 自动核查放行或通知 Dash（缺失或未开始作业以 check suite 创建时间 / 提交推送时间兜底计时） |
 | 派发审核/合入会话未推进状态 | 30 分钟冷却，最多 3 次 | 自动重试派发至同一 PR 会话；满 3 次仍未推进则一次性异常升级通知 Dash |
@@ -165,7 +171,7 @@
 
 ## 9. 通知边界
 
-- **默认静默**：纯 Bug 类 PR 顺利审核、放行 CI 并自动合入时保持静默，不弹窗打扰 Dash；正常等待 CI / 机器人 / 作者期间同样静默。
+- **默认静默**：纯 Bug 类 PR 顺利审核、放行 CI 并自动合入时保持静默，不弹窗打扰 Dash；正常等待 CI / 机器人 / 作者期间同样静默，也不在 PR 上留言。
 - **主动通知 Dash**：仅在以下场景通知：
   1. 产品调整类 / 拿不准的 PR 需要 Dash 确认 Approve；
   2. 涉及敏感路径或陌生外部账号的 fork PR 需要 Dash 决定是否放行 CI；
