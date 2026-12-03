@@ -173,3 +173,33 @@ func activeID(t *testing.T, store *Store) string {
 	}
 	return scenes[0].ID
 }
+
+func TestLoadOrCreateCreatesMissingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "missing", "configuration")
+	store, err := LoadOrCreate(dir, &MemoryKeys{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Runtime(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportConvertsTwoSingBoxDocuments(t *testing.T) {
+	store := newStore(t)
+	raw := `{"outbounds":[{"type":"direct","tag":"direct"},{"type":"trojan","tag":"node","server":"192.0.2.10","server_port":443,"password":"test-only","tls":{"enabled":true,"server_name":"proxy.example"}}],"route":{"final":"direct"}}`
+	if err := store.ImportProfile(raw, "文档"); err != nil {
+		t.Fatal(err)
+	}
+	second := `{"outbounds":[{"type":"direct","tag":"direct"},{"type":"trojan","tag":"node2","server":"192.0.2.11","server_port":443,"password":"test-only","tls":{"enabled":true,"server_name":"proxy.example"}}],"route":{"final":"direct"}}`
+	if err := store.ImportProfile(second, "第二份"); err != nil {
+		t.Fatalf("second import: %v", err)
+	}
+	runtime, err := store.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(runtime, "192.0.2.10") || !strings.Contains(runtime, "192.0.2.11") {
+		t.Fatalf("imported resources missing: %s", runtime)
+	}
+}

@@ -119,6 +119,15 @@ func LoadOrCreate(dir string, keys KeyStore) (*Store, error) {
 
 func (s *Store) libraryPath() string { return filepath.Join(s.dir, LibraryFileName) }
 
+func (s *Store) Reload() error {
+	fresh, err := Load(s.dir, s.keys)
+	if err != nil {
+		return err
+	}
+	*s = *fresh
+	return nil
+}
+
 func (s *Store) Text() (string, error) {
 	if s == nil || !s.ready || s.absent {
 		return "", ErrAbsent
@@ -161,6 +170,9 @@ func (s *Store) commit(text string) error {
 }
 
 func (s *Store) lockLibrary() (*os.File, []byte, error) {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return nil, nil, ErrUnreadable
+	}
 	file, err := os.OpenFile(filepath.Join(s.dir, lockFileName), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, nil, ErrUnreadable
@@ -291,15 +303,22 @@ func (s *Store) ImportProfile(raw, name string) error {
 	if name == "" || len([]rune(name)) > 80 {
 		return fmt.Errorf("source name required")
 	}
-	var profile map[string]any
-	if err = json.Unmarshal([]byte(raw), &profile); err != nil {
+	if len(raw) == 0 || len(raw) > maxImport {
+		return fmt.Errorf("profile exceeds import limit")
+	}
+	sourceID, err := config.NewProfileSourceID()
+	if err != nil {
+		return err
+	}
+	profile, err := config.ImportProfileDocument([]byte(raw), sourceID)
+	if err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(profile)
 	if err != nil {
 		return err
 	}
-	preview, err := config.PreviewProfileLibraryImport(text, string(encoded), name, "desktop", false)
+	preview, err := config.PreviewProfileLibraryImport(text, string(encoded), name, sourceID, false)
 	if err != nil {
 		return err
 	}
@@ -412,4 +431,25 @@ func unlockLibrary(lock *os.File) {
 	}
 	_ = unlockFile(lock)
 	lock.Close()
+}
+
+// ReadUserFile reads a user-selected regular file without sending its path to the service.
+func ReadUserFile(path string) ([]byte, error) {
+	if path == "" || len(path) > 4096 || strings.IndexByte(path, 0) >= 0 {
+		return nil, ErrUnreadable
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImport {
+		return nil, ErrUnreadable
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, ErrUnreadable
+	}
+	defer file.Close()
+	buf := make([]byte, info.Size())
+	if _, err = io.ReadFull(file, buf); err != nil {
+		return nil, ErrUnreadable
+	}
+	return buf, nil
 }

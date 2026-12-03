@@ -165,6 +165,10 @@ func (c *Controller) Snapshot(ctx context.Context) View {
 		view.Code = "configuration_unreadable"
 		return view
 	}
+	if err := c.store.Reload(); err != nil {
+		view.Code = "configuration_unreadable"
+		return view
+	}
 	scenes, err := c.store.Scenarios()
 	if err != nil {
 		view.Code = "configuration_unreadable"
@@ -185,6 +189,9 @@ func (c *Controller) Snapshot(ctx context.Context) View {
 func (c *Controller) Connect(ctx context.Context) (View, error) {
 	if c == nil || c.store == nil {
 		return c.fail(ErrUnreadable)
+	}
+	if err := c.store.Reload(); err != nil {
+		return c.fail(err)
 	}
 	runtime, err := c.store.Runtime()
 	if err != nil {
@@ -226,7 +233,14 @@ func (c *Controller) SelectScenario(ctx context.Context, id string) (View, error
 		}
 		return c.Snapshot(ctx), nil
 	}
-	return c.mutate(ctx, "switch", runtime)
+	view, err := c.mutate(ctx, "switch", runtime)
+	if err != nil {
+		return view, err
+	}
+	if err = c.store.Save(next); err != nil {
+		return c.fail(err)
+	}
+	return c.Snapshot(ctx), nil
 }
 
 func (c *Controller) Import(ctx context.Context, raw, name string) (View, error) {

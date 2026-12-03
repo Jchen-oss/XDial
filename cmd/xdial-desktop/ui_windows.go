@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -18,6 +20,7 @@ const (
 	wmCommand = 0x0111
 	wmTimer   = 0x0113
 	wmApp     = 0x8000
+	wmResult  = wmApp + 2
 
 	idConnect    = 1
 	idDisconnect = 2
@@ -48,6 +51,7 @@ var (
 	procShowWindow    = user32.NewProc("ShowWindow")
 	procSetText       = user32.NewProc("SetWindowTextW")
 	procPostQuit      = user32.NewProc("PostQuitMessage")
+	procPostMessage   = user32.NewProc("PostMessageW")
 	procLoadIcon      = user32.NewProc("LoadIconW")
 	procLoadCursor    = user32.NewProc("LoadCursorW")
 	procSetTimer      = user32.NewProc("SetTimer")
@@ -56,6 +60,10 @@ var (
 
 	wndProc = windows.NewCallback(windowProc)
 	desktop desktopState
+	uiMu    sync.Mutex
+	uiBusy  bool
+	uiView  windowsdesktop.View
+	uiNote  string
 )
 
 type desktopState struct {
@@ -173,11 +181,14 @@ func windowProc(hwnd, message, wparam, lparam uintptr) uintptr {
 		}
 		return 0
 	case wmTimer:
-		refreshWindow()
+		startRefresh()
 		return 0
 	case wmApp:
-		refreshWindow()
 		procShowWindow.Call(uintptr(desktop.hwnd), 5)
+		startRefresh()
+		return 0
+	case wmResult:
+		applyView()
 		return 0
 	case wmClose:
 		removeTray()
@@ -196,26 +207,72 @@ func runAction(command string) {
 	if desktop.ctrl == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), windowsdesktop.CallBudget())
-	defer cancel()
-	switch command {
-	case "connect":
-		_, _ = desktop.ctrl.Connect(ctx)
-	case "disconnect":
-		_, _ = desktop.ctrl.Disconnect(ctx)
-	}
-	refreshWindow()
+	startWork(func() (windowsdesktop.View, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), windowsdesktop.CallBudget())
+		defer cancel()
+		switch command {
+		case "connect":
+			return desktop.ctrl.Connect(ctx)
+		case "disconnect":
+			return desktop.ctrl.Disconnect(ctx)
+		default:
+			return desktop.ctrl.Snapshot(ctx), nil
+		}
+	})
 }
 
-func refreshWindow() {
-	if desktop.ctrl == nil {
+func startRefresh() {
+	startWork(func() (windowsdesktop.View, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return desktop.ctrl.Snapshot(ctx), nil
+	})
+}
+
+func startWork(fn func() (windowsdesktop.View, error)) {
+	uiMu.Lock()
+	if uiBusy || desktop.hwnd == 0 || desktop.ctrl == nil {
+		uiMu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	view := desktop.ctrl.Snapshot(ctx)
+	uiBusy = true
+	uiMu.Unlock()
+	go func() {
+		view, err := fn()
+		uiMu.Lock()
+		uiBusy = false
+		uiView = view
+		if err != nil {
+			var op *windowsdesktop.OpError
+			if errors.As(err, &op) && op.Code != "" {
+				uiNote = op.Code
+			} else {
+				uiNote = err.Error()
+			}
+		} else if view.Code != "" && view.Code != "ok" {
+			uiNote = view.Code
+		}
+		uiMu.Unlock()
+		procPostMessage.Call(uintptr(desktop.hwnd), wmResult, 0, 0)
+	}()
+}
+
+func refreshWindow() { startRefresh() }
+
+func applyView() {
+	uiMu.Lock()
+	view := uiView
+	note := uiNote
+	uiMu.Unlock()
 	setText(desktop.status, view.StatusText())
 	detail := view.IngressText()
+	if note != "" && note != view.Code {
+		if text := windowsdesktop.Explain(note); text != "" {
+			detail = note + "\n" + text + "\n" + detail
+		} else {
+			detail = note + "\n" + detail
+		}
+	}
 	if view.Code != "" && view.Code != "ok" {
 		if text := windowsdesktop.Explain(view.Code); text != "" && text != detail {
 			detail = view.Code + "\n" + text

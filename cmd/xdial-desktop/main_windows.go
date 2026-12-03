@@ -123,7 +123,7 @@ func runCommand(dir string, endpoint windowsdesktop.Endpoint, command, scenario 
 }
 
 func runImport(dir string, endpoint windowsdesktop.Endpoint, path, name string) error {
-	raw, err := os.ReadFile(path)
+	raw, err := windowsdesktop.ReadUserFile(path)
 	if err != nil {
 		return err
 	}
