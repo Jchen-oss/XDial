@@ -217,8 +217,9 @@ sing-box transport 查询该 stub，保留 resolved 的 per-link/split DNS。代
 MainPID/非委托 cgroup、内核进程和实际 stub socket 所有权必须一致。pidfd、总线
 owner 与持有的 cgroup handle 限定租约；退出/身份变化先撤捕获，不能用客户端自报
 PID/UID 或宽泛 root UID 豁免。这个保护不等于应用原生解析 IPC 已接管：`nss-resolve`
-与 nscd 会丢失原应用网络身份，当前服务拒绝这些配置，变化时断开。未来需要带内核
-调用者身份的原生解析入口；不能把 DNS socket 证据称为所有 D-Bus/Varlink API 已覆盖。
+与 nscd 会丢失原应用网络身份，当前服务拒绝这些配置，变化时断开。私有的调用者入口
+协议已能核对内核身份，但还没有安装成应用实际使用的路径，所以不能据此放行这些配置，
+也不能把 DNS socket 证据称为所有 D-Bus/Varlink API 已覆盖。
 入口：[Linux resolver 租约](core/linuxresolver/resolved_linux.go)、
 [系统验收](docs/verification/linux-resolved.md)。
 

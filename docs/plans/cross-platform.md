@@ -8,7 +8,7 @@ VPN 可连接。AAR、APK 构建成功均不代表全平台完成。
 | 能力 | macOS | iOS | tvOS | Android | Windows | Linux |
 |---|---|---|---|---|---|---|
 | Go 场景/规则编译与协议 | 已有 | 已有 | 已有 | AAR 已构建 arm64/x86_64；运行验收 arm64 | libbox 共享核心已原机处理 TCP/UDP/DNS | libbox 共享核心已原机处理 TCP/UDP/DNS |
-| 系统接入 | Transparent Proxy | Packet Tunnel | Packet Tunnel | VpnService 模拟器 direct DNS/HTTPS 通过 | SCM 控制面已接线；无驱动/WFP，不能接管系统流量 | 独立服务/TProxy/安装升级恢复；Debian/Fedora 45/Arch 完整来宾的安装、resolved split DNS socket 路径与升级回滚通过；原生 NSS 待做 |
+| 系统接入 | Transparent Proxy | Packet Tunnel | Packet Tunnel | VpnService 模拟器 direct DNS/HTTPS 通过 | SCM 控制面已接线；无驱动/WFP，不能接管系统流量 | 独立服务/TProxy/安装升级恢复；Debian/Fedora 45/Arch 完整来宾的安装、resolved split DNS socket 路径与升级回滚通过；原生 NSS 私有协议已有，生产连接仍拒绝 |
 | 核心进程生命周期 | 已有 | 内嵌核心 | 内嵌核心 | 内嵌核心 | Job 原子创建/独立回收原机通过 | 父死亡信号/直接子进程回收原机通过 |
 | 原生产品 UI | 已有 | 大拨盘/触感 | 遥控器 | 原生拨盘、共享场景编辑、文件/在线来源预览更新、离线规则 | 缺失 | 缺失 |
 | 自动场景 | 已有 | Swift 自动驾驶＋共享 Go picker | 需逐项核对 | 共享 Go 选择器；连接前 SSID/地区已接入，连接中自动观察待做 | 缺失 | 缺失 |
@@ -17,7 +17,7 @@ VPN 可连接。AAR、APK 构建成功均不代表全平台完成。
 
 Linux 最新系统证据见 [隔离来宾验收](../verification/linux-transparent-guest.md)：真实
 nft TProxy TCP/UDP/DNS、OS 进程路径分流、场景提交/退休已通过。已新增
-[捕获安装/恢复组件](../verification/linux-capture-transaction.md)，已接入[独立授权服务](../agent/linux-service.md)及[受保护 resolved 后端](../verification/linux-resolved.md)；仍需原生 NSS 调用者入口、
+[捕获安装/恢复组件](../verification/linux-capture-transaction.md)，已接入[独立授权服务](../agent/linux-service.md)及[受保护 resolved 后端](../verification/linux-resolved.md)；仍需把原生 NSS 调用者入口装到应用实际路径并用来宾证明、
 IPv6、多发行版安装和原生 UI；继续推进完整安装生命周期及 Windows WFP
 边界，不以本轮测试来宾替代完整桌面交付。
 
