@@ -45,6 +45,9 @@ final class AppState: ObservableObject {
     private var connectionAwaitsDataUseNotice = false
     @Published private(set) var exitCountry: String?
     @Published private(set) var surveyingRegion = false
+    /// An exit lookup actually ran for the current network and gave no answer. A check that
+    /// is waiting for the connection to settle, or never started, is not a failure.
+    @Published private(set) var regionSurveyFailed = false
     private let scenarioPathMonitor = NWPathMonitor()
     private var gatewayNoticeMonitor: NetworkGatewayNoticeMonitor?
     private var networkNoticeTask: Task<Void, Never>?
@@ -122,6 +125,7 @@ final class AppState: ObservableObject {
         regionSurvey?.cancel()
         exitCountry = nil
         surveyingRegion = false
+        regionSurveyFailed = false
         guard dataUseNoticeAccepted, automaticScenario, !regionScenarioTargets.isEmpty,
               currentSSID.flatMap({ profile.scenario(matchingSSID: $0) }) == nil else { return }
         surveyingRegion = true
@@ -133,16 +137,22 @@ final class AppState: ObservableObject {
                 surveyingRegion = false
                 return
             }
+            // While connecting or switching there is no exit to ask; the next status runs the check.
+            let queried: Bool
             if let transaction = TransparentProxyManager.shared.committedProviderTransactionID {
                 code = await TransparentProxyManager.shared.directCountry(transactionID: transaction)
+                queried = true
             } else if engine.status == "disconnected" {
                 code = await UnderlayCountryLookup.lookup().code
+                queried = true
             } else {
                 code = nil
+                queried = false
             }
             guard !Task.isCancelled else { return }
             surveyingRegion = false
             exitCountry = code
+            regionSurveyFailed = queried && code == nil
             activateScenarioForCurrentSSIDIfNeeded()
             runLaunchAutoConnectIfNeeded()
         }

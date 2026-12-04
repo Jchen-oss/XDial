@@ -824,11 +824,24 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
     }
 
+    /// The exit-country check shares the Provider probe lease with line address and latency
+    /// probes, which also start when a transaction commits. Losing that race is not an answer:
+    /// wait while the lease is busy, and stop at any other failure or cancellation.
     func directCountry(transactionID: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            sendProviderDiagnostics(.init(cmd: .probeDirectCountry, transactionID: transactionID), timeout: 7) { result in
-                continuation.resume(returning: (try? result.get())?.directCountry)
+        await DirectCountryProbe.run {
+            let result: Result<ProviderDiagnosticsData, Error> = await withCheckedContinuation { continuation in
+                sendProviderDiagnostics(.init(cmd: .probeDirectCountry, transactionID: transactionID), timeout: 7) {
+                    continuation.resume(returning: $0)
+                }
             }
+            switch result {
+            case let .success(data):
+                return .country(data.directCountry)
+            case let .failure(error):
+                return .failure((error as? ProviderDiagnosticsHostError)?.code ?? "provider-direct-country-failed")
+            }
+        } reportFailure: { code, attempt in
+            appLog("exit country check failed code=\(code) attempts=\(attempt)")
         }
     }
 

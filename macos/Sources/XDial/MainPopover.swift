@@ -517,17 +517,33 @@ struct MainPopover: View {
     }
 
     private var selectionReason: String {
-        if let ssid = state.currentSSID, state.profile.scenario(matchingSSID: ssid) != nil {
+        let reason = ScenarioSelectionReason.resolve(
+            matchedSSID: state.currentSSID.flatMap { state.profile.scenario(matchingSSID: $0) == nil ? nil : $0 },
+            surveying: state.surveyingRegion,
+            exitCountry: state.exitCountry,
+            surveyFailed: state.regionSurveyFailed,
+            regionScenarios: state.regionScenarioTargets,
+            scenarioIDs: state.profile.scenarios.map(\.id)
+        )
+        func region(_ code: String) -> String {
+            Locale(identifier: state.language == .zh ? "zh-Hans" : "en").localizedString(forRegionCode: code) ?? code
+        }
+        switch reason {
+        case let .wifi(ssid):
             return state.tr("已连上 Wi-Fi「\(ssid)」", "Connected to Wi-Fi “\(ssid)”")
+        case .checking:
+            return state.tr("正在判断所在网络…", "Checking the network…")
+        case let .exit(code):
+            return state.tr("网络出口在\(region(code))", "Network exits in \(region(code))")
+        case let .exitWithoutScenario(code):
+            return state.tr("网络出口在\(region(code))，保持当前选择",
+                            "Network exits in \(region(code)). Keeping current selection.")
+        case .noRule:
+            return state.tr("当前网络没有对应场景，保持当前选择",
+                            "No scenario matches this network. Keeping current selection.")
+        case .undetermined:
+            return state.tr("没判断出来，保持当前选择", "Network unrecognized. Keeping current selection.")
         }
-        if let code = state.exitCountry, let target = state.regionScenarioTargets[code] ?? state.regionScenarioTargets["*"],
-           state.profile.scenarios.contains(where: { $0.id == target }) {
-            let locale = Locale(identifier: state.language == .zh ? "zh-Hans" : "en")
-            let region = locale.localizedString(forRegionCode: code) ?? code
-            return state.tr("网络出口在\(region)", "Network exits in \(region)")
-        }
-        return state.surveyingRegion ? state.tr("正在判断所在网络…", "Checking the network…")
-            : state.tr("没判断出来，保持当前选择", "Network unrecognized. Keeping current selection.")
     }
 
     private var homeAccountLine: Line? {
