@@ -320,4 +320,40 @@ final class HomeSupportTests: XCTestCase {
         XCTAssertEqual(problem?.detail, "Login failed.")
         XCTAssertEqual(problem?.title, "Wrong username or password")
     }
+
+    func testAnyConnectSessionRejectionIsDistinguishedFromCredentialsAndSubscription401() {
+        let rawRejected = "连接启动失败\n诊断：stage=engine_failed, code=2, error=anyconnect dial: AnyConnect connect: tunnel negotiation failed 401 Cookie is not acceptable"
+        let zhRejected = ConnectionProblem.classify(rawRejected, isChinese: true)
+        XCTAssertEqual(zhRejected?.kind, .sessionRejected)
+        XCTAssertEqual(zhRejected?.title, "VPN 网关拒绝了本次连接")
+        XCTAssertTrue(zhRejected?.advice.hasPrefix("同一账号同时连接的设备数可能已达上限") == true)
+        XCTAssertEqual(zhRejected?.detail, rawRejected)
+
+        let enRejected = ConnectionProblem.classify(rawRejected, isChinese: false)
+        XCTAssertEqual(enRejected?.kind, .sessionRejected)
+        XCTAssertEqual(enRejected?.title, "VPN gateway rejected this connection")
+        XCTAssertTrue(enRejected?.advice.hasPrefix("Your account may have reached its concurrent device limit.") == true)
+        XCTAssertEqual(enRejected?.detail, rawRejected)
+
+        let rawMissingToken = "连接启动失败\n诊断：stage=engine_failed, code=2, error=anyconnect dial: AnyConnect connect: authentication completed without a session token"
+        let missingToken = ConnectionProblem.classify(rawMissingToken, isChinese: true)
+        XCTAssertEqual(missingToken?.kind, .sessionRejected)
+        XCTAssertEqual(missingToken?.title, "VPN 登录后未取得会话凭据")
+        XCTAssertEqual(missingToken?.detail, rawMissingToken)
+
+        let auth401 = ConnectionProblem.classify(
+            "连接启动失败\n诊断：error=anyconnect dial: AnyConnect connect: auth error 401 Unauthorized",
+            isChinese: true
+        )
+        XCTAssertEqual(auth401?.kind, .credentials)
+
+        let subscription401 = ConnectionProblem.classify("subscription returned 401 Unauthorized", isChinese: true)
+        XCTAssertEqual(subscription401?.kind, .other)
+
+        let forbidden403 = ConnectionProblem.classify(
+            "anyconnect dial: AnyConnect connect: tunnel negotiation failed 403 Forbidden",
+            isChinese: true
+        )
+        XCTAssertEqual(forbidden403?.kind, .other)
+    }
 }

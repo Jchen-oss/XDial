@@ -44,7 +44,18 @@ MANAGED_LABELS: tuple[tuple[str, str, str], ...] = (
     ("review:changes-requested", "d93f0b", "Waiting on PR author to fix review, CI, or conflicts"),
     ("review:needs-dash", "5319e7", "Waiting on Dash confirmation or decision"),
     ("review:approved", "1d76db", "Review and authorization complete; ready once checks pass"),
+    ("review:external", "cfd3d7", "Non-org external fork PR; internal-only repository policy applied"),
     ("on-hold", "6e7781", "Paused; automation must not merge while this label is present"),
+)
+
+MANAGED_REVIEW_LABEL_NAMES = frozenset(
+    {
+        "review:bug",
+        "review:product",
+        "review:changes-requested",
+        "review:needs-dash",
+        "review:approved",
+    }
 )
 
 REQUIRED_CI_JOBS: tuple[str, ...] = (
@@ -60,7 +71,7 @@ REQUIRED_CI_JOBS: tuple[str, ...] = (
 
 CODEQL_WORKFLOW_NAMES = frozenset({"CodeQL", "CodeQL - Code Quality"})
 
-BOT_REVIEW_WAIT_SECONDS = 10 * 60
+BOT_REVIEW_WAIT_SECONDS = 60 * 60
 CI_STUCK_SECONDS = 30 * 60
 DASH_SLA_SECONDS = 48 * 3600
 AUTHOR_REMIND_SLA_SECONDS = 7 * 24 * 3600
@@ -71,6 +82,20 @@ TRUSTED_FORK_ASSOCIATIONS = frozenset(
 )
 
 APPROVAL_ELIGIBLE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+INTERNAL_ASSOCIATIONS = APPROVAL_ELIGIBLE_ASSOCIATIONS
+
+VALID_EXTERNAL_PR_POLICIES = frozenset({"hold", "close", "review"})
+DEFAULT_EXTERNAL_PR_POLICY = "hold"
+EXTERNAL_NOTICE_MARKER = "<!-- xdial-external-notice -->"
+
+MERGEABILITY_SENSITIVE_ACTIONS = frozenset(
+    {
+        "ready_to_merge",
+        "needs_post_approval_finalize",
+        "blocked_conflict",
+        "blocked_merge_gate",
+    }
+)
 
 # Branch ruleset types that cannot block an ordinary PR merge commit.
 BENIGN_NON_MERGE_RULE_TYPES = frozenset(
@@ -174,6 +199,9 @@ reviewThreads(first: 100) {
 reviews(first: 100) {
   pageInfo { hasNextPage endCursor }
   nodes {
+    fullDatabaseId
+    url
+    viewerDidAuthor
     state
     body
     submittedAt
@@ -284,6 +312,9 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
       reviews(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          fullDatabaseId
+          url
+          viewerDidAuthor
           state
           body
           submittedAt
@@ -382,10 +413,11 @@ def find_gh_binary() -> str:
     return "gh"
 
 
-def run_gh(args: list[str], timeout: int = 90) -> str:
+def run_gh(args: list[str], timeout: int = 90, *, stdin_text: str | None = None) -> str:
     gh = find_gh_binary()
     proc = subprocess.run(
         [gh, *args],
+        input=stdin_text,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -397,6 +429,44 @@ def run_gh(args: list[str], timeout: int = 90) -> str:
             raise RateLimitError(err)
         raise CommandError(f"gh {' '.join(args[:4])} failed (exit {proc.returncode}): {err}")
     return proc.stdout
+
+
+def format_author_display(
+    author: str,
+    author_association: str,
+    author_aliases: dict[str, str] | None = None,
+) -> tuple[str | None, str, bool]:
+    """Resolve optional local colleague alias and human-readable author display."""
+    assoc = (author_association or "").strip().upper()
+    is_org_member = assoc in INTERNAL_ASSOCIATIONS
+    normalized_aliases = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (author_aliases or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    alias = normalized_aliases.get(author.strip().lower())
+    if alias:
+        display = f"{alias} (@{author}, {assoc or 'UNKNOWN'})"
+    elif is_org_member:
+        display = f"@{author} (组织成员 {assoc})"
+    else:
+        display = f"@{author} (外部账号 {assoc or 'NONE'})"
+    return alias, display, is_org_member
+
+
+def external_policy_already_handled(mode: str, labels_lower: set[str]) -> bool:
+    return bool(HOLD_LABELS.intersection(labels_lower)) or (
+        mode == "hold" and "review:external" in labels_lower
+    )
+
+
+def normalize_external_pr_policy(value: str | None) -> str:
+    policy = str(value or DEFAULT_EXTERNAL_PR_POLICY).strip().lower()
+    if policy not in VALID_EXTERNAL_PR_POLICIES:
+        raise ValueError(
+            f"invalid external_pr_policy {policy!r}; expected one of {sorted(VALID_EXTERNAL_PR_POLICIES)}"
+        )
+    return policy
 
 
 def run_graphql(query: str, variables: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
@@ -497,8 +567,9 @@ def has_reviewer_approval_on_head(
     *,
     head_sha: str,
     reviewer: str = DEFAULT_REVIEWER,
+    submitted_after: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Check whether reviewer's latest decisive review on head_sha is APPROVED."""
+    """Check whether the latest decisive review is APPROVED and, if required, newer than an escalation."""
     latest_state: str | None = None
     latest_ts: str | None = None
     for review in reviews:
@@ -515,6 +586,11 @@ def has_reviewer_approval_on_head(
         if latest_ts is None or submitted_at >= latest_ts:
             latest_state = state
             latest_ts = submitted_at
+    if submitted_after is not None:
+        escalation_time = parse_iso8601(submitted_after)
+        review_time = parse_iso8601(latest_ts)
+        if not escalation_time or not review_time or review_time <= escalation_time:
+            return False, None
     return (latest_state == "APPROVED", latest_ts)
 
 
@@ -1142,6 +1218,9 @@ def evaluate_sla(
     """Compute SLA flags for stalled PRs so no PR stalls silently."""
     alerts: list[dict[str, Any]] = []
 
+    if action in ("draft", "on_hold", "external_pr_hold", "external_pr_close", "waiting_mergeable"):
+        return alerts
+
     if action_required_runs:
         oldest = min(
             (parse_iso8601(r.get("created_at")) for r in action_required_runs),
@@ -1205,6 +1284,8 @@ def evaluate_pr(
     changed_files: list[str] | None = None,
     files_truncated: bool = False,
     trusted_fork_authors: set[str] | frozenset[str] = frozenset(),
+    author_aliases: dict[str, str] | None = None,
+    external_pr_policy: str = DEFAULT_EXTERNAL_PR_POLICY,
     branch_rules: list[dict[str, Any]] | None = None,
     classic_branch_protection: bool | None = None,
     base_behind_by: int | None = None,
@@ -1213,6 +1294,7 @@ def evaluate_pr(
 ) -> dict[str, Any]:
     """Evaluate a single open PR into a deterministic state, action, SLA, and fingerprint."""
     now = now or datetime.now(timezone.utc)
+    policy = normalize_external_pr_policy(external_pr_policy)
     action_required_runs = [
         r for r in (action_required_runs or []) if str(r.get("name") or "") != "Claude PR Review"
     ]
@@ -1231,6 +1313,10 @@ def evaluate_pr(
     merge_state_status = str(pr.get("mergeStateStatus") or "UNKNOWN")
     review_decision = pr.get("reviewDecision")
     author_association = str(pr.get("authorAssociation") or "")
+    author_alias, author_display, is_org_member = format_author_display(
+        author, author_association, author_aliases
+    )
+    trusted_lower = {a.lower() for a in trusted_fork_authors}
     labels = {str(n["name"]) for n in ((pr.get("labels") or {}).get("nodes") or []) if n.get("name")}
     labels_lower = {lbl.lower() for lbl in labels}
     held = sorted(HOLD_LABELS.intersection(labels_lower))
@@ -1243,7 +1329,10 @@ def evaluate_pr(
     reviews = (pr.get("reviews") or {}).get("nodes") or []
     marker = parse_review_marker(reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer)
     dash_approved, dash_approved_at = has_reviewer_approval_on_head(
-        reviews, head_sha=head_sha, reviewer=reviewer
+        reviews,
+        head_sha=head_sha,
+        reviewer=reviewer,
+        submitted_after=marker.submitted_at if marker and marker.verdict == "needs_dash" else None,
     )
     checks = summarize_checks(pr)
     bots = summarize_bot_reviews(pr, head_sha)
@@ -1251,6 +1340,8 @@ def evaluate_pr(
 
     head_pushed_at = parse_iso8601(checks.get("head_pushed_at")) or parse_iso8601(pr.get("updatedAt"))
     head_age_sec = (now - head_pushed_at).total_seconds() if head_pushed_at else BOT_REVIEW_WAIT_SECONDS
+    # Both bots must finish on this head, but an offline bot never blocks forever.
+    bots_settled = (bots["greptile_done"] and bots["codex_done"]) or head_age_sec >= BOT_REVIEW_WAIT_SECONDS
 
     fork_ci_safe: bool | None = None
     fork_ci_block_reasons: list[str] = []
@@ -1288,8 +1379,17 @@ def evaluate_pr(
 
     action: str
     needs_agent: bool
+    needs_external_action = False
     reason: str
     anchor_time: datetime | None = head_pushed_at
+
+    is_untrusted_external_fork = (
+        from_fork
+        and not is_org_member
+        and author.lower() not in trusted_lower
+        and marker is None
+        and not dash_approved
+    )
 
     if is_draft:
         action = "draft"
@@ -1299,6 +1399,18 @@ def evaluate_pr(
         action = "on_hold"
         needs_agent = False
         reason = f"held by label: {', '.join(held)}"
+    elif (
+        policy in ("hold", "close")
+        and is_untrusted_external_fork
+        and not external_policy_already_handled(policy, labels_lower)
+    ):
+        action = "external_pr_close" if policy == "close" else "external_pr_hold"
+        needs_agent = False
+        needs_external_action = True
+        reason = (
+            f"non-org external fork PR ({author}, association={author_association or 'NONE'}); "
+            f"internal-only repository policy={policy}"
+        )
     elif blocking_action_required:
         if fork_ci_safe:
             action = "needs_ci_approval"
@@ -1310,26 +1422,37 @@ def evaluate_pr(
             needs_agent = not already_escalated
             reason = "fork CI requires Dash approval: " + "; ".join(fork_ci_block_reasons)
     elif mergeable.upper() == "CONFLICTING":
+        # Authors resolve conflicts on their own; only the author SLA speaks up.
         action = "blocked_conflict"
-        needs_agent = marker is None or marker.verdict != "changes_requested"
-        reason = "PR has merge conflicts with base branch"
+        needs_agent = False
+        reason = "PR has merge conflicts with base branch; waiting for author"
         if marker and marker.submitted_at:
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
     elif marker is None:
-        # Read-only review & product classification are decoupled from pending CI so
-        # product decisions are never blocked by CI queue latency.
+        # The final review only starts after the author has cleared every CI failure
+        # and reviewer thread and the bots have finished. Until then stay silent and
+        # let the author SLA reminders handle stalls.
         if checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "CI failed: " + ", ".join(checks["failed_checks"])
-        elif not bots["any_bot_done"] and head_age_sec < BOT_REVIEW_WAIT_SECONDS:
+            needs_agent = False
+            reason = "CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
+        elif unresolved_threads > 0:
+            action = "waiting_author"
+            needs_agent = False
+            reason = f"{unresolved_threads} unresolved review thread(s); waiting for author"
+        elif not checks["all_required_green"]:
+            action = "waiting_ci"
+            needs_agent = False
+            pending = checks["pending_required"] + checks["pending_other"] + checks["missing_required"]
+            reason = "waiting for CI before final review: " + ", ".join(pending[:5])
+        elif not bots_settled:
             action = "waiting_bots"
             needs_agent = False
-            reason = "waiting briefly for Greptile/Codex initial review"
+            reason = "waiting for Greptile/Codex to finish reviewing the current head"
         else:
             action = "needs_review"
             needs_agent = True
-            reason = "no xdial-review marker on current head"
+            reason = "CI green, bot reviews finished and all threads resolved; ready for final review"
     elif marker.verdict == "changes_requested":
         action = "waiting_author"
         needs_agent = False
@@ -1343,8 +1466,8 @@ def evaluate_pr(
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
         elif checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "Dash approved, but CI failed: " + ", ".join(checks["failed_checks"])
+            needs_agent = False
+            reason = "Dash approved, but CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
             anchor_time = parse_iso8601(dash_approved_at) or parse_iso8601(marker.submitted_at) or anchor_time
         elif not checks["all_required_green"]:
             action = "waiting_ci"
@@ -1366,8 +1489,8 @@ def evaluate_pr(
             reason = f"base branch is {base_ref}; escalate to Dash instead of auto-merging"
         elif checks["failed_checks"]:
             action = "blocked_ci_failed"
-            needs_agent = True
-            reason = "CI failed: " + ", ".join(checks["failed_checks"])
+            needs_agent = False
+            reason = "CI failed; waiting for author: " + ", ".join(checks["failed_checks"])
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
         elif not checks["all_required_green"]:
             action = "waiting_ci"
@@ -1387,6 +1510,10 @@ def evaluate_pr(
             action = "ready_to_merge"
             needs_agent = True
             reason = "bug PR passed review and CI; needs APPROVE on head then fork-CodeQL merge"
+        elif mergeable.upper() == "UNKNOWN" and merge_check["blockers"] == ["mergeable=UNKNOWN"]:
+            action = "waiting_mergeable"
+            needs_agent = False
+            reason = "GitHub is still computing mergeability for current head"
         else:
             action = "blocked_merge_gate"
             needs_agent = True
@@ -1411,6 +1538,10 @@ def evaluate_pr(
     if sla_kinds:
         needs_agent = True
 
+    # Only include GitHub's mergeable/mergeStateStatus in the fingerprint when the
+    # action actually depends on mergeability, so pushes to main flipping
+    # MERGEABLE <-> UNKNOWN never churn waiting/needs_dash/SLA fingerprints.
+    include_merge_state = action in MERGEABILITY_SENSITIVE_ACTIONS
     fingerprint_payload = {
         "number": number,
         "head_sha": head_sha,
@@ -1428,8 +1559,8 @@ def evaluate_pr(
         ),
         "dash_approved": dash_approved,
         "unresolved_threads": unresolved_threads,
-        "mergeable": mergeable,
-        "merge_state_status": merge_state_status,
+        "mergeable": mergeable if include_merge_state else None,
+        "merge_state_status": merge_state_status if include_merge_state else None,
         "truncated_fields": truncated_fields,
         "action_required_run_ids": sorted(int(r["id"]) for r in blocking_action_required if "id" in r),
         "sla_kinds": sla_kinds,
@@ -1442,7 +1573,10 @@ def evaluate_pr(
         "number": number,
         "url": pr.get("url") or f"https://github.com/{DEFAULT_REPO}/pull/{number}",
         "author": author,
+        "author_alias": author_alias,
+        "author_display": author_display,
         "author_association": author_association,
+        "is_org_member": is_org_member,
         "base_ref": base_ref,
         "head_sha": head_sha,
         "additions": additions,
@@ -1480,7 +1614,9 @@ def evaluate_pr(
         "fork_ci_block_reasons": fork_ci_block_reasons,
         "merge_eligibility": merge_check,
         "action": action,
+        "base_needs_agent": base_needs_agent,
         "needs_agent": needs_agent,
+        "needs_external_action": needs_external_action,
         "retryable": retryable,
         "reason": reason,
         "sla_alerts": sla_alerts,
@@ -1741,6 +1877,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
     config = load_local_config(args.config)
     skip_authors = {a.lower() for a in config.get("skip_authors", list(DEFAULT_SKIP_AUTHORS))}
     trusted_fork_authors = set(config.get("trusted_fork_authors", []))
+    raw_aliases = config.get("author_aliases", {})
+    if not isinstance(raw_aliases, dict):
+        raise ValueError("config field 'author_aliases' must be a JSON object")
+    author_aliases = {str(k): str(v) for k, v in raw_aliases.items()}
+    external_pr_policy = normalize_external_pr_policy(config.get("external_pr_policy"))
     reviewer = str(config.get("reviewer") or args.reviewer)
 
     open_prs = fetch_open_prs(args.repo)
@@ -1792,6 +1933,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 changed_files=changed_files,
                 files_truncated=files_truncated,
                 trusted_fork_authors=trusted_fork_authors,
+                author_aliases=author_aliases,
+                external_pr_policy=external_pr_policy,
                 branch_rules=branch_rules,
                 classic_branch_protection=classic_protection,
                 base_behind_by=base_behind_by,
@@ -1806,6 +1949,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         "scanned_at": datetime.now(timezone.utc).isoformat(),
         "open_count": len(evaluated),
         "actionable_count": sum(1 for item in evaluated if item["needs_agent"]),
+        "external_action_count": sum(1 for item in evaluated if item.get("needs_external_action")),
         "prs": evaluated,
     }
     text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
@@ -1820,21 +1964,27 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ensure_labels(args: argparse.Namespace) -> int:
+def ensure_labels_exist(
+    repo: str,
+    target_names: set[str] | frozenset[str] | None = None,
+) -> list[str]:
     raw = run_gh(
         [
             "api",
             "--hostname",
             "github.com",
             "--paginate",
-            f"repos/{args.repo}/labels?per_page=100",
+            f"repos/{repo}/labels?per_page=100",
             "--jq",
             ".[].name",
         ]
     )
     existing = {line.strip().lower() for line in raw.splitlines() if line.strip()}
+    wanted_lower = {n.lower() for n in target_names} if target_names is not None else None
     created: list[str] = []
     for name, color, description in MANAGED_LABELS:
+        if wanted_lower is not None and name.lower() not in wanted_lower:
+            continue
         if name.lower() in existing:
             continue
         run_gh(
@@ -1844,7 +1994,7 @@ def cmd_ensure_labels(args: argparse.Namespace) -> int:
                 "github.com",
                 "-X",
                 "POST",
-                f"repos/{args.repo}/labels",
+                f"repos/{repo}/labels",
                 "-f",
                 f"name={name}",
                 "-f",
@@ -1854,7 +2004,376 @@ def cmd_ensure_labels(args: argparse.Namespace) -> int:
             ]
         )
         created.append(name)
+    return created
+
+
+def cmd_ensure_labels(args: argparse.Namespace) -> int:
+    created = ensure_labels_exist(args.repo)
     print(json.dumps({"ok": True, "created": created}, ensure_ascii=False))
+    return 0
+
+
+def canonical_review_labels(kind: str, verdict: str) -> set[str]:
+    if kind not in ("bug", "product"):
+        raise ValueError(f"unsupported kind: {kind}")
+    if verdict not in ("pass", "changes_requested", "needs_dash"):
+        raise ValueError(f"unsupported verdict: {verdict}")
+    labels = {f"review:{kind}"}
+    if verdict == "pass":
+        labels.add("review:approved")
+    elif verdict == "needs_dash":
+        labels.add("review:needs-dash")
+    elif verdict == "changes_requested":
+        labels.add("review:changes-requested")
+    return labels
+
+
+def build_review_body_with_marker(
+    raw_body: str,
+    *,
+    head_sha: str,
+    base_ref: str,
+    kind: str,
+    verdict: str,
+) -> str:
+    """Normalize review body and append a verified single-line xdial-review marker."""
+    cleaned = raw_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        raise ValueError("review body must not be empty")
+    if "\n" not in cleaned and "\\n" in cleaned:
+        raise ValueError(
+            "review body contains literal '\\n' with no real newlines; pass real newlines or use --body-file"
+        )
+    lines = cleaned.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and (
+        MARKER_RE.match(lines[-1].strip())
+        or lines[-1].strip().startswith("<!-- xdial-review ")
+    ):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+    if not lines:
+        raise ValueError("review body must include human-readable review text before the marker")
+    marker_line = f"<!-- xdial-review head={head_sha.lower()} base={base_ref} kind={kind} verdict={verdict} -->"
+    if not MARKER_RE.match(marker_line):
+        raise ValueError(f"assembled marker failed validation: {marker_line}")
+    return "\n".join(lines) + "\n\n" + marker_line
+
+
+def sync_pr_labels(
+    repo: str,
+    pr_number: int,
+    *,
+    current_labels: set[str],
+    add_labels: set[str],
+    remove_labels: set[str],
+    dry_run: bool = False,
+) -> dict[str, list[str]]:
+    current_lower = {lbl.lower(): lbl for lbl in current_labels}
+    to_add = sorted(lbl for lbl in add_labels if lbl.lower() not in current_lower)
+    to_remove = sorted(
+        current_lower[lbl.lower()]
+        for lbl in remove_labels
+        if lbl.lower() in current_lower and lbl.lower() not in {a.lower() for a in add_labels}
+    )
+    if not dry_run:
+        if to_add:
+            ensure_labels_exist(repo, set(to_add))
+            run_gh(
+                [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-X",
+                    "POST",
+                    f"repos/{repo}/issues/{pr_number}/labels",
+                    "--input",
+                    "-",
+                ],
+                stdin_text=json.dumps({"labels": to_add}, ensure_ascii=False),
+            )
+        for lbl in to_remove:
+            run_gh(
+                [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-X",
+                    "DELETE",
+                    f"repos/{repo}/issues/{pr_number}/labels/{quote(lbl, safe='')}",
+                ]
+            )
+    return {"added": to_add, "removed": to_remove}
+
+
+def cmd_post_review(args: argparse.Namespace) -> int:
+    event = str(args.event).upper()
+    kind = str(args.kind).lower()
+    verdict = str(args.verdict).lower()
+
+    if event == "APPROVE" and verdict != "pass":
+        raise CommandError(f"event=APPROVE requires verdict=pass, got {verdict}")
+    if event == "REQUEST_CHANGES" and verdict != "changes_requested":
+        raise CommandError(f"event=REQUEST_CHANGES requires verdict=changes_requested, got {verdict}")
+    if event == "COMMENT" and verdict == "pass":
+        raise CommandError("event=COMMENT cannot use verdict=pass; use event=APPROVE instead")
+    if kind == "product" and (verdict == "pass" or event == "APPROVE") and not args.dash_confirmed:
+        raise CommandError(
+            "refusing to approve/pass a product PR without explicit --dash-confirmed flag"
+        )
+
+    if args.body_file:
+        raw_body = (
+            sys.stdin.read()
+            if args.body_file == "-"
+            else Path(args.body_file).read_text(encoding="utf-8")
+        )
+    else:
+        raw_body = str(args.body or "")
+
+    pr = fetch_single_pr(args.repo, args.pr_number)
+    live_sha = str(pr.get("headRefOid") or "").lower()
+    if live_sha != args.head_sha.lower():
+        raise CommandError(
+            f"head SHA mismatch for PR #{args.pr_number}: expected {args.head_sha}, live is {live_sha}"
+        )
+    if str(pr.get("state") or "").upper() != "OPEN":
+        raise CommandError(f"PR #{args.pr_number} is not OPEN; refusing to post review")
+
+    base_ref = str(pr.get("baseRefName") or "")
+    if not base_ref:
+        raise CommandError(f"PR #{args.pr_number} missing baseRefName")
+
+    final_body = build_review_body_with_marker(
+        raw_body,
+        head_sha=live_sha,
+        base_ref=base_ref,
+        kind=kind,
+        verdict=verdict,
+    )
+
+    review_id: int | None = None
+    html_url: str | None = None
+    already_submitted = False
+    if not args.dry_run:
+        expected_state = {
+            "APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMENT": "COMMENTED",
+        }[event]
+        latest_review = next(
+            (
+                review for review in reversed((pr.get("reviews") or {}).get("nodes") or [])
+                if review.get("viewerDidAuthor") and review.get("submittedAt")
+            ),
+            {},
+        )
+        if (
+            latest_review.get("state") == expected_state
+            and (latest_review.get("commit") or {}).get("oid") == live_sha
+            and str(latest_review.get("body") or "").replace("\r\n", "\n").strip() == final_body
+        ):
+            already_submitted = True
+            if latest_review.get("fullDatabaseId") is not None:
+                review_id = int(latest_review["fullDatabaseId"])
+            html_url = latest_review.get("url")
+
+    if not args.dry_run and not already_submitted:
+        payload = {
+            "commit_id": live_sha,
+            "event": event,
+            "body": final_body,
+        }
+        raw_resp = run_gh(
+            [
+                "api",
+                "--hostname",
+                "github.com",
+                "-X",
+                "POST",
+                f"repos/{args.repo}/pulls/{args.pr_number}/reviews",
+                "--input",
+                "-",
+            ],
+            stdin_text=json.dumps(payload, ensure_ascii=False),
+        )
+        parsed = json.loads(raw_resp) if raw_resp.strip() else {}
+        review_id = parsed.get("id")
+        html_url = parsed.get("html_url")
+
+    labels_result: dict[str, list[str]] | None = None
+    if args.sync_labels:
+        current_labels = {
+            str(n["name"]) for n in ((pr.get("labels") or {}).get("nodes") or []) if n.get("name")
+        }
+        desired = canonical_review_labels(kind, verdict)
+        labels_result = sync_pr_labels(
+            args.repo,
+            args.pr_number,
+            current_labels=current_labels,
+            add_labels=desired,
+            remove_labels=MANAGED_REVIEW_LABEL_NAMES - desired,
+            dry_run=args.dry_run,
+        )
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "pr": args.pr_number,
+                "head_sha": live_sha,
+                "base_ref": base_ref,
+                "event": event,
+                "kind": kind,
+                "verdict": verdict,
+                "review_id": review_id,
+                "html_url": html_url,
+                "labels": labels_result,
+                "dry_run": args.dry_run,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def build_external_pr_notice(mode: str) -> str:
+    action_zh = (
+        "此 PR 将按仓库政策关闭，不会由审核流程放行 CI。"
+        if mode == "close"
+        else "已为此 PR 挂上 `review:external` 与 `on-hold` 标签，暂不触发 CI 或自动审核。"
+    )
+    return (
+        "感谢关注 XDial。本仓库是心动公司完全内部使用的工具，仅限公司内部研发与使用，"
+        "不对外提供支持，也不接受外部功能 PR；如有定制或二次开发需求，欢迎按 MIT 协议自行 fork 维护。\n\n"
+        "如果您是公司内部同事，请使用已加入 `xindong` 组织的公司 GitHub 账号重新提交"
+        "（推荐直接在本仓库开分支），或联系维护者将账号加入信任名单。\n\n"
+        f"{action_zh}\n\n"
+        "Thanks for your interest in XDial. This repository is maintained strictly for internal use at XD "
+        "and does not accept external PRs. You are welcome to maintain your own modifications in a fork "
+        "under the MIT License.\n\n"
+        f"{EXTERNAL_NOTICE_MARKER}"
+    )
+
+
+def cmd_handle_external(args: argparse.Namespace) -> int:
+    config = load_local_config(args.config)
+    trusted_fork_authors = {a.lower() for a in config.get("trusted_fork_authors", [])}
+    reviewer = str(config.get("reviewer") or args.reviewer)
+    mode = normalize_external_pr_policy(args.mode or config.get("external_pr_policy"))
+    if mode == "review":
+        raise CommandError("external_pr_policy=review does not perform automatic external PR handling")
+
+    pr = fetch_single_pr(args.repo, args.pr_number)
+    live_sha = str(pr.get("headRefOid") or "").lower()
+    if live_sha != args.head_sha.lower():
+        raise CommandError(
+            f"head SHA mismatch for PR #{args.pr_number}: expected {args.head_sha}, live is {live_sha}"
+        )
+    if str(pr.get("state") or "").upper() != "OPEN" or pr.get("isDraft"):
+        raise CommandError(f"PR #{args.pr_number} is closed or draft; refusing external PR action")
+
+    from_fork = bool(pr.get("isCrossRepository"))
+    author = ((pr.get("author") or {}).get("login") or "").strip()
+    assoc = str(pr.get("authorAssociation") or "").upper()
+    if not from_fork or assoc in INTERNAL_ASSOCIATIONS or author.lower() in trusted_fork_authors:
+        raise CommandError(
+            f"PR #{args.pr_number} by {author} (fork={from_fork}, association={assoc}) is internal/trusted; refusing"
+        )
+
+    base_ref = str(pr.get("baseRefName") or "")
+    reviews = (pr.get("reviews") or {}).get("nodes") or []
+    marker = parse_review_marker(reviews, head_sha=live_sha, base_ref=base_ref, reviewer=reviewer)
+    dash_approved, _ = has_reviewer_approval_on_head(reviews, head_sha=live_sha, reviewer=reviewer)
+    if marker is not None or dash_approved:
+        raise CommandError(f"PR #{args.pr_number} already has reviewer activity on current head; refusing")
+
+    current_labels = {
+        str(n["name"]) for n in ((pr.get("labels") or {}).get("nodes") or []) if n.get("name")
+    }
+    labels_lower = {lbl.lower() for lbl in current_labels}
+    if external_policy_already_handled(mode, labels_lower):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "pr": args.pr_number,
+                    "head_sha": live_sha,
+                    "mode": mode,
+                    "skipped": True,
+                    "reason": "already labeled external or on-hold",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    existing_comments = (pr.get("comments") or {}).get("nodes") or []
+    already_commented = any(
+        EXTERNAL_NOTICE_MARKER in str(c.get("body") or "")
+        for c in existing_comments
+    )
+    commented = False
+    if not already_commented:
+        if not args.dry_run:
+            run_gh(
+                [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-X",
+                    "POST",
+                    f"repos/{args.repo}/issues/{args.pr_number}/comments",
+                    "--input",
+                    "-",
+                ],
+                stdin_text=json.dumps({"body": build_external_pr_notice(mode)}, ensure_ascii=False),
+            )
+        commented = True
+
+    add_labels = {"review:external", "on-hold"} if mode == "hold" else {"review:external"}
+    labels_result = sync_pr_labels(
+        args.repo,
+        args.pr_number,
+        current_labels=current_labels,
+        add_labels=add_labels,
+        remove_labels=set(),
+        dry_run=args.dry_run,
+    )
+
+    closed = False
+    if mode == "close":
+        if not args.dry_run:
+            run_gh(
+                [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-X",
+                    "PATCH",
+                    f"repos/{args.repo}/pulls/{args.pr_number}",
+                    "--input",
+                    "-",
+                ],
+                stdin_text=json.dumps({"state": "closed"}, ensure_ascii=False),
+            )
+        closed = True
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "pr": args.pr_number,
+                "head_sha": live_sha,
+                "mode": mode,
+                "commented": commented,
+                "labels": labels_result,
+                "closed": closed,
+                "dry_run": args.dry_run,
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -2030,6 +2549,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("head_sha")
     p_merge.add_argument("--dry-run", action="store_true")
     p_merge.set_defaults(func=cmd_merge)
+
+    p_review = sub.add_parser(
+        "post-review",
+        help="Submit a commit-bound review with validated xdial-review marker and optional label sync",
+    )
+    p_review.add_argument("pr_number", type=int)
+    p_review.add_argument("head_sha")
+    p_review.add_argument("--event", required=True, choices=["APPROVE", "REQUEST_CHANGES", "COMMENT"])
+    p_review.add_argument("--kind", required=True, choices=["bug", "product"])
+    p_review.add_argument("--verdict", required=True, choices=["pass", "changes_requested", "needs_dash"])
+    body_group = p_review.add_mutually_exclusive_group(required=True)
+    body_group.add_argument("--body", default=None, help="Review body text (real newlines)")
+    body_group.add_argument("--body-file", default=None, help="UTF-8 file containing review body, or '-' for stdin")
+    p_review.add_argument(
+        "--dash-confirmed",
+        action="store_true",
+        help="Required when approving/passing a product PR after explicit Dash confirmation",
+    )
+    p_review.add_argument(
+        "--sync-labels",
+        action="store_true",
+        help="Synchronize managed review:* labels to match (kind, verdict)",
+    )
+    p_review.add_argument("--dry-run", action="store_true")
+    p_review.set_defaults(func=cmd_post_review)
+
+    p_ext = sub.add_parser(
+        "handle-external",
+        help="Apply internal-only policy (hold or close with polite notice) to a non-org external fork PR",
+    )
+    p_ext.add_argument("pr_number", type=int)
+    p_ext.add_argument("head_sha")
+    p_ext.add_argument("--mode", default=None, choices=["hold", "close"])
+    p_ext.add_argument("--dry-run", action="store_true")
+    p_ext.set_defaults(func=cmd_handle_external)
 
     return parser
 

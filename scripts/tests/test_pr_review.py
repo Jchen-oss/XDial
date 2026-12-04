@@ -703,16 +703,54 @@ class StateMachineAndMergeGateTests(TestCase):
         self.assertFalse(summary["all_required_green"])
         self.assertTrue(any("CodeQL - Code Quality/Analyze (go)" in f for f in summary["failed_checks"]))
 
-    def test_read_only_review_and_product_needs_dash_are_not_blocked_by_pending_ci(self):
-        # 1. Unreviewed PR with pending CI -> still dispatches needs_review once bot wait passes
-        pr_unreviewed = _make_pr(
-            number=65,
-            checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z"),
-            pushed_at="2026-12-01T11:40:00Z",
+    def test_final_review_waits_silently_until_author_clears_ci_threads_conflicts_and_bots(self):
+        t_70m_ago = (NOW - timedelta(minutes=70)).isoformat().replace("+00:00", "Z")
+        t_20m_ago = (NOW - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        greptile_done = {"author": {"login": "greptile-apps[bot]"}, "body": f"Reviewed {SHA_A}"}
+        codex_done = {
+            "author": {"login": "chatgpt-codex-connector[bot]"},
+            "body": f'{{"commit_sha":"{SHA_A}","status":"completed"}}',
+        }
+
+        cases = [
+            ("failed CI", dict(checks=_all_ci_checks(fail_job="Go (lint + vet + test)")), "blocked_ci_failed"),
+            ("unresolved threads", dict(unresolved_threads=2), "waiting_author"),
+            (
+                "pending CI",
+                dict(checks=_all_ci_checks(pending_job="Go (lint + vet + test)", started_at="2026-12-01T11:55:00Z")),
+                "waiting_ci",
+            ),
+            ("conflict", dict(mergeable="CONFLICTING"), "blocked_conflict"),
+            ("bots still running", dict(pushed_at=t_20m_ago, comments=[greptile_done]), "waiting_bots"),
+        ]
+        for label, kwargs, expected in cases:
+            with self.subTest(label):
+                ev = scan.evaluate_pr(_make_pr(**kwargs), now=NOW)
+                self.assertEqual(ev["action"], expected)
+                self.assertFalse(ev["needs_agent"])
+                self.assertEqual(ev["sla_alerts"], [])
+
+        # Everything cleared and both bots done on a fresh head -> final review dispatched.
+        ev_ready = scan.evaluate_pr(
+            _make_pr(pushed_at=t_20m_ago, comments=[greptile_done, codex_done]), now=NOW
         )
-        ev_unreviewed = scan.evaluate_pr(pr_unreviewed, now=NOW)
-        self.assertEqual(ev_unreviewed["action"], "needs_review")
-        self.assertTrue(ev_unreviewed["needs_agent"])
+        self.assertEqual(ev_ready["action"], "needs_review")
+        self.assertTrue(ev_ready["needs_agent"])
+
+        # An offline bot never blocks forever: after 60 minutes the final review proceeds.
+        ev_bot_timeout = scan.evaluate_pr(_make_pr(pushed_at=t_70m_ago, comments=[greptile_done]), now=NOW)
+        self.assertEqual(ev_bot_timeout["action"], "needs_review")
+
+        # Waiting on the author past 7 days triggers the one-off reminder.
+        t_8d_ago = (NOW - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+        ev_stale = scan.evaluate_pr(
+            _make_pr(pushed_at=t_8d_ago, checks=_all_ci_checks(fail_job="Go (lint + vet + test)")), now=NOW
+        )
+        self.assertEqual([a["kind"] for a in ev_stale["sla_alerts"]], ["author_sla_7d"])
+        self.assertTrue(ev_stale["needs_agent"])
+        self.assertFalse(ev_stale["retryable"])
+
+    def test_product_needs_dash_and_approval_wait_for_ci(self):
 
         # 2. Product PR waiting on Dash while CI is still running stays in needs_dash (with 48h SLA)
         t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
@@ -800,6 +838,31 @@ class StateMachineAndMergeGateTests(TestCase):
         ev_approved = scan.evaluate_pr(pr_approved, now=NOW)
         self.assertEqual(ev_approved["action"], "needs_post_approval_finalize")
         self.assertTrue(ev_approved["needs_agent"])
+
+    def test_final_review_requires_new_approval_after_needs_dash(self):
+        cases = (
+            ("2026-12-01T11:20:00Z", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:30:00Z", "2026-12-01T11:30:00Z", False),
+            ("", "2026-12-01T11:30:00Z", False),
+            ("2026-12-01T11:45:00Z", "", False),
+            ("2026-12-01T11:45:00Z", "2026-12-01T11:30:00Z", True),
+        )
+        for kind in ("bug", "product"):
+            marker = f"<!-- xdial-review head={SHA_A} base=main kind={kind} verdict=needs_dash -->"
+            for approved_at, escalated_at, authorized in cases:
+                with self.subTest(kind=kind, approved_at=approved_at, escalated_at=escalated_at):
+                    result = scan.evaluate_pr(
+                        _make_pr(reviews=[
+                            _review(state="APPROVED", submitted_at=approved_at),
+                            _review(state="COMMENTED", body=marker, submitted_at=escalated_at),
+                        ]),
+                        now=NOW,
+                    )
+                    self.assertEqual(result["dash_approved_on_head"], authorized)
+                    expected_action = "needs_post_approval_finalize" if authorized else "needs_dash"
+                    self.assertEqual(result["action"], expected_action)
+                    self.assertEqual(result["needs_agent"], authorized)
+                    self.assertFalse(result["merge_eligibility"]["eligible"])
 
     def test_hold_label_and_unresolved_threads_and_non_main_base_block_merge(self):
         marker = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
@@ -937,7 +1000,7 @@ class WatchDispatcherTests(TestCase):
         self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
 
     def test_waiting_state_clears_fingerprint_and_resuming_redispatches_same_session(self):
-        client, writer = _make_mock_client(2)
+        client, writer = _make_mock_client(3)
         item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
         item_hold = scan.evaluate_pr(_make_pr(number=72, labels=["on-hold"]), now=NOW)
 
@@ -964,9 +1027,43 @@ class WatchDispatcherTests(TestCase):
             )
             self.assertEqual(r3["dispatched"], [72])
 
+            held_again = watch.process_report(
+                db, client, {"scanned_at": (NOW + timedelta(minutes=7)).isoformat(), "prs": [item_hold]}, ROOT,
+            )
+            self.assertEqual(held_again["dispatched"], [])
+            resumed_again = watch.process_report(
+                db, client, {"scanned_at": (NOW + timedelta(minutes=8)).isoformat(), "prs": [item_review]}, ROOT,
+            )
+            self.assertEqual(resumed_again["dispatched"], [72])
+
         sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[1]["params"]["target_session_id"], "sess-72")
+        self.assertEqual(len(sent), 3)
+        self.assertEqual([frame["params"]["target_session_id"] for frame in sent[1:]], ["sess-72", "sess-72"])
+        self.assertNotEqual(sent[1]["params"]["idempotency_key"], sent[2]["params"]["idempotency_key"])
+
+    def test_delivery_retry_uses_same_key_even_when_scan_time_changes(self):
+        client = mock.Mock(spec=cindy_script.DuplexClient)
+        client.sessions_dispatch.side_effect = [
+            {"target_session_id": "sess-72"},
+            cindy_script.RpcError("TRANSPORT_CLOSED", "lost receipt"),
+            {"target_session_id": "sess-72"},
+        ]
+        item_review = scan.evaluate_pr(_make_pr(number=72), now=NOW)
+        item_hold = scan.evaluate_pr(_make_pr(number=72, labels=["on-hold"]), now=NOW)
+
+        with sqlite3.connect(":memory:") as db:
+            def process(item: dict, minutes: int) -> dict:
+                report = {"scanned_at": (NOW + timedelta(minutes=minutes)).isoformat(), "prs": [item]}
+                return watch.process_report(db, client, report, ROOT)
+
+            self.assertEqual(process(item_review, 0)["dispatched"], [72])
+            self.assertEqual(process(item_hold, 2)["dispatched"], [])
+            with self.assertRaisesRegex(cindy_script.RpcError, "lost receipt"):
+                process(item_review, 5)
+            self.assertEqual(process(item_review, 7)["dispatched"], [72])
+
+        failed_delivery, retried_delivery = client.sessions_dispatch.call_args_list[1:]
+        self.assertEqual(failed_delivery.kwargs["idempotency_key"], retried_delivery.kwargs["idempotency_key"])
 
     def test_failed_retryable_dispatch_retries_with_cooldown_and_escalates_once(self):
         client, writer = _make_mock_client(4)
@@ -1139,6 +1236,9 @@ class WatchDispatcherTests(TestCase):
         self.assertIn("4 段式决策简报", prompt)
         self.assertIn("公开仓卫生", prompt)
         self.assertIn("验证盲区", prompt)
+        self.assertIn("最终审核", prompt)
+        self.assertIn("不要直接退回作者", prompt)
+        self.assertNotIn("即使 CI 尚未跑完", prompt)
 
 
 class CommitBoundSecurityTests(TestCase):
@@ -1228,6 +1328,456 @@ class CommitBoundSecurityTests(TestCase):
                 scan.cmd_approve_fork_ci(args)
         self.assertIn("head changed during validation", str(ctx.exception))
         mock_runs.assert_not_called()
+
+
+class UpgradedWorkflowContractTests(TestCase):
+    def test_author_display_resolves_local_aliases_and_org_membership(self):
+        pr_member = _make_pr(author="AliceDev", author_association="MEMBER")
+        ev_aliased = scan.evaluate_pr(
+            pr_member,
+            author_aliases={"alicedev": "爱丽丝"},
+            now=NOW,
+        )
+        self.assertEqual(ev_aliased["author_alias"], "爱丽丝")
+        self.assertEqual(ev_aliased["author_display"], "爱丽丝 (@AliceDev, MEMBER)")
+        self.assertTrue(ev_aliased["is_org_member"])
+
+        ev_unaliased = scan.evaluate_pr(pr_member, now=NOW)
+        self.assertIsNone(ev_unaliased["author_alias"])
+        self.assertIn("组织成员 MEMBER", ev_unaliased["author_display"])
+
+        pr_ext = _make_pr(author="stranger", author_association="NONE")
+        ev_ext = scan.evaluate_pr(pr_ext, external_pr_policy="review", now=NOW)
+        self.assertFalse(ev_ext["is_org_member"])
+        self.assertIn("外部账号 NONE", ev_ext["author_display"])
+
+    def test_non_org_external_fork_policy_hold_close_and_opt_in_resume(self):
+        pr_ext = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+        )
+
+        # Default hold policy -> zero-token external action, no LLM dispatch
+        ev_hold = scan.evaluate_pr(pr_ext, now=NOW)
+        self.assertEqual(ev_hold["action"], "external_pr_hold")
+        self.assertFalse(ev_hold["needs_agent"])
+        self.assertTrue(ev_hold["needs_external_action"])
+
+        # Close policy -> zero-token external close
+        ev_close = scan.evaluate_pr(pr_ext, external_pr_policy="close", now=NOW)
+        self.assertEqual(ev_close["action"], "external_pr_close")
+        self.assertFalse(ev_close["needs_agent"])
+        self.assertTrue(ev_close["needs_external_action"])
+
+        # Trusted fork author bypasses external hold
+        ev_trusted = scan.evaluate_pr(pr_ext, trusted_fork_authors={"outsider"}, now=NOW)
+        self.assertEqual(ev_trusted["action"], "needs_review")
+        self.assertTrue(ev_trusted["needs_agent"])
+        self.assertFalse(ev_trusted["needs_external_action"])
+
+        # Once hold has been applied (review:external + on-hold), PR stays silently on_hold
+        # even when stale action_required fork CI runs exist (>30m old).
+        t_2h_ago = (NOW - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        stale_action_req = [{"id": 777, "name": "CI", "created_at": t_2h_ago}]
+        pr_ext_no_checks = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            checks=[],
+        )
+        ev_hold_with_stale_ci = scan.evaluate_pr(
+            pr_ext_no_checks,
+            action_required_runs=stale_action_req,
+            now=NOW,
+        )
+        self.assertEqual(ev_hold_with_stale_ci["action"], "external_pr_hold")
+        self.assertEqual(ev_hold_with_stale_ci["sla_alerts"], [])
+        self.assertFalse(ev_hold_with_stale_ci["needs_agent"])
+
+        pr_held = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            labels=["review:external", "on-hold"],
+            checks=[],
+        )
+        ev_held = scan.evaluate_pr(
+            pr_held,
+            action_required_runs=stale_action_req,
+            now=NOW,
+        )
+        self.assertEqual(ev_held["action"], "on_hold")
+        self.assertEqual(ev_held["sla_alerts"], [])
+        self.assertFalse(ev_held["needs_agent"])
+        self.assertFalse(ev_held["needs_external_action"])
+
+        # If Dash manually removes on-hold while review:external stays, it enters normal review
+        pr_resumed = _make_pr(
+            number=90,
+            author="outsider",
+            author_association="FIRST_TIME_CONTRIBUTOR",
+            from_fork=True,
+            labels=["review:external"],
+        )
+        ev_resumed = scan.evaluate_pr(pr_resumed, now=NOW)
+        self.assertEqual(ev_resumed["action"], "needs_review")
+        self.assertTrue(ev_resumed["needs_agent"])
+
+    def test_watch_handles_external_pr_at_zero_tokens_without_session_dispatch(self):
+        client, writer = _make_mock_client(0)
+        ext_item = scan.evaluate_pr(
+            _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True),
+            external_pr_policy="hold",
+            now=NOW,
+        )
+        handled_calls: list[tuple[int, str, str]] = []
+
+        def fake_ext(ops_dir: Path, number: int, head_sha: str, mode: str) -> dict:
+            handled_calls.append((number, head_sha, mode))
+            return {"ok": True}
+
+        with sqlite3.connect(":memory:") as db:
+            res = watch.process_report(
+                db,
+                client,
+                {"scanned_at": NOW.isoformat(), "prs": [ext_item]},
+                ROOT,
+                external_handler=fake_ext,
+            )
+        self.assertEqual(res["external_handled"], [90])
+        self.assertEqual(res["dispatched"], [])
+        self.assertEqual(handled_calls, [(90, SHA_A, "hold")])
+        self.assertEqual(writer.getvalue().strip(), "")
+
+    def test_mergeable_unknown_churn_does_not_retrigger_needs_dash_sla_or_false_block(self):
+        t_49h_ago = (NOW - timedelta(hours=49)).isoformat().replace("+00:00", "Z")
+        marker_dash = f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->"
+
+        ev_unknown = scan.evaluate_pr(
+            _make_pr(
+                number=83,
+                mergeable="UNKNOWN",
+                merge_state_status="UNKNOWN",
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=t_49h_ago)],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW,
+        )
+        ev_mergeable = scan.evaluate_pr(
+            _make_pr(
+                number=83,
+                mergeable="MERGEABLE",
+                merge_state_status="BLOCKED",
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=t_49h_ago)],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW + timedelta(minutes=5),
+        )
+        self.assertEqual(ev_unknown["fingerprint"], ev_mergeable["fingerprint"])
+        self.assertFalse(ev_unknown["base_needs_agent"])
+
+        # Sibling PR also waiting on Dash is surfaced in lightweight SLA prompt
+        sibling = scan.evaluate_pr(
+            _make_pr(
+                number=92,
+                reviews=[_review(state="COMMENTED", body=marker_dash, submitted_at=NOW.isoformat().replace("+00:00", "Z"))],
+            ),
+            author_aliases={"colleague": "小明"},
+            now=NOW,
+        )
+
+        client, writer = _make_mock_client(1, session_id="sess-83")
+        with sqlite3.connect(":memory:") as db:
+            r1 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": NOW.isoformat(), "prs": [ev_unknown, sibling]},
+                ROOT,
+            )
+            self.assertEqual(r1["dispatched"], [83])
+            self.assertEqual(r1["sla_reminded"], [83])
+
+            # 5 minutes later, mergeable flips + even if fingerprint were forced different,
+            # sent_sla_alerts still prevents any second 48h reminder for the same head_sha.
+            mutated = dict(ev_mergeable, fingerprint="forced-diff-fp")
+            r2 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=5)).isoformat(), "prs": [mutated, sibling]},
+                ROOT,
+            )
+            self.assertEqual(r2["dispatched"], [])
+            self.assertEqual(r2["sla_reminded"], [])
+
+            # Closing PR #83 cleans up both pr_sessions and sent_sla_alerts
+            r3 = watch.process_report(
+                db,
+                client,
+                {"scanned_at": (NOW + timedelta(minutes=10)).isoformat(), "prs": [sibling]},
+                ROOT,
+            )
+            self.assertEqual(r3["cleaned_closed"], [83])
+            remaining_sla = db.execute("SELECT * FROM sent_sla_alerts WHERE number = 83").fetchall()
+            self.assertEqual(remaining_sla, [])
+
+        sent = [json.loads(line) for line in writer.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(sent), 1)
+        msg = sent[0]["params"]["message"]
+        self.assertIn("一次性 SLA 提醒", msg)
+        self.assertIn("小明 (@colleague, MEMBER)", msg)
+        self.assertIn("不要调用 `schedule_notify_current_run`", msg)
+        self.assertIn('"number": 92', msg)
+        self.assertNotIn("idempotency_key", sent[0]["params"])
+
+        # Transient mergeable=UNKNOWN on an otherwise ready bug PR waits quietly instead of blocked_merge_gate
+        marker_pass = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        ev_wait_mergeable = scan.evaluate_pr(
+            _make_pr(
+                mergeable="UNKNOWN",
+                merge_state_status="UNKNOWN",
+                reviews=[_review(state="APPROVED", body=marker_pass)],
+            ),
+            now=NOW,
+        )
+        self.assertEqual(ev_wait_mergeable["action"], "waiting_mergeable")
+        self.assertFalse(ev_wait_mergeable["needs_agent"])
+
+    def test_normal_dispatch_includes_unsent_sla_instructions_only_once(self):
+        item = dict(
+            scan.evaluate_pr(_make_pr(number=83), now=NOW),
+            action="blocked_ci_failed",
+            needs_agent=True,
+            base_needs_agent=True,
+            sla_alerts=[{"kind": "author_sla_14d", "age_hours": 360}],
+        )
+        client, writer = _make_mock_client(2, session_id="sess-83")
+        with sqlite3.connect(":memory:") as db:
+            first = watch.process_report(db, client, {"prs": [item]}, ROOT)
+            self.assertEqual(first["dispatched"], [83])
+            self.assertEqual(watch._get_sent_sla_kinds(db, 83, SHA_A), {"author_sla_14d"})
+
+            changed_item = dict(item, fingerprint="changed-action-fingerprint")
+            second = watch.process_report(db, client, {"prs": [changed_item]}, ROOT)
+            self.assertEqual(second["dispatched"], [83])
+
+        first_message, second_message = [
+            json.loads(line)["params"]["message"] for line in writer.getvalue().splitlines()
+        ]
+        self.assertIn("blocked_ci_failed", first_message)
+        self.assertIn("请 Dash 决定继续等待还是关闭", first_message)
+        self.assertNotIn("author_sla_14d", second_message)
+
+    def test_post_review_validates_newlines_markers_product_guard_and_syncs_labels(self):
+        # Reject double-escaped literal \n with no real newlines
+        with self.assertRaises(ValueError):
+            scan.build_review_body_with_marker(
+                "line1\\nline2",
+                head_sha=SHA_A,
+                base_ref="main",
+                kind="product",
+                verdict="needs_dash",
+            )
+
+        # Strips duplicate trailing marker and appends exact verified marker
+        assembled = scan.build_review_body_with_marker(
+            f"初审完成。\n\n<!-- xdial-review head={SHA_B} base=main kind=bug verdict=pass -->\n",
+            head_sha=SHA_A,
+            base_ref="main",
+            kind="product",
+            verdict="needs_dash",
+        )
+        lines = [line for line in assembled.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            lines[-1],
+            f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=needs_dash -->",
+        )
+
+        # Product APPROVE without --dash-confirmed is rejected before touching GitHub
+        args_unconfirmed = argparse.Namespace(
+            repo="xindong/XDial",
+            pr_number=83,
+            head_sha=SHA_A,
+            event="APPROVE",
+            kind="product",
+            verdict="pass",
+            body="批准合入",
+            body_file=None,
+            dash_confirmed=False,
+            sync_labels=True,
+            dry_run=False,
+        )
+        with self.assertRaises(scan.CommandError) as ctx:
+            scan.cmd_post_review(args_unconfirmed)
+        self.assertIn("--dash-confirmed", str(ctx.exception))
+
+        # Product APPROVE with --dash-confirmed posts JSON via stdin and syncs review:* labels only
+        gh_calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_gh(cmd: list[str], timeout: int = 90, *, stdin_text: str | None = None) -> str:
+            gh_calls.append((cmd, stdin_text))
+            if "pulls/83/reviews" in " ".join(cmd):
+                return json.dumps({"id": 999, "html_url": "https://github.com/xindong/XDial/pull/83#r999"})
+            if "repos/xindong/XDial/labels?per_page=100" in " ".join(cmd):
+                return "review:product\nreview:approved\nreview:needs-dash\non-hold\n"
+            return "{}"
+
+        pr_live = _make_pr(number=83, head_sha=SHA_A, labels=["review:product", "review:needs-dash", "custom"])
+        args_confirmed = argparse.Namespace(
+            repo="xindong/XDial",
+            pr_number=83,
+            head_sha=SHA_A,
+            event="APPROVE",
+            kind="product",
+            verdict="pass",
+            body="Dash 已确认批准。\n\n认可点：边界清晰。",
+            body_file=None,
+            dash_confirmed=True,
+            sync_labels=True,
+            dry_run=False,
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "run_gh", side_effect=fake_run_gh),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            rc = scan.cmd_post_review(args_confirmed)
+        self.assertEqual(rc, 0)
+        receipt = json.loads(stdout_buf.getvalue())
+        self.assertEqual(receipt["labels"], {"added": ["review:approved"], "removed": ["review:needs-dash"]})
+        review_payload = json.loads(gh_calls[0][1])
+        self.assertEqual(review_payload["commit_id"], SHA_A)
+        self.assertEqual(review_payload["event"], "APPROVE")
+        self.assertTrue(
+            review_payload["body"].endswith(
+                f"<!-- xdial-review head={SHA_A} base=main kind=product verdict=pass -->"
+            )
+        )
+
+    def test_post_review_retries_label_sync_without_reposting_review(self):
+        args = argparse.Namespace(
+            repo="xindong/XDial", pr_number=83, head_sha=SHA_A, event="COMMENT",
+            kind="product", verdict="needs_dash", body="请 Dash 确认。", body_file=None,
+            dash_confirmed=False, sync_labels=True, dry_run=False,
+        )
+        pr_live = _make_pr(number=83, head_sha=SHA_A)
+        reviews = pr_live["reviews"]["nodes"]
+        labels_result = {"added": ["review:product", "review:needs-dash"], "removed": []}
+
+        def publish_review(cmd, *, stdin_text):
+            payload = json.loads(stdin_text)
+            reviews.append(dict(_review(body=payload["body"]), viewerDidAuthor=True, fullDatabaseId="999"))
+            return json.dumps({"id": 999})
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "run_gh", side_effect=publish_review) as publish,
+            mock.patch.object(scan, "sync_pr_labels", side_effect=[scan.CommandError("temporary error"), labels_result]) as sync,
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            with self.assertRaisesRegex(scan.CommandError, "temporary error"):
+                scan.cmd_post_review(args)
+            self.assertEqual(scan.cmd_post_review(args), 0)
+
+        publish.assert_called_once()
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(json.loads(stdout_buf.getvalue())["review_id"], 999)
+
+    def test_handle_external_is_idempotent_and_refuses_internal_members(self):
+        pr_member = _make_pr(number=83, author="colleague", author_association="MEMBER", from_fork=True)
+        args = argparse.Namespace(
+            repo="xindong/XDial",
+            reviewer="dashhuang",
+            config=None,
+            pr_number=83,
+            head_sha=SHA_A,
+            mode="hold",
+            dry_run=False,
+        )
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_member),
+        ):
+            with self.assertRaises(scan.CommandError):
+                scan.cmd_handle_external(args)
+
+        # External PR in hold mode posts notice once and applies review:external + on-hold
+        pr_ext = _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True)
+        gh_calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_gh(cmd: list[str], timeout: int = 90, *, stdin_text: str | None = None) -> str:
+            gh_calls.append((cmd, stdin_text))
+            if "repos/xindong/XDial/labels?per_page=100" in " ".join(cmd):
+                return "review:external\non-hold\n"
+            return "{}"
+
+        stdout_buf = io.StringIO()
+        args_ext = argparse.Namespace(
+            repo="xindong/XDial",
+            reviewer="dashhuang",
+            config=None,
+            pr_number=90,
+            head_sha=SHA_A,
+            mode="hold",
+            dry_run=False,
+        )
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_ext),
+            mock.patch.object(scan, "run_gh", side_effect=fake_run_gh),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            rc = scan.cmd_handle_external(args_ext)
+        self.assertEqual(rc, 0)
+        receipt = json.loads(stdout_buf.getvalue())
+        self.assertTrue(receipt["commented"])
+        self.assertFalse(receipt["closed"])
+        self.assertEqual(receipt["labels"], {"added": ["on-hold", "review:external"], "removed": []})
+        self.assertIn(scan.EXTERNAL_NOTICE_MARKER, json.loads(gh_calls[0][1])["body"])
+
+    def test_external_close_failure_stays_eligible_without_reposting_notice(self):
+        pr_live = _make_pr(number=90, author="outsider", author_association="NONE", from_fork=True)
+        args = argparse.Namespace(
+            repo="xindong/XDial", reviewer="dashhuang", config=None, pr_number=90,
+            head_sha=SHA_A, mode="close", dry_run=False,
+        )
+        gh_writes = []
+
+        def apply_write(cmd, *, stdin_text):
+            endpoint = cmd[5]
+            gh_writes.append(endpoint)
+            if endpoint.endswith("/comments"):
+                pr_live["comments"]["nodes"].append(json.loads(stdin_text))
+            elif endpoint.endswith("/labels"):
+                pr_live["labels"]["nodes"].extend({"name": name} for name in json.loads(stdin_text)["labels"])
+            elif gh_writes.count(endpoint) == 1:
+                raise scan.CommandError("temporary close failure")
+            else:
+                pr_live["state"] = "CLOSED"
+            return "{}"
+
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr_live),
+            mock.patch.object(scan, "ensure_labels_exist"),
+            mock.patch.object(scan, "run_gh", side_effect=apply_write),
+            mock.patch.object(sys, "stdout", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(scan.CommandError, "temporary close failure"):
+                scan.cmd_handle_external(args)
+            evaluated = scan.evaluate_pr(pr_live, external_pr_policy="close", now=NOW)
+            self.assertEqual(evaluated["action"], "external_pr_close")
+            self.assertFalse(evaluated["needs_agent"])
+            self.assertEqual(scan.cmd_handle_external(args), 0)
+
+        self.assertEqual(pr_live["state"], "CLOSED")
+        self.assertEqual([endpoint.split("/")[-1] for endpoint in gh_writes], ["comments", "labels", "90", "90"])
 
 
 if __name__ == "__main__":

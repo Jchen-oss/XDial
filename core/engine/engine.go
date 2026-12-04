@@ -637,12 +637,47 @@ func (e *Engine) setStatus(s Status) {
 	}
 }
 
+func hasStatusCodeToken(s, token string) bool {
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		end := offset + idx + len(token)
+		if end == len(s) {
+			return true
+		}
+		next := s[end]
+		if (next < '0' || next > '9') && (next < 'a' || next > 'z') && (next < 'A' || next > 'Z') {
+			return true
+		}
+		offset = end
+	}
+	return false
+}
+
+func isAnyConnectRejectedSession(s string) bool {
+	return hasStatusCodeToken(s, "tunnel negotiation failed 401")
+}
+
+func isAnyConnectMissingSessionToken(s string) bool {
+	return strings.Contains(s, "authentication completed without a session token")
+}
+
+func isAnyConnectAuthFailure(s string) bool {
+	return strings.Contains(s, "Login failed") ||
+		strings.Contains(s, "login failed") ||
+		hasStatusCodeToken(s, "auth error 401")
+}
+
 func humanizeVPNError(err error, server string) string {
 	s := err.Error()
 	switch {
-	case strings.Contains(s, "Login failed") ||
-		strings.Contains(s, "login failed") ||
-		strings.Contains(s, "401"):
+	case isAnyConnectRejectedSession(s):
+		return "VPN 网关拒绝了本次连接：同一账号同时连接的设备数可能已达上限，请先断开其他设备（如电脑、路由器或其他手机）上的 VPN 后重试；若仍失败，可能是网关会话策略限制或临时会话失效，请联系管理员检查（" + s + "）"
+	case isAnyConnectMissingSessionToken(s):
+		return "VPN 登录后未取得会话凭据：网关完成了登录响应但未下发会话凭据，请检查当前网络是否需要网页认证或拦截了连接，再重新尝试；若仍失败，请联系管理员检查网关配置（" + s + "）"
+	case isAnyConnectAuthFailure(s):
 		return "用户名或密码错误"
 	case strings.Contains(s, "i/o timeout") ||
 		strings.Contains(s, "deadline exceeded"):
