@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"runtime"
 	"sync"
 	"time"
@@ -25,6 +24,21 @@ const (
 	idConnect    = 1
 	idDisconnect = 2
 	idRefresh    = 3
+	idShow       = 10
+	idExit       = 11
+
+	// Tray callback mouse messages (lparam without NOTIFYICON_VERSION_4).
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	wmContextMenu   = 0x007B
+	wmNull          = 0x0000
+
+	mfString       = 0x0000
+	mfSeparator    = 0x0800
+	tpmRightButton = 0x0002
+	tpmReturnCmd   = 0x0100
+	tpmNoNotify    = 0x0080
 
 	wsOverlapped = 0x00CF0000
 	wsVisible    = 0x10000000
@@ -57,13 +71,22 @@ var (
 	procSetTimer      = user32.NewProc("SetTimer")
 	procDestroy       = user32.NewProc("DestroyWindow")
 	procNotify        = shell32.NewProc("Shell_NotifyIconW")
+	procCreateMenu    = user32.NewProc("CreatePopupMenu")
+	procAppendMenu    = user32.NewProc("AppendMenuW")
+	procTrackMenu     = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu   = user32.NewProc("DestroyMenu")
+	procCursorPos     = user32.NewProc("GetCursorPos")
+	procForeground    = user32.NewProc("SetForegroundWindow")
 
 	wndProc = windows.NewCallback(windowProc)
 	desktop desktopState
-	uiMu    sync.Mutex
-	uiBusy  bool
-	uiView  windowsdesktop.View
-	uiNote  string
+	// uiMu guards the fields below; the window thread renders them on wmResult.
+	uiMu         sync.Mutex
+	uiRefreshing bool
+	uiActing     bool
+	uiActionSeq  uint64
+	uiView       windowsdesktop.View
+	uiOutcome    windowsdesktop.Outcome
 )
 
 type desktopState struct {
@@ -171,21 +194,18 @@ func createChild(parent uintptr, className, label string, x, y, w, h int32, id u
 func windowProc(hwnd, message, wparam, lparam uintptr) uintptr {
 	switch uint32(message) {
 	case wmCommand:
-		switch wparam & 0xffff {
-		case idConnect:
-			runAction("connect")
-		case idDisconnect:
-			runAction("disconnect")
-		case idRefresh:
-			refreshWindow()
-		}
+		handleCommand(wparam & 0xffff)
 		return 0
 	case wmTimer:
 		startRefresh()
 		return 0
 	case wmApp:
-		procShowWindow.Call(uintptr(desktop.hwnd), 5)
-		startRefresh()
+		switch uint32(lparam) & 0xffff {
+		case wmLButtonUp, wmLButtonDblClk:
+			showWindow()
+		case wmRButtonUp, wmContextMenu:
+			showTrayMenu()
+		}
 		return 0
 	case wmResult:
 		applyView()
@@ -203,57 +223,113 @@ func windowProc(hwnd, message, wparam, lparam uintptr) uintptr {
 	return ret
 }
 
-func runAction(command string) {
-	if desktop.ctrl == nil {
+func handleCommand(id uintptr) {
+	switch id {
+	case idConnect:
+		runAction("connect")
+	case idDisconnect:
+		runAction("disconnect")
+	case idRefresh:
+		startRefresh()
+	case idShow:
+		showWindow()
+	case idExit:
+		procDestroy.Call(uintptr(desktop.hwnd))
+	}
+}
+
+func showWindow() {
+	procShowWindow.Call(uintptr(desktop.hwnd), 5)
+	procForeground.Call(uintptr(desktop.hwnd))
+	startRefresh()
+}
+
+// showTrayMenu offers the same actions as the window. The menu is modal on
+// the window thread; service calls still run in the background.
+func showTrayMenu() {
+	menu, _, _ := procCreateMenu.Call()
+	if menu == 0 {
 		return
 	}
-	startWork(func() (windowsdesktop.View, error) {
+	defer procDestroyMenu.Call(menu)
+	for _, item := range []struct {
+		id    uintptr
+		label string
+	}{{idShow, "打开 XDial"}, {0, ""}, {idConnect, "连接"}, {idDisconnect, "断开"}, {idRefresh, "刷新状态"}, {0, ""}, {idExit, "退出"}} {
+		if item.id == 0 {
+			procAppendMenu.Call(menu, mfSeparator, 0, 0)
+			continue
+		}
+		label, _ := windows.UTF16PtrFromString(item.label)
+		procAppendMenu.Call(menu, mfString, item.id, uintptr(unsafe.Pointer(label)))
+	}
+	var at point
+	procCursorPos.Call(uintptr(unsafe.Pointer(&at)))
+	// Required so the menu closes when the user clicks elsewhere.
+	procForeground.Call(uintptr(desktop.hwnd))
+	chosen, _, _ := procTrackMenu.Call(menu, tpmRightButton|tpmReturnCmd|tpmNoNotify,
+		uintptr(at.X), uintptr(at.Y), 0, uintptr(desktop.hwnd), 0)
+	procPostMessage.Call(uintptr(desktop.hwnd), wmNull, 0, 0)
+	if chosen != 0 {
+		handleCommand(chosen)
+	}
+}
+
+// runAction starts an explicit action even while a periodic refresh is in
+// flight; that refresh result is discarded so it cannot hide the outcome.
+func runAction(command string) {
+	uiMu.Lock()
+	if uiActing || desktop.hwnd == 0 || desktop.ctrl == nil {
+		uiMu.Unlock()
+		return
+	}
+	uiActing = true
+	uiActionSeq++
+	uiOutcome = windowsdesktop.Outcome{Action: command, Pending: true}
+	uiMu.Unlock()
+	procPostMessage.Call(uintptr(desktop.hwnd), wmResult, 0, 0)
+	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), windowsdesktop.CallBudget())
 		defer cancel()
-		switch command {
-		case "connect":
-			return desktop.ctrl.Connect(ctx)
-		case "disconnect":
-			return desktop.ctrl.Disconnect(ctx)
-		default:
-			return desktop.ctrl.Snapshot(ctx), nil
+		var view windowsdesktop.View
+		var err error
+		if command == "disconnect" {
+			view, err = desktop.ctrl.Disconnect(ctx)
+		} else {
+			view, err = desktop.ctrl.Connect(ctx)
 		}
-	})
+		uiMu.Lock()
+		uiActing = false
+		uiView = view
+		uiOutcome = windowsdesktop.Outcome{Action: command, Code: windowsdesktop.OutcomeCode(view, err)}
+		uiMu.Unlock()
+		procPostMessage.Call(uintptr(desktop.hwnd), wmResult, 0, 0)
+	}()
 }
 
 func startRefresh() {
-	startWork(func() (windowsdesktop.View, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return desktop.ctrl.Snapshot(ctx), nil
-	})
-}
-
-func startWork(fn func() (windowsdesktop.View, error)) {
 	uiMu.Lock()
-	if uiBusy || desktop.hwnd == 0 || desktop.ctrl == nil {
+	if uiRefreshing || uiActing || desktop.hwnd == 0 || desktop.ctrl == nil {
 		uiMu.Unlock()
 		return
 	}
-	uiBusy = true
+	uiRefreshing = true
+	seq := uiActionSeq
 	uiMu.Unlock()
 	go func() {
-		view, err := fn()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		view := desktop.ctrl.Snapshot(ctx)
 		uiMu.Lock()
-		uiBusy = false
-		uiView = view
-		if err != nil {
-			var op *windowsdesktop.OpError
-			if errors.As(err, &op) && op.Code != "" {
-				uiNote = op.Code
-			} else {
-				uiNote = err.Error()
-			}
-		} else if view.Code != "" && view.Code != "ok" {
-			uiNote = view.Code
+		uiRefreshing = false
+		stale := uiActing || seq != uiActionSeq
+		if !stale {
+			uiView = view
 		}
 		uiMu.Unlock()
-		procPostMessage.Call(uintptr(desktop.hwnd), wmResult, 0, 0)
+		if !stale {
+			procPostMessage.Call(uintptr(desktop.hwnd), wmResult, 0, 0)
+		}
 	}()
 }
 
@@ -261,23 +337,10 @@ func refreshWindow() { startRefresh() }
 
 func applyView() {
 	uiMu.Lock()
-	view := uiView
-	note := uiNote
+	view, outcome := uiView, uiOutcome
 	uiMu.Unlock()
-	setText(desktop.status, view.StatusText())
-	detail := view.IngressText()
-	if note != "" && note != view.Code {
-		if text := windowsdesktop.Explain(note); text != "" {
-			detail = note + "\n" + text + "\n" + detail
-		} else {
-			detail = note + "\n" + detail
-		}
-	}
-	if view.Code != "" && view.Code != "ok" {
-		if text := windowsdesktop.Explain(view.Code); text != "" && text != detail {
-			detail = view.Code + "\n" + text
-		}
-	}
+	status, detail := windowsdesktop.Present(view, outcome)
+	setText(desktop.status, status)
 	setText(desktop.detail, detail)
 	active := ""
 	for _, scene := range view.Scenarios {
@@ -289,7 +352,7 @@ func applyView() {
 		active = "没有已选场景"
 	}
 	setText(desktop.scene, "场景："+active)
-	updateTray(view.StatusText())
+	updateTray("XDial · " + status)
 }
 
 func setText(hwnd windows.Handle, text string) {
