@@ -249,6 +249,13 @@ struct HomeView: View {
                autoPilot.isSurveying || !autoPilot.hasSurveyed {
                 return app.tr("正在判断所在网络…", "Checking the current network…")
             }
+            // 没有可用的地区对应表时不会查出口，只是当前 Wi-Fi 没有登记，不是识别失败。
+            guard ScenarioAutoDecision.regionRulesApply(
+                regionScenarios: MobileSeed.bundled?.regionScenarios ?? [:],
+                scenarioIDs: app.profile.scenarios.map(\.id)
+            ) else {
+                return app.tr("当前网络没有对应场景，沿用所选场景", "No scenario matches this network. Keeping the selected scenario.")
+            }
             return app.tr("未能识别当前网络，沿用所选场景", "Network unidentified. Keeping the selected scenario.")
         }
         switch pick.reason {

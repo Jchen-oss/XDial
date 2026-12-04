@@ -52,7 +52,7 @@ struct ScenarioAutoPolicy: Codable, Equatable, Sendable {
 
     /// 地区表引用、但当前 Profile 里存在的场景。
     var regionScenarioIDs: Set<String> {
-        Set(regionScenarios.values).intersection(scenarioIDs)
+        ScenarioAutoDecision.regionScenarioIDs(regionScenarios: regionScenarios, scenarioIDs: scenarioIDs)
     }
 }
 
@@ -151,6 +151,17 @@ enum ScenarioAutoDecision {
               let scenarioID = regionScenarios[code] ?? regionScenarios["*"],
               scenarioIDs.contains(scenarioID) else { return nil }
         return ScenarioAutoPick(scenarioID: scenarioID, reason: .country(code))
+    }
+
+    /// 地区表引用、但当前 Profile 里存在的场景。
+    static func regionScenarioIDs(regionScenarios: [String: String], scenarioIDs: [String]) -> Set<String> {
+        Set(regionScenarios.values).intersection(scenarioIDs)
+    }
+
+    /// 对应表里至少有一个场景还在当前 Profile 里时，出口地区才可能选出场景。
+    /// 不成立时（公开版没有对应表，或表里只有别的 Profile 的场景）没判断出结果不算判断失败。
+    static func regionRulesApply(regionScenarios: [String: String], scenarioIDs: [String]) -> Bool {
+        !regionScenarioIDs(regionScenarios: regionScenarios, scenarioIDs: scenarioIDs).isEmpty
     }
 }
 

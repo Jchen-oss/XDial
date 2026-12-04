@@ -824,11 +824,32 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         }
     }
 
+    /// The exit-country check shares the Provider probe lease with line address and latency
+    /// probes, which also start when a transaction commits. Losing that race is not an answer:
+    /// wait while the lease is busy, and stop at any other failure or cancellation.
     func directCountry(transactionID: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            sendProviderDiagnostics(.init(cmd: .probeDirectCountry, transactionID: transactionID), timeout: 7) { result in
-                continuation.resume(returning: (try? result.get())?.directCountry)
+        let attempts = 15
+        var attempt = 0
+        while true {
+            attempt += 1
+            let result: Result<ProviderDiagnosticsData, Error> = await withCheckedContinuation { continuation in
+                sendProviderDiagnostics(.init(cmd: .probeDirectCountry, transactionID: transactionID), timeout: 7) {
+                    continuation.resume(returning: $0)
+                }
             }
+            let failure: Error
+            switch result {
+            case let .success(data): return data.directCountry
+            case let .failure(error): failure = error
+            }
+            if Task.isCancelled { return nil }
+            let code = (failure as? ProviderDiagnosticsHostError)?.code ?? "provider-direct-country-failed"
+            guard code == "probe-busy", attempt < attempts else {
+                appLog("exit country check failed code=\(code) attempts=\(attempt)")
+                return nil
+            }
+            // A cancelled survey must not take the lease again; its caller already moved on.
+            do { try await Task.sleep(for: .seconds(2)) } catch { return nil }
         }
     }
 
