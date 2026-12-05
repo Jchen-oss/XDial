@@ -21,8 +21,10 @@ import (
 const (
 	typeMobileUnderlayDNS        = "xdial-underlay"
 	mobileUnderlayAddressTimeout = 5 * time.Second
+	mobileUnderlayIPv6Timeout    = 2 * time.Second
 	mobileUnderlayRecordTimeout  = 1500 * time.Millisecond
 	mobileUnderlayAddressSlots   = 64
+	mobileUnderlayIPv6Slots      = 64
 	mobileUnderlayRecordSlots    = 32
 	mobileUnderlayDNSBufBytes    = 4096
 )
@@ -31,13 +33,20 @@ var (
 	errMobileUnderlayDNSNoData      = errors.New("mobile underlay DNS returned no data")
 	errMobileUnderlayDNSUnavailable = errors.New("mobile underlay DNS interface is unavailable")
 	mobileUnderlayAddressSemaphore  = make(chan struct{}, mobileUnderlayAddressSlots)
+	mobileUnderlayIPv6Semaphore     = make(chan struct{}, mobileUnderlayIPv6Slots)
 	mobileUnderlayRecordSemaphore   = make(chan struct{}, mobileUnderlayRecordSlots)
 )
 
 func mobileUnderlayQueryBudget(question mDNS.Question) (chan struct{}, time.Duration) {
-	if question.Qclass == mDNS.ClassINET &&
-		(question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA) {
-		return mobileUnderlayAddressSemaphore, mobileUnderlayAddressTimeout
+	if question.Qclass == mDNS.ClassINET {
+		switch question.Qtype {
+		case mDNS.TypeA:
+			return mobileUnderlayAddressSemaphore, mobileUnderlayAddressTimeout
+		case mDNS.TypeAAAA:
+			// Isolate IPv6 address lookups from IPv4 so stalled or dropped AAAA
+			// queries cannot starve A lookups on IPv4-only or degraded resolvers.
+			return mobileUnderlayIPv6Semaphore, mobileUnderlayIPv6Timeout
+		}
 	}
 	// Isolate auxiliary RR queries (such as HTTPS/Type 65 emitted by iOS for every
 	// host) into their own shorter-timeout pool so domestic resolvers that drop or

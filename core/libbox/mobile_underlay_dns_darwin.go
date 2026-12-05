@@ -86,7 +86,7 @@ static void xdial_underlay_dns_reply(
 			}
 		}
 	}
-	if ((flags & kDNSServiceFlagsMoreComing) == 0) {
+	if (result->answer_count > 0 && (flags & kDNSServiceFlagsMoreComing) == 0) {
 		result->done = 1;
 	}
 }
@@ -169,7 +169,10 @@ static int32_t xdial_underlay_dns_lookup(
 	DNSServiceRef service = NULL;
 	DNSServiceErrorType start_error;
 	if (protocol != 0) {
-		start_error = DNSServiceGetAddrInfo(&service, kDNSServiceFlagsTimeout, interface_index,
+		// Pass kDNSServiceFlagsReturnIntermediates so negative answers (such as
+		// AAAA on IPv4-only Wi-Fi, IPv4-only hosts, or NXDOMAIN) deliver
+		// kDNSServiceErr_NoSuchRecord immediately instead of stalling until timeout.
+		start_error = DNSServiceGetAddrInfo(&service, kDNSServiceFlagsTimeout | kDNSServiceFlagsReturnIntermediates, interface_index,
 			protocol, hostname, xdial_underlay_dns_reply, &result);
 	} else {
 		start_error = DNSServiceQueryRecord(&service, kDNSServiceFlagsTimeout | kDNSServiceFlagsReturnIntermediates, interface_index,
