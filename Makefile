@@ -427,6 +427,10 @@ publish:
 # 构建前拒绝回退已装 Debug 里当前 HEAD 没有的提交；构建耗时较长，
 # 安装前再查一次，挡住构建期间其他工作区装上的 Debug。
 restart:
+	@if [[ "$${CI:-}" == "true" || "$${GITHUB_ACTIONS:-}" == "true" || "$${CINDY_AUTOMATION:-}" == "1" ]]; then \
+		echo "refusing make restart in an automated environment; use make app for a non-installing build" >&2; \
+		exit 1; \
+	fi
 	@bash scripts/check-debug-rollback.sh
 	@$(MAKE) app DEBUG_BUILD_VERSION=$(DEBUG_BUILD_VERSION)
 	@bash scripts/check-debug-rollback.sh

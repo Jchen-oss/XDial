@@ -142,6 +142,11 @@ jobs:
         run: make ci-macos-build
       - name: connection transaction tests
         run: make test-macos-transaction MACOS_TEST_XCODEBUILD_FLAGS=CODE_SIGNING_ALLOWED=NO
+      # This uses randomly identified, ad-hoc signed fixture apps in a
+      # temporary directory. It exercises LaunchServices without installing
+      # XDial, changing /Applications, or touching a user's network services.
+      - name: isolated LaunchServices installation tests
+        run: make test-installation-launch
       # The Debug run above only reaches the Debug identity's branches; the
       # formal identity (stable and beta releases) is asserted here.
       - name: formal identity tests (Release configuration, unsigned)
