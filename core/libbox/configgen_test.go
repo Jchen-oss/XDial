@@ -727,8 +727,7 @@ func TestMaterializeNERuleSetsConvertsPlainText(t *testing.T) {
 func TestConvertTextRuleSetSupportsDnsmasqChinaList(t *testing.T) {
 	input := strings.Join([]string{
 		"# felixonmars/dnsmasq-china-list",
-		"server=/douyincdn.com/114.114.114.114",
-		"server=/jinritemai.com/114.114.114.114",
+		"server=/douyincdn.com/jinritemai.com/114.114.114.114",
 		"server=/DOUYINCDN.COM/223.5.5.5",
 	}, "\n")
 	converted, err := convertTextRuleSet([]byte(input))
@@ -759,6 +758,10 @@ func TestConvertTextRuleSetRejectsUnsupportedSemantics(t *testing.T) {
 		"not a domain",
 		"server=//114.114.114.114",
 		"server=/missing-trailing-slash",
+		"server=/example.com/",
+		"server=/example.com/#",
+		"server=/example.com//114.114.114.114",
+		"server=/example.com/*.other.example/114.114.114.114",
 	} {
 		if _, err := convertTextRuleSet([]byte(input)); err == nil {
 			t.Fatalf("expected %q to be rejected", input)
