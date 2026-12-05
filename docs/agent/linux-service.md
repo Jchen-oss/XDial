@@ -76,7 +76,7 @@ IPC 使用 Unix seqpacket。每条消息验证内核 SCM_CREDENTIALS，连接时
 
 - 实现 IPv4 TCP/UDP 透明接入；应用路径/路径前缀/精确进程名交给 sing-box 原生进程搜索器，不信客户端归因。macOS Bundle 和进程名通配符尚未适配，明确拒绝。
 - Direct DNS 与代理服务器 bootstrap 使用捕获的系统 resolver；应用代理 DNS 仍由共享编译器绑定精确 Line。标记套接字由内核按目标选择完整 Underlay，不虚构默认网卡、不重排路由。
-- 普通 resolver 文件仍仅支持一个非 loopback IPv4 nameserver；另外支持标准 `/run/systemd/resolve/stub-resolv.conf` 链接和真实 systemd-resolved 服务，保留系统的 per-link/split DNS。仅支持 DNS socket 入口；`nss-resolve`、未知 NSS hosts 模块和 nscd 共享缓存返回 `unsupported_native_resolver_ingress`，不能把共享进程查询冒充原应用身份。原生 NSS 适配仍待完成，服务不会替用户改写这些系统配置。
+- 普通 resolver 文件仍仅支持一个非 loopback IPv4 nameserver；另外支持标准 `/run/systemd/resolve/stub-resolv.conf` 链接和真实 systemd-resolved 服务，保留系统的 per-link/split DNS。仅支持 DNS socket 入口；`nss-resolve`、未知 NSS hosts 模块和 nscd 共享缓存返回 `unsupported_native_resolver_ingress`，不能把共享进程查询冒充原应用身份。`core/linuxingress` 已提供私有的内核调用者协议，生产连接仍固定拒绝这些配置。服务不会替用户改写这些系统配置，也不会因为私有套接字存在就放行。
 - resolved 模式只豁免经系统总线、PID 1、内核进程、stub socket 与 cgroup v2 验证的 resolver 依赖套接字，不按 UID 豁免；不接受客户端指定 resolver PID、cgroup 或接口。网络事实变化时先撤销旧捕获，再使用新快照恢复；解析器租约失效或出现不支持的 NSS 时结束连接。租约验证失败返回 `unsupported_resolver_dependency`，不回退公共 DNS。
 - 仅允许经过共享编译和验证的离线规则缓存；尚无服务缓存导入/在线资源事务。客户端本地 file URL 和 NativeOptions 文件访问能力被拒绝，不能让 root 读取用户指定私有文件。
 - AnyConnect/Tailscale 协议套接字与冷资源租约、IPv6、现有 mark/iptables 共存、GUI、完整配置库接线、多发行版安装/更新仍待完成。保留这些目标，不能将当前拒绝当作最终产品取舍。
@@ -90,4 +90,4 @@ resolved Link DNS，并为其创建绑定该接口的 transport；不能把直�
 域路由和 resolver 缓存；关闭盒内第二层 DNS cache，避免域路由变化后保留旧答案。
 完整 Debian 中实际 split DNS、域路由变化、解析器重启和非 resolver cgroup 同 UID
 进程的验收见[原生 resolver 证据](../verification/linux-resolved.md)。原生 NSS/显式
-D-Bus/Varlink 请求的应用归因不在这份 DNS socket 证据内，不能声称默认 NSS 已适配。
+D-Bus/Varlink 请求的应用归因不在这份 DNS socket 证据内。私有入口协议也不改变这个结论，不能声称默认 NSS 已适配。

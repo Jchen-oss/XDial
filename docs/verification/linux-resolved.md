@@ -22,7 +22,7 @@
 - `nss-resolve`/共享 nscd 会把原应用查询变成 resolver/cache 进程的请求。当前拒绝
   这些配置和未知 NSS hosts 模块，返回 `unsupported_native_resolver_ingress`；
   运行中 NSS/nscd 变化会撤销捕获。测试来宾显式选 `files dns`，产品不替用户修改 NSS。
-  这仍需后续带内核调用者身份的原生 NSS 入口，不能永久缩减目标。应用显式调用
+  后续的私有内核调用者协议没有改变这份拒绝结论，也不能永久缩减目标。应用显式调用
   D-Bus/Varlink API 的归因也未完成，不能用 DNS socket 证据冒称所有原生解析已接管。
 - 解析器退出/身份变化断开连接，不自动重连。普通非 stub resolver 文件仍只接受
   单个非 loopback IPv4 nameserver；其他 resolver 实现、IPv6 用户入口仍待适配。

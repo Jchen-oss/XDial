@@ -22,7 +22,7 @@ Arch 无 NIC，远程校时永远无法完成；测试启动配置只停止本�
 因此本验收不覆盖 NTP/联网校时行为。来宾退出后删除 overlay 与 seed/payload ISO。
 
 当前测试仍明确使用 `hosts: files dns`，不声称适配默认 nss-resolve、共享 nscd 或
-应用直接 D-Bus/Varlink 调用的归因；这些产品缺口继续保留。
+应用直接 D-Bus/Varlink 调用的归因。后来的私有入口协议没有补上这份来宾证据，这些产品缺口继续保留。
 
 ## 首轮问题与修正
 

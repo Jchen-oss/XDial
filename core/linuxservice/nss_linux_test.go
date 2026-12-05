@@ -2,7 +2,11 @@
 
 package linuxservice
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/kafeifei/xdial/core/linuxingress"
+)
 
 func TestNSSIngressAdmission(t *testing.T) {
 	for _, s := range []string{
@@ -21,5 +25,18 @@ func TestNSSIngressAdmission(t *testing.T) {
 		if e := validateNSSHosts(s); e == nil {
 			t.Errorf("accepted unsupported hosts declaration %q", s)
 		}
+	}
+}
+
+func TestProductionNSSGateStillRefusesResolve(t *testing.T) {
+	line := "hosts: files resolve [!UNAVAIL=return] dns\n"
+	if e := validateNSSHosts(line); e == nil {
+		t.Fatal("production hosts gate admitted resolve")
+	}
+	if e := linuxingress.Admit(line, true, false); e != nil {
+		t.Fatal(e)
+	}
+	if e := linuxingress.Admit(line, true, true); e == nil {
+		t.Fatal("nscd admitted")
 	}
 }
