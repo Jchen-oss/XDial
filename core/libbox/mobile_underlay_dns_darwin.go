@@ -136,8 +136,9 @@ static void xdial_underlay_dns_record_reply(
 			result->has_terminal_record = 1;
 		}
 	}
-	// A CNAME can arrive in a separate batch before the requested record.
-	if (result->has_terminal_record && (flags & kDNSServiceFlagsMoreComing) == 0) {
+	// A CNAME can arrive in a separate batch before the requested record,
+	// whereas a final non-Add callback terminates without waiting for timeout.
+	if ((result->has_terminal_record || (flags & kDNSServiceFlagsAdd) == 0) && (flags & kDNSServiceFlagsMoreComing) == 0) {
 		result->done = 1;
 	}
 }

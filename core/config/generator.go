@@ -1101,11 +1101,17 @@ func buildTUNInbound(vpnServerIP string, platform Platform) map[string]interface
 	// 当前仅支持 IPv4，纯 IPv6 目标会在 vpn outbound 明确失败；关键是不能绕过
 	// 数据面直出。
 	addresses := []string{"198.18.0.1/15", "fd00::1/126"}
+	mtu := 9000
+	if platform.isNetworkExtension() {
+		// Apple NetworkExtension 的 utun 在 MTU 超过 4064（4096 - UTUN_IF_HEADROOM_SIZE）
+		// 时会触发内核性能退化并放大 gVisor 每连接缓冲（与 sing-box NE 默认值对齐）。
+		mtu = 4064
+	}
 	inbound := map[string]interface{}{
 		"type":    "tun",
 		"tag":     "tun-in",
 		"address": addresses,
-		"mtu":     9000,
+		"mtu":     mtu,
 	}
 	// NE 模式由 gVisor 在进程内终止来自 packetFlow 的连接。明确指定 stack，确保
 	// 发布包若漏掉 with_gvisor 构建标签会在启动阶段直接失败，而不是静默退回到
@@ -1517,6 +1523,9 @@ func buildNEDNS(
 		"servers":           servers,
 		"final":             defaultResolverTag,
 		"independent_cache": true,
+		// PacketTunnel 入站只携带目的 IP；记录 DNS 解析得到的 IP→原查询域名映射，
+		// 让自定义 QUIC / UDP / 短 TTL CDN 等嗅探不到 SNI 的流仍能命中域名规则。
+		"reverse_mapping": true,
 	}
 	if len(rules) > 0 {
 		config["rules"] = rules

@@ -2098,6 +2098,16 @@ func convertTextRuleSet(content []byte) ([]byte, error) {
 			return nil, fmt.Errorf("exclusion rules are unsupported")
 		}
 
+		// dnsmasq-china-list format: server=/example.com/114.114.114.114
+		if strings.HasPrefix(line, "server=/") {
+			rest := strings.TrimPrefix(line, "server=/")
+			domain, _, found := strings.Cut(rest, "/")
+			if !found || appendDomain(&domainSuffixes, suffixSeen, domain) != nil {
+				return nil, fmt.Errorf("invalid dnsmasq rule")
+			}
+			continue
+		}
+
 		if parts := strings.Split(line, ","); len(parts) > 1 {
 			kind := strings.ToUpper(strings.TrimSpace(parts[0]))
 			value := strings.TrimSpace(parts[1])

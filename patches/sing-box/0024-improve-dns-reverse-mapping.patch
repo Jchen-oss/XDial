@@ -1,0 +1,130 @@
+diff --git a/dns/router.go b/dns/router.go
+--- a/dns/router.go
++++ b/dns/router.go
+@@ -111,11 +111,24 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
+ 		Logger: router.logger,
+ 	})
+ 	if options.ReverseMapping {
+-		router.dnsReverseMapping = common.Must1(freelru.New[netip.Addr, string](1024, maphash.NewHasher[netip.Addr]().Hash32, true))
++		router.dnsReverseMapping = common.Must1(freelru.New[netip.Addr, string](reverseMappingCacheSize, maphash.NewHasher[netip.Addr]().Hash32, true))
+ 	}
+ 	return router, nil
+ }
+ 
++const (
++	reverseMappingCacheSize   = 4096
++	minReverseMappingLifetime = 5 * time.Minute
++)
++
++func reverseMappingLifetime(ttl uint32) time.Duration {
++	lifetime := time.Duration(ttl) * time.Second
++	if lifetime < minReverseMappingLifetime {
++		return minReverseMappingLifetime
++	}
++	return lifetime
++}
++
+ func (r *Router) Initialize(rules []option.DNSRule) error {
+ 	r.rawRules = append(r.rawRules[:0], rules...)
+ 	newRules, _, _, err := r.buildRules(false)
+@@ -1071,12 +1084,25 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+ func (r *Router) recordReverseMapping(message *mDNS.Msg, response *mDNS.Msg, transport adapter.DNSTransport) {
+ 	if r.dnsReverseMapping != nil && len(message.Question) > 0 && response != nil && len(response.Answer) > 0 {
+ 		if transport == nil || transport.Type() != C.DNSTypeFakeIP {
++			questionDomain := strings.ToLower(FqdnToDomain(message.Question[0].Name))
+ 			for _, answer := range response.Answer {
+ 				switch record := answer.(type) {
+ 				case *mDNS.A:
+-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.A), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
++					domain := questionDomain
++					if domain == "" {
++						domain = strings.ToLower(FqdnToDomain(record.Hdr.Name))
++					}
++					if domain != "" {
++						r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.A), domain, reverseMappingLifetime(record.Hdr.Ttl))
++					}
+ 				case *mDNS.AAAA:
+-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.AAAA), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
++					domain := questionDomain
++					if domain == "" {
++						domain = strings.ToLower(FqdnToDomain(record.Hdr.Name))
++					}
++					if domain != "" {
++						r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.AAAA), domain, reverseMappingLifetime(record.Hdr.Ttl))
++					}
+ 				}
+ 			}
+ 		}
+diff --git a/b/dns/reverse_mapping_xdial_test.go b/dns/reverse_mapping_xdial_test.go
+new file mode 100644
+--- /dev/null
++++ b/dns/reverse_mapping_xdial_test.go
+@@ -0,0 +1,68 @@
++package dns
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/contrab/freelru"
++	"github.com/sagernet/sing/contrab/maphash"
++
++	mDNS "github.com/miekg/dns"
++)
++
++func TestXDialReverseMappingUsesQueriedDomainForCNAMEAndNormalizesCase(t *testing.T) {
++	router := &Router{
++		dnsReverseMapping: common.Must1(freelru.New[netip.Addr, string](reverseMappingCacheSize, maphash.NewHasher[netip.Addr]().Hash32, true)),
++	}
++
++	query := new(mDNS.Msg)
++	query.SetQuestion("Pull-FLV.DouyinCDN.com.", mDNS.TypeA)
++
++	response := new(mDNS.Msg)
++	response.SetReply(query)
++	response.Answer = []mDNS.RR{
++		&mDNS.CNAME{
++			Hdr:    mDNS.RR_Header{Name: "Pull-FLV.DouyinCDN.com.", Rrtype: mDNS.TypeCNAME, Class: mDNS.ClassINET, Ttl: 30},
++			Target: "edge.wsglb0.com.",
++		},
++		&mDNS.A{
++			Hdr: mDNS.RR_Header{Name: "edge.wsglb0.com.", Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 30},
++			A:   net.ParseIP("203.0.113.10").To4(),
++		},
++		&mDNS.AAAA{
++			Hdr:  mDNS.RR_Header{Name: "edge.wsglb0.com.", Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 10},
++			AAAA: net.ParseIP("2001:db8::10"),
++		},
++	}
++
++	router.recordReverseMapping(query, response, nil)
++
++	for _, ip := range []string{"203.0.113.10", "2001:db8::10"} {
++		got, ok := router.LookupReverseMapping(netip.MustParseAddr(ip))
++		if !ok {
++			t.Fatalf("expected reverse mapping for %s", ip)
++		}
++		if got != "pull-flv.douyincdn.com" {
++			t.Fatalf("LookupReverseMapping(%s) = %q, want %q", ip, got, "pull-flv.douyincdn.com")
++		}
++	}
++	// Verify the DNS response TTL returned to clients is untouched.
++	if gotTTL := response.Answer[1].Header().Ttl; gotTTL != 30 {
++		t.Fatalf("client DNS A TTL mutated to %d, want 30", gotTTL)
++	}
++}
++
++func TestXDialReverseMappingLifetimeFloor(t *testing.T) {
++	if got := reverseMappingLifetime(0); got != 5*time.Minute {
++		t.Fatalf("reverseMappingLifetime(0) = %v, want 5m", got)
++	}
++	if got := reverseMappingLifetime(30); got != 5*time.Minute {
++		t.Fatalf("reverseMappingLifetime(30) = %v, want 5m", got)
++	}
++	if got := reverseMappingLifetime(600); got != 10*time.Minute {
++		t.Fatalf("reverseMappingLifetime(600) = %v, want 10m", got)
++	}
++}

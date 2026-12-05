@@ -19,17 +19,31 @@ import (
 )
 
 const (
-	typeMobileUnderlayDNS     = "xdial-underlay"
-	mobileUnderlayDNSTimeout  = 5 * time.Second
-	mobileUnderlayDNSSlots    = 32
-	mobileUnderlayDNSBufBytes = 4096
+	typeMobileUnderlayDNS        = "xdial-underlay"
+	mobileUnderlayAddressTimeout = 5 * time.Second
+	mobileUnderlayRecordTimeout  = 1500 * time.Millisecond
+	mobileUnderlayAddressSlots   = 64
+	mobileUnderlayRecordSlots    = 32
+	mobileUnderlayDNSBufBytes    = 4096
 )
 
 var (
 	errMobileUnderlayDNSNoData      = errors.New("mobile underlay DNS returned no data")
 	errMobileUnderlayDNSUnavailable = errors.New("mobile underlay DNS interface is unavailable")
-	mobileUnderlayDNSSemaphore      = make(chan struct{}, mobileUnderlayDNSSlots)
+	mobileUnderlayAddressSemaphore  = make(chan struct{}, mobileUnderlayAddressSlots)
+	mobileUnderlayRecordSemaphore   = make(chan struct{}, mobileUnderlayRecordSlots)
 )
+
+func mobileUnderlayQueryBudget(question mDNS.Question) (chan struct{}, time.Duration) {
+	if question.Qclass == mDNS.ClassINET &&
+		(question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA) {
+		return mobileUnderlayAddressSemaphore, mobileUnderlayAddressTimeout
+	}
+	// Isolate auxiliary RR queries (such as HTTPS/Type 65 emitted by iOS for every
+	// host) into their own shorter-timeout pool so domestic resolvers that drop or
+	// stall Type 65 cannot starve A/AAAA lookups.
+	return mobileUnderlayRecordSemaphore, mobileUnderlayRecordTimeout
+}
 
 type mobileUnderlayDNSServerOptions struct {
 	Fallback string `json:"fallback,omitempty"`
@@ -157,13 +171,13 @@ func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message
 		// back into the Network Extension's 198.18.0.2 DNS and loop.
 		return nil, errMobileUnderlayDNSUnavailable
 	}
+	semaphore, timeout := mobileUnderlayQueryBudget(question)
 	select {
-	case mobileUnderlayDNSSemaphore <- struct{}{}:
-		defer func() { <-mobileUnderlayDNSSemaphore }()
+	case semaphore <- struct{}{}:
+		defer func() { <-semaphore }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	timeout := mobileUnderlayDNSTimeout
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
