@@ -20,6 +20,9 @@ final class StoreUpdateRecoveryCoordinator {
     private init() {}
 
     #if XDIAL_STORE
+    private static let registeredAgentFingerprintKey = "xdial.store-update-recovery.registered-fingerprint"
+    private var updatingAgentRegistration = false
+
     private var currentFingerprint: String {
         StoreBundleFingerprint.compute(bundleURL: Bundle.main.bundleURL) ?? ""
     }
@@ -55,7 +58,7 @@ final class StoreUpdateRecoveryCoordinator {
                 lastRecoveryAttemptAt: previous?.lastRecoveryAttemptAt,
                 updatedAt: Date()
             ))
-            registerAgentIfNeeded()
+            registerAgentIfNeeded(for: fingerprint)
             return .reconnect(scenarioID: scenarioID)
         }
 
@@ -88,7 +91,7 @@ final class StoreUpdateRecoveryCoordinator {
             lastRecoveryAttemptAt: preserve ? previous?.lastRecoveryAttemptAt : nil,
             updatedAt: Date()
         ))
-        registerAgentIfNeeded()
+        registerAgentIfNeeded(for: fingerprint)
     }
 
     func noteDisconnected() {
@@ -136,17 +139,38 @@ final class StoreUpdateRecoveryCoordinator {
         }
     }
 
-    private func registerAgentIfNeeded() {
-        guard #available(macOS 13.0, *) else { return }
+    private func registerAgentIfNeeded(for fingerprint: String) {
+        guard !updatingAgentRegistration else { return }
+        updatingAgentRegistration = true
+        Task {
+            defer { updatingAgentRegistration = false }
+            await updateAgentRegistration(for: fingerprint)
+        }
+    }
+
+    private func updateAgentRegistration(for fingerprint: String) async {
         let service = SMAppService.agent(plistName: Self.agentPlistName)
         let statusBefore = service.status
-        guard StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(
-            status: Self.registrationStatus(from: statusBefore)
-        ) else {
-            return
-        }
+        let action = StoreUpdateRecoveryPolicy.launchAgentRegistrationAction(
+            status: Self.registrationStatus(from: statusBefore),
+            currentFingerprint: fingerprint,
+            registeredFingerprint: UserDefaults.standard.string(forKey: Self.registeredAgentFingerprintKey)
+        )
+        guard action != .keep else { return }
         do {
+            if action == .replaceEnabled {
+                // Wait until the old executable is gone before registering its replacement.
+                do {
+                    try await service.unregister()
+                } catch where ServiceManagementErrorDiagnostics.matches(
+                    error, domain: SMAppServiceErrorDomain, code: kSMErrorJobNotFound
+                ) {
+                    // The old job was already removed during installation.
+                }
+                guard service.status != .requiresApproval else { return }
+            }
             try service.register()
+            UserDefaults.standard.set(fingerprint, forKey: Self.registeredAgentFingerprintKey)
             appLog(
                 "store update recovery: LaunchAgent registered "
                     + "statusBefore=\(statusBefore.rawValue) "
@@ -165,7 +189,7 @@ final class StoreUpdateRecoveryCoordinator {
                 return
             }
             appLog(
-                "store update recovery: LaunchAgent register failed "
+                "store update recovery: LaunchAgent registration update failed "
                     + "statusBefore=\(statusBefore.rawValue) "
                     + "statusAfter=\(statusAfter.rawValue) "
                     + "\(ServiceManagementErrorDiagnostics.summary(error)) "
@@ -201,19 +225,18 @@ final class StoreUpdateRecoveryAgent {
     )
     private let appBundleURL: URL
     private let bundleIdentifier: String
-    private let selfPID: Int32
     private let launchedFingerprint: String?
     private let workQueue = DispatchQueue(
         label: "com.xd.xdial.store-update-recovery",
         qos: .utility
     )
     private var recoveryGeneration: UInt64 = 0
-    private var workspaceObserver: NSObjectProtocol?
+    private var hostObservation: NSKeyValueObservation?
 
     static func run() -> Never {
         let agent = StoreUpdateRecoveryAgent()
         agent.start()
-        RunLoop.main.run()
+        withExtendedLifetime(agent) { RunLoop.main.run() }
         exit(0)
     }
 
@@ -221,26 +244,16 @@ final class StoreUpdateRecoveryAgent {
         self.appBundleURL = Bundle.main.bundleURL
         self.bundleIdentifier = Bundle.main.bundleIdentifier
             ?? XDialBuildIdentity.applicationIdentifier
-        self.selfPID = getpid()
         self.launchedFingerprint = StoreBundleFingerprint.compute(bundleURL: Bundle.main.bundleURL)
     }
 
     private func start() {
-        logger.info("store update recovery agent started pid=\(self.selfPID)")
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
-            guard let self,
-                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
-                    as? NSRunningApplication,
-                  app.bundleIdentifier == self.bundleIdentifier,
-                  app.processIdentifier != self.selfPID
-            else {
-                return
-            }
-            self.logger.info("observed host termination pid=\(app.processIdentifier)")
+        logger.info("store update recovery agent started pid=\(getpid())")
+        hostObservation = NSWorkspace.shared.observeStoreHostExit(
+            bundleIdentifier: bundleIdentifier
+        ) { [weak self] pid in
+            guard let self else { return }
+            self.logger.notice("observed host termination pid=\(pid)")
             self.beginRecoveryLoop(trigger: "host-terminated")
         }
 
@@ -274,7 +287,7 @@ final class StoreUpdateRecoveryAgent {
 
         let state = StoreUpdateRecoveryStore.load()
         let onDiskFingerprint = StoreBundleFingerprint.compute(bundleURL: appBundleURL)
-        let hostRunning = isHostRunning()
+        let hostRunning = NSWorkspace.shared.storeHostPID(bundleIdentifier: bundleIdentifier) != nil
         let now = Date()
 
         let action = StoreUpdateRecoveryPolicy.evaluateAgent(
@@ -413,14 +426,6 @@ final class StoreUpdateRecoveryAgent {
                 elapsedSeconds: elapsedSeconds + delay
             )
         }
-    }
-
-    private func isHostRunning() -> Bool {
-        NSRunningApplication
-            .runningApplications(withBundleIdentifier: bundleIdentifier)
-            .contains { app in
-                app.processIdentifier != selfPID && !app.isTerminated
-            }
     }
 }
 #endif

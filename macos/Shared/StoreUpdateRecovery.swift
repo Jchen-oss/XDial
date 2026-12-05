@@ -129,19 +129,28 @@ enum StoreUpdateRecoveryPolicy {
         case unknown
     }
 
-    /// Returns true when the recovery LaunchAgent should call `register()`.
-    ///
-    /// On macOS, a bundled `SMAppService.agent` that has never been registered
-    /// with `backgroundtaskmanagementd` reports `.notFound` (`BTMErrorDomain -95`)
-    /// rather than `.notRegistered`. Both states require initial registration.
-    static func shouldRegisterLaunchAgent(
-        status: LaunchAgentRegistrationStatus
-    ) -> Bool {
+    enum LaunchAgentRegistrationAction {
+        case keep, register, replaceEnabled
+    }
+
+    static func launchAgentRegistrationAction(
+        status: LaunchAgentRegistrationStatus,
+        currentFingerprint: String,
+        registeredFingerprint: String?
+    ) -> LaunchAgentRegistrationAction {
         switch status {
+        // A bundled agent that BTM has never registered may also report notFound.
         case .notRegistered, .notFound:
-            return true
-        case .enabled, .requiresApproval, .unknown:
-            return false
+            return .register
+        case .enabled:
+            // A legacy agent can survive the bundle swap and miss the host exit.
+            // Missing registration metadata is expected on its first upgrade.
+            if !currentFingerprint.isEmpty && currentFingerprint != registeredFingerprint {
+                return .replaceEnabled
+            }
+            return .keep
+        case .requiresApproval, .unknown:
+            return .keep
         }
     }
 

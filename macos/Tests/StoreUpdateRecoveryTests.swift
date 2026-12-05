@@ -314,21 +314,22 @@ final class StoreUpdateRecoveryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
-    func testLaunchAgentRegistrationPolicyRegistersNotRegisteredAndNotFound() {
-        XCTAssertTrue(
-            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .notRegistered)
-        )
-        XCTAssertTrue(
-            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .notFound)
-        )
-        XCTAssertFalse(
-            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .enabled)
-        )
-        XCTAssertFalse(
-            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .requiresApproval)
-        )
-        XCTAssertFalse(
-            StoreUpdateRecoveryPolicy.shouldRegisterLaunchAgent(status: .unknown)
-        )
+    func testAgentRegistrationReplacesOnlyEnabledOutdatedOrLegacyJobs() {
+        func action(
+            _ status: StoreUpdateRecoveryPolicy.LaunchAgentRegistrationStatus,
+            current: String = "new", registered: String? = nil
+        ) -> StoreUpdateRecoveryPolicy.LaunchAgentRegistrationAction {
+            StoreUpdateRecoveryPolicy.launchAgentRegistrationAction(
+                status: status, currentFingerprint: current, registeredFingerprint: registered
+            )
+        }
+        XCTAssertEqual(action(.notRegistered), .register)
+        XCTAssertEqual(action(.notFound), .register)
+        XCTAssertEqual(action(.enabled), .replaceEnabled)
+        XCTAssertEqual(action(.enabled, registered: "old"), .replaceEnabled)
+        XCTAssertEqual(action(.enabled, registered: "new"), .keep)
+        XCTAssertEqual(action(.enabled, current: "", registered: "old"), .keep)
+        XCTAssertEqual(action(.requiresApproval, registered: "old"), .keep)
+        XCTAssertEqual(action(.unknown), .keep)
     }
 }

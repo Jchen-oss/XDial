@@ -44,7 +44,7 @@ enum InstallationLaunchFixture {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         try runInstallation(in: root, replacingExisting: false)
         try runInstallation(in: root, replacingExisting: true)
-        print("installation LaunchServices tests passed (2 real app launches)")
+        print("installation LaunchServices tests passed (observed both LSUIElement launches and exits)")
     }
 
     private static func runFixtureApplication() {
@@ -69,8 +69,15 @@ enum InstallationLaunchFixture {
             } catch {
                 exit(3)
             }
-            // Let LaunchServices observe launch completion, then exit ourselves.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) }
+            // Keep the app alive until the parent has armed the exit observer.
+            // A failed test must still let the fixture exit on its own.
+            let timeout = ProcessInfo.processInfo.systemUptime + 20
+            _ = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+                if FileManager.default.fileExists(atPath: reportURL.appendingPathExtension("observed").path) {
+                    exit(0)
+                }
+                if ProcessInfo.processInfo.systemUptime >= timeout { exit(4) }
+            }
         }
         application.run()
     }
@@ -130,6 +137,9 @@ enum InstallationLaunchFixture {
         try setQuarantine(quarantine, at: executable)
         if replacingExisting {
             try fileManager.copyItem(at: source, to: destination)
+            // Model an already quarantined installation independently of the
+            // flags FileManager sets while copying a bundle.
+            try setQuarantine(quarantine, at: destination)
             try require(
                 try quarantineData(at: destination) == quarantine,
                 "replacement did not begin with quarantined destination"
@@ -170,6 +180,13 @@ enum InstallationLaunchFixture {
             isInstalledSuccessor: true
         )
         configuration.arguments += [fixtureArgument, reportArgument, reportURL.path]
+        var exitedPIDs: [pid_t] = []
+        func observeExit() -> NSKeyValueObservation {
+            NSWorkspace.shared.observeStoreHostExit(bundleIdentifier: identifier) { exitedPIDs.append($0) }
+        }
+        // Exercise both agent startup orders against a real LSUIElement app.
+        var observation = replacingExisting ? nil : observeExit()
+        defer { observation?.invalidate() }
         let completion = DispatchSemaphore(value: 0)
         let result = LaunchResult()
         NSWorkspace.shared.openApplication(
@@ -185,15 +202,15 @@ enum InstallationLaunchFixture {
         let (application, launchError) = result.snapshot()
         if let launchError { throw launchError }
         guard let application else { throw failure("no launched fixture process") }
-        let deadline = ProcessInfo.processInfo.systemUptime + 10
-        while kill(application.processIdentifier, 0) == 0,
-              ProcessInfo.processInfo.systemUptime < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        let pid = application.processIdentifier
+        try waitFor("fixture missing from runningApplications") {
+            NSWorkspace.shared.storeHostPID(bundleIdentifier: identifier) == pid
         }
-        try require(
-            kill(application.processIdentifier, 0) != 0 && errno == ESRCH,
-            "fixture did not exit itself"
-        )
+        if replacingExisting { observation = observeExit() }
+        try Data().write(to: reportURL.appendingPathExtension("observed"))
+        try waitFor("did not observe LSUIElement fixture exit exactly once") {
+            exitedPIDs == [pid] && kill(pid, 0) != 0 && errno == ESRCH
+        }
         let report = try JSONDecoder().decode(
             LaunchReport.self, from: Data(contentsOf: reportURL)
         )
@@ -260,6 +277,14 @@ enum InstallationLaunchFixture {
 
     private static func canonical(_ url: URL) -> URL {
         url.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    private static func waitFor(_ message: String, until ready: () -> Bool) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !ready() {
+            try require(ProcessInfo.processInfo.systemUptime < deadline, message)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+        }
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

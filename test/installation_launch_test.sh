@@ -18,9 +18,12 @@ cleanup() {
 trap cleanup EXIT
 
 xcrun swiftc \
+    "$repository_root/macos/Shared/XDialBuildIdentity.swift" \
+    "$repository_root/macos/Shared/ApplicationBundleInfo.swift" \
     "$repository_root/macos/Shared/ApplicationInstallationQuarantine.swift" \
     "$repository_root/macos/Shared/InstallationTransaction.swift" \
     "$repository_root/macos/Sources/XDial/ApplicationLaunchPolicy.swift" \
+    "$repository_root/macos/Sources/XDial/StoreUpdateHostProcess.swift" \
     "$repository_root/test/fixtures/InstallationLaunchFixture.swift" \
     -o "$test_root/installation-launch-test"
 
