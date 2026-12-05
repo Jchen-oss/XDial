@@ -943,8 +943,11 @@ func TestGenerateNEMode(t *testing.T) {
 	if _, ok := tun["address"]; !ok {
 		t.Error("NE tun should keep address")
 	}
-	if _, ok := tun["mtu"]; !ok {
-		t.Error("NE tun should keep mtu")
+	if mtu, ok := tun["mtu"].(float64); !ok || int(mtu) != 4064 {
+		t.Errorf("NE tun mtu = %v, want 4064", tun["mtu"])
+	}
+	if cfg.DNS["reverse_mapping"] != true {
+		t.Errorf("NE dns reverse_mapping = %v, want true", cfg.DNS["reverse_mapping"])
 	}
 	for _, k := range []string{"auto_route", "strict_route", "route_exclude_address"} {
 		if _, ok := tun[k]; ok {

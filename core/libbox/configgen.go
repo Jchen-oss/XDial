@@ -2098,6 +2098,24 @@ func convertTextRuleSet(content []byte) ([]byte, error) {
 			return nil, fmt.Errorf("exclusion rules are unsupported")
 		}
 
+		// Import the domain selectors. The Scenario determines the DNS server.
+		if selectors, ok := strings.CutPrefix(line, "server=/"); ok {
+			separator := strings.LastIndexByte(selectors, '/')
+			if separator < 0 {
+				return nil, fmt.Errorf("invalid dnsmasq rule")
+			}
+			upstream := strings.TrimSpace(selectors[separator+1:])
+			if upstream == "" || upstream == "#" {
+				return nil, fmt.Errorf("unsupported dnsmasq upstream")
+			}
+			for domain := range strings.SplitSeq(selectors[:separator], "/") {
+				if appendDomain(&domainSuffixes, suffixSeen, domain) != nil {
+					return nil, fmt.Errorf("invalid dnsmasq rule")
+				}
+			}
+			continue
+		}
+
 		if parts := strings.Split(line, ","); len(parts) > 1 {
 			kind := strings.ToUpper(strings.TrimSpace(parts[0]))
 			value := strings.TrimSpace(parts[1])

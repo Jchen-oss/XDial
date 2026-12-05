@@ -192,6 +192,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     // MARK: - startTunnel
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        LibboxApplyTunnelMemoryLimit()
         let completion = StartCompletionGate(completionHandler)
         let generation = beginLifecycleAttempt(completion: completion)
         beginAttempt(options?["attemptID"] as? String ?? "")
@@ -1510,7 +1511,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         settings.dnsSettings = dns
 
-        settings.mtu = 9000 // 与 buildTUNInbound 的 mtu 对齐
+        settings.mtu = 4064 // 与 buildTUNInbound 的 NE mtu 对齐（4096 - UTUN_IF_HEADROOM_SIZE）
 
         return settings
     }

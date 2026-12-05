@@ -724,11 +724,44 @@ func TestMaterializeNERuleSetsConvertsPlainText(t *testing.T) {
 	}
 }
 
+func TestConvertTextRuleSetSupportsDnsmasqChinaList(t *testing.T) {
+	input := strings.Join([]string{
+		"# felixonmars/dnsmasq-china-list",
+		"server=/douyincdn.com/jinritemai.com/114.114.114.114",
+		"server=/DOUYINCDN.COM/223.5.5.5",
+	}, "\n")
+	converted, err := convertTextRuleSet([]byte(input))
+	if err != nil {
+		t.Fatalf("convertTextRuleSet dnsmasq-china-list failed: %v", err)
+	}
+	var document struct {
+		Version int `json:"version"`
+		Rules   []struct {
+			Domain       []string `json:"domain"`
+			DomainSuffix []string `json:"domain_suffix"`
+			IPCIDR       []string `json:"ip_cidr"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(converted, &document); err != nil {
+		t.Fatalf("unmarshal converted rule set: %v", err)
+	}
+	wantSuffix := []string{"douyincdn.com", "jinritemai.com"}
+	if len(document.Rules) != 1 || !equalStrings(document.Rules[0].DomainSuffix, wantSuffix) {
+		t.Fatalf("unexpected converted dnsmasq rules: %+v", document.Rules)
+	}
+}
+
 func TestConvertTextRuleSetRejectsUnsupportedSemantics(t *testing.T) {
 	for _, input := range []string{
 		"@@||allowed.example^",
 		"PROCESS-NAME,secret-app",
 		"not a domain",
+		"server=//114.114.114.114",
+		"server=/missing-trailing-slash",
+		"server=/example.com/",
+		"server=/example.com/#",
+		"server=/example.com//114.114.114.114",
+		"server=/example.com/*.other.example/114.114.114.114",
 	} {
 		if _, err := convertTextRuleSet([]byte(input)); err == nil {
 			t.Fatalf("expected %q to be rejected", input)
