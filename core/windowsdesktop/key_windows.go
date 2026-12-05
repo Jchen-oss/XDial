@@ -16,30 +16,36 @@ import (
 // the service.
 type DPAPIKeys struct{ Dir string }
 
+// LoadKey returns the library key. The store asks for create only while it
+// holds the library lock and no library file exists, so a missing or damaged
+// key at that point protects nothing and is replaced. Without create, a
+// damaged key stays an error: the library sealed with it must not be
+// silently orphaned.
 func (k DPAPIKeys) LoadKey(create bool) ([]byte, error) {
 	path := filepath.Join(k.Dir, "library.key")
 	blob, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if !create {
-			return nil, ErrUnreadable
+	if err == nil && len(blob) > 0 {
+		key, openErr := unprotectKey(blob)
+		if openErr == nil || !create {
+			return key, openErr
 		}
-		key := make([]byte, 32)
-		if _, err = rand.Read(key); err != nil {
-			return nil, err
-		}
-		protected, err := protectKey(key)
-		if err != nil {
-			return nil, err
-		}
-		if err = os.WriteFile(path, protected, 0o600); err != nil {
-			return nil, err
-		}
-		return key, nil
-	}
-	if err != nil || len(blob) == 0 {
+	} else if !create {
+		return nil, ErrUnreadable
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, ErrUnreadable
 	}
-	return unprotectKey(blob)
+	key := make([]byte, 32)
+	if _, err = rand.Read(key); err != nil {
+		return nil, err
+	}
+	protected, err := protectKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if err = writeFileAtomic(path, protected); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 func protectKey(plain []byte) ([]byte, error) {

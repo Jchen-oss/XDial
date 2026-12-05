@@ -55,6 +55,10 @@ func Explain(code string) string {
 		return "服务不在可接受这个操作的状态"
 	case "profile_exceeds_control_limit":
 		return "配置超过控制接口大小限制"
+	case "profile_contains_local_path":
+		return "配置里含有本机文件路径或进程号，不能交给服务"
+	case "configuration_busy":
+		return "配置库正被其他程序占用，原文件未改动，请稍后再试"
 	case "service_unavailable":
 		return "服务未运行，或管道与服务账号不匹配"
 	case "configuration_unreadable":
@@ -248,7 +252,7 @@ func (c *Controller) Import(ctx context.Context, raw, name string) (View, error)
 		return c.fail(ErrUnreadable)
 	}
 	if err := c.store.ImportProfile(raw, name); err != nil {
-		if errors.Is(err, ErrConflict) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrAbsent) {
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrAbsent) || errors.Is(err, ErrBusy) {
 			return c.fail(err)
 		}
 		view := c.Snapshot(ctx)
@@ -299,6 +303,8 @@ func (c *Controller) fail(err error) (View, error) {
 		view.Code = "configuration_conflict"
 	case errors.Is(err, ErrNoScenario):
 		view.Code = "no_scenario"
+	case errors.Is(err, ErrBusy):
+		view.Code = "configuration_busy"
 	case errors.Is(err, ErrAbsent), errors.Is(err, ErrUnreadable):
 		view.Code = "configuration_unreadable"
 	default:
@@ -347,20 +353,57 @@ func viewFrom(status Status, scenes []Scenario, code string) View {
 	return view
 }
 
-// RejectPath reports whether a payload looks like a filesystem path or an
-// identity claim. The desktop must not send either to the service.
-func RejectPath(payload string) bool {
-	if payload == "" {
-		return false
+// controlProfileCode checks a runtime profile before it crosses the control
+// pipe. It returns "" when the profile may be sent, otherwise the code the
+// window shows. Local file paths and process IDs never travel to the service;
+// the check looks at decoded JSON keys and string values, so escape sequences
+// such as "a:\\n" inside ordinary strings are not mistaken for paths.
+func controlProfileCode(profile string) string {
+	if profileTooLarge(profile) {
+		return "profile_exceeds_control_limit"
 	}
-	if strings.Contains(payload, ":\\") {
-		return true
+	decoder := json.NewDecoder(strings.NewReader(profile))
+	decoder.UseNumber()
+	var root any
+	if decoder.Decode(&root) != nil || decoder.More() {
+		return "invalid_profile"
 	}
-	if strings.Contains(strings.ToLower(payload), "\"pid\"") {
-		return true
+	if carriesLocalPath(root) {
+		return "profile_contains_local_path"
+	}
+	return ""
+}
+
+func carriesLocalPath(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			if strings.EqualFold(key, "pid") || carriesLocalPath(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if carriesLocalPath(child) {
+				return true
+			}
+		}
+	case string:
+		return isWindowsLocalPath(v)
 	}
 	return false
 }
+
+// isWindowsLocalPath matches drive-absolute paths (C:\x, C:/x) and UNC or
+// device paths (\\server\share, \\?\C:\x). URLs such as https://host are not paths.
+func isWindowsLocalPath(s string) bool {
+	if len(s) >= 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		c := s[0] | 0x20
+		return c >= 'a' && c <= 'z'
+	}
+	return strings.HasPrefix(s, `\\`)
+}
+
 func profileTooLarge(profile string) bool {
 	return profile == "" || len(profile) >= controlpipe.MaxFrame
 }
