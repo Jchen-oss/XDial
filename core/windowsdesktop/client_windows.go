@@ -31,8 +31,8 @@ func (e Endpoint) Call(ctx context.Context, operation string, status Status, pro
 		Profile          json.RawMessage `json:"profile,omitempty"`
 	}{ExpectedInstance: status.Instance, ExpectedRevision: status.Revision}
 	if operation != "disconnect" {
-		if profileTooLarge(profile) || RejectPath(profile) {
-			return "", Status{}, &OpError{Code: "profile_exceeds_control_limit"}
+		if code := controlProfileCode(profile); code != "" {
+			return "", Status{}, &OpError{Code: code}
 		}
 		body.Profile = json.RawMessage(profile)
 	}

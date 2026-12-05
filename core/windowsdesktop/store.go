@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/kafeifei/xdial/core/config"
 )
@@ -25,7 +26,10 @@ const (
 )
 
 var (
-	ErrAbsent     = errors.New("configuration absent")
+	ErrAbsent = errors.New("configuration absent")
+	// ErrBusy means another program held the library file while it was being
+	// replaced. The original file is intact and the operation can be retried.
+	ErrBusy       = errors.New("configuration busy")
 	ErrUnreadable = errors.New("configuration unreadable")
 	ErrConflict   = errors.New("configuration conflict")
 	ErrNoScenario = errors.New("no scenario")
@@ -69,7 +73,7 @@ func Load(dir string, keys KeyStore) (*Store, error) {
 		return nil, ErrUnreadable
 	}
 	store := &Store{dir: dir, keys: keys}
-	sealed, err := readSealed(store.libraryPath())
+	sealed, err := store.readShared()
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +193,30 @@ func (s *Store) lockLibrary() (*os.File, []byte, error) {
 	return file, current, nil
 }
 
+// readShared reads the sealed library under the same lock writers hold, so
+// a reader never keeps the file open while another XDial process replaces
+// it. A missing configuration directory reads as an absent library.
+func (s *Store) readShared() ([]byte, error) {
+	file, err := os.OpenFile(filepath.Join(s.dir, lockFileName), os.O_CREATE|os.O_RDWR, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		return readSealed(s.libraryPath())
+	}
+	if err != nil {
+		return nil, ErrUnreadable
+	}
+	defer file.Close()
+	if err = lockFile(file); err != nil {
+		return nil, ErrUnreadable
+	}
+	defer unlockFile(file)
+	return readSealed(s.libraryPath())
+}
+
 func (s *Store) writeLocked(text string, creating bool) error {
 	key, err := s.keys.LoadKey(creating)
+	if errors.Is(err, ErrBusy) {
+		return err
+	}
 	if err != nil {
 		return ErrUnreadable
 	}
@@ -389,6 +415,21 @@ func readSealed(path string) ([]byte, error) {
 }
 
 func writeSealed(path string, sealed []byte) error {
+	return writeFileAtomic(path, sealed)
+}
+
+// renameFile is replaced in tests to simulate another process holding the
+// destination open.
+var renameFile = os.Rename
+
+const renameAttempts = 10
+
+// writeFileAtomic writes data to a sibling temporary file, syncs it, and
+// replaces path. An interruption leaves either the old file or the new one,
+// never a partial file. On Windows a reader without FILE_SHARE_DELETE can
+// briefly block the replacement; that is retried and then reported as
+// ErrBusy with the original file intact.
+func writeFileAtomic(path string, data []byte) error {
 	temp := path + ".tmp"
 	if info, err := os.Lstat(temp); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
@@ -409,7 +450,7 @@ func writeSealed(path string, sealed []byte) error {
 			os.Remove(temp)
 		}
 	}()
-	if _, err = file.Write(sealed); err != nil {
+	if _, err = file.Write(data); err != nil {
 		return err
 	}
 	if err = file.Sync(); err != nil {
@@ -418,8 +459,14 @@ func writeSealed(path string, sealed []byte) error {
 	if err = file.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(temp, path); err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		if err = renameFile(temp, path); err == nil {
+			break
+		}
+		if attempt+1 >= renameAttempts {
+			return fmt.Errorf("%w: %v", ErrBusy, err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	ok = true
 	return nil
