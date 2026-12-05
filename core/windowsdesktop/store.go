@@ -214,6 +214,9 @@ func (s *Store) readShared() ([]byte, error) {
 
 func (s *Store) writeLocked(text string, creating bool) error {
 	key, err := s.keys.LoadKey(creating)
+	if errors.Is(err, ErrBusy) {
+		return err
+	}
 	if err != nil {
 		return ErrUnreadable
 	}

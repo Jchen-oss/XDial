@@ -6,7 +6,7 @@
 
 - 管道名和服务账号 SID 必须来自安装事务，不能扫描发现，也不能从管道响应接受。
 - 配置库是 `profiles.enc`，信封与 macOS / Linux 相同：`XDial Profile Library v1` 的 AES-GCM。密钥用当前用户的 DPAPI 保护，不传给服务。
-- 导入只在本地读用户选择的文件内容。文件路径、PID、路径字符串不会作为控制载荷交给服务。发送前逐个字段检查盘符路径、UNC 路径和 `pid` 键，命中时报 `profile_contains_local_path`。
+- 导入只在本地读用户选择的文件内容。文件路径、PID、路径字符串不会作为控制载荷交给服务。发送前解析配置，在键名和字符串值的任意位置查找盘符路径、UNC 路径和 `file:` 地址，并拒绝 `pid` 键；命中时报 `profile_contains_local_path`。
 - 配置库和密钥都先写临时文件再替换；读写都持有 `profiles.lock`。替换被其他程序占用时报 `configuration_busy`，原文件不变，可以重试。
 - 界面不保存第二套连接状态机，不选择出口或 DNS。场景切换把新的 Profile 交给服务；旧连接在服务提交前继续承载。
 - 当前服务入口是 `ingress_unavailable` / `wfp-absent`。窗口和状态输出必须把“流量没有被接管”写清楚，不能显示成透明接入已完成。

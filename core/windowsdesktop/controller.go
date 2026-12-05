@@ -378,7 +378,7 @@ func carriesLocalPath(value any) bool {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
-			if strings.EqualFold(key, "pid") || carriesLocalPath(child) {
+			if strings.EqualFold(key, "pid") || containsLocalPath(key) || carriesLocalPath(child) {
 				return true
 			}
 		}
@@ -389,20 +389,40 @@ func carriesLocalPath(value any) bool {
 			}
 		}
 	case string:
-		return isWindowsLocalPath(v)
+		return containsLocalPath(v)
 	}
 	return false
 }
 
-// isWindowsLocalPath matches drive-absolute paths (C:\x, C:/x) and UNC or
-// device paths (\\server\share, \\?\C:\x). URLs such as https://host are not paths.
-func isWindowsLocalPath(s string) bool {
-	if len(s) >= 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
-		c := s[0] | 0x20
-		return c >= 'a' && c <= 'z'
+// containsLocalPath looks anywhere in a decoded key or string for a local
+// filesystem reference: a file: URL, a drive path (C:\x, or C:/x when the
+// drive letter starts a word, so https://host is not one), or a UNC/device
+// prefix (\\). Decoded text only holds a backslash when the JSON escaped one,
+// so escapes such as "a:\n" do not match.
+func containsLocalPath(s string) bool {
+	if strings.Contains(strings.ToLower(s), "file:") || strings.Contains(s, `\\`) {
+		return true
 	}
-	return strings.HasPrefix(s, `\\`)
+	for i := 1; i+1 < len(s); i++ {
+		if s[i] != ':' || !isASCIILetter(s[i-1]) {
+			continue
+		}
+		if s[i+1] == '\\' {
+			return true
+		}
+		if s[i+1] == '/' && (i == 1 || !isASCIIAlnum(s[i-2])) {
+			return true
+		}
+	}
+	return false
 }
+
+func isASCIILetter(c byte) bool {
+	c |= 0x20
+	return c >= 'a' && c <= 'z'
+}
+
+func isASCIIAlnum(c byte) bool { return isASCIILetter(c) || (c >= '0' && c <= '9') }
 
 func profileTooLarge(profile string) bool {
 	return profile == "" || len(profile) >= controlpipe.MaxFrame

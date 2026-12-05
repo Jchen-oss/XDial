@@ -69,3 +69,14 @@ func TestStoreWithDPAPIKeysSurvivesReopen(t *testing.T) {
 		t.Fatal("library changed across reopen")
 	}
 }
+
+func TestBlockedKeyReplaceReportsBusy(t *testing.T) {
+	dir := t.TempDir()
+	blockRename(t, -1)
+	if _, err := (DPAPIKeys{Dir: dir}).LoadKey(true); !errors.Is(err, ErrBusy) {
+		t.Fatalf("key replace while blocked: %v", err)
+	}
+	if _, err := LoadOrCreate(dir, DPAPIKeys{Dir: dir}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("library create while key replace blocked: %v", err)
+	}
+}

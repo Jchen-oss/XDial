@@ -19,6 +19,13 @@ func TestControlProfileCodeChecksFieldsNotRawText(t *testing.T) {
 		{"forward-slash drive path", `{"rules":[{"path":"d:/rules.srs"}]}`, "profile_contains_local_path"},
 		{"unc path", `{"path":"\\\\server\\share\\x"}`, "profile_contains_local_path"},
 		{"pid key", `{"route":{"PID":42}}`, "profile_contains_local_path"},
+		{"path inside a string", `{"name":"backup C:\\Users\\me\\x.txt"}`, "profile_contains_local_path"},
+		{"path as a key", `{"C:\\Users\\me\\x.txt":true}`, "profile_contains_local_path"},
+		{"file url with drive", `{"url":"file://C:\\rules.srs"}`, "profile_contains_local_path"},
+		{"file url triple slash", `{"url":"FILE:///c:/rules.srs"}`, "profile_contains_local_path"},
+		{"drive after separator", `{"url":"x;d:/rules.srs"}`, "profile_contains_local_path"},
+		{"scheme-like word", `{"note":"see https://example.com and mailto:a@b"}`, ""},
+		{"time of day", `{"note":"10:30 at noon"}`, ""},
 		{"invalid json", `{"a":`, "invalid_profile"},
 		{"trailing data", `{} {}`, "invalid_profile"},
 		{"empty", ``, "profile_exceeds_control_limit"},
@@ -116,5 +123,16 @@ func TestLoadMissingDirectoryIsAbsentAndCreatesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read created the directory: %v", err)
+	}
+}
+
+type busyKeys struct{}
+
+func (busyKeys) LoadKey(bool) ([]byte, error) { return nil, ErrBusy }
+
+func TestCreatingLibraryKeepsBusyKeyError(t *testing.T) {
+	_, err := LoadOrCreate(t.TempDir(), busyKeys{})
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("busy key reported as %v", err)
 	}
 }
