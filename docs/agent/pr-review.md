@@ -33,6 +33,12 @@
    - 命中非组织外部 fork PR 策略时直接执行 `scan.py handle-external`，**0 Token 消耗、不建会话**。
    - 没有新状态变化或处于纯等待态（如草稿、`on-hold`、CI 仍在正常排队、GitHub 临时 `mergeable=UNKNOWN` 重算中、作者尚未处理完 CI 失败、未解决线程或合并冲突且未超 SLA）时直接退出，**0 Token 消耗**。
    - 仅当存在待执行动作（需放行 fork CI、作者已清零问题可做最终审核、可合并、需找 Dash 确认）或首次触发某条 SLA 提醒时，通过 `sessions.dispatch` 创建或唤醒该 PR 的专属 Cindy 会话（标题 `XDial PR #<number> 审核`）。
+
+## 本机副作用边界
+
+PR 扫描和审核会话只读取 GitHub 状态、审阅代码并运行可在 CI 隔离完成的检查。它们不得执行 `make restart`、把 App 安装到 `/Applications`、注销或注册本机 helper，或操作网络扩展。
+
+LaunchServices 夹具由 GitHub macOS CI 的临时目录测试覆盖。真实 Debug 安装、后台服务批准、网络扩展重启和 TestFlight 升级只在专用 macOS 验证机上执行，不在日常使用的笔记本上执行。
 3. **独立审核 Agent**：
    - 收到派发后先核对实时 PR 状态与 `head SHA`，严格按本手册执行只读代码审查、分类、通过 `scan.py post-review --sync-labels` 提交规范 Review、放行 CI、向 Dash 汇报或调用 `scan.py merge` 合入。
    - 派发会话无绑定的 schedule run，不调用 `schedule_notify_current_run` / `schedule_silence_current_run`。

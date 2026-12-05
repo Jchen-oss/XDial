@@ -116,8 +116,13 @@ make app-debug MACOS_DEBUG_XCODEBUILD_FLAGS="-allowProvisioningUpdates \
 |---|---|
 | `make app` / `make app-debug` | 构建并校验 Debug 开发候选包，不替换 `/Applications`，不启动 App |
 | 候选包的 `Contents/MacOS/XDial --install-only` | 安装到该通道的 `/Applications` 路径；替换时终止同通道旧 App，并维护旧 helper；不启动后继 App |
-| `make restart` | 完整构建 Debug 后退出旧 Debug、安装、启动最终 App，等待安装与连接意图收敛 |
+| `make restart` | 完整构建 Debug 后退出旧 Debug、安装、启动最终 App，等待安装与连接意图收敛。只在专用 macOS 验证机或明确的人工验收中执行 |
 | 从 `/Applications` 外正常启动 App | 自动定位、替换同通道安装并启动最终 App，不是隔离的源码运行 |
+
+GitHub Actions、PR 审核自动化和其他带有 `CI=true`、`GITHUB_ACTIONS=true` 或
+`CINDY_AUTOMATION=1` 的自动化环境会拒绝执行 `make restart`。这些环境使用
+`make app`、XCTest 和临时 LaunchServices 夹具完成无副作用验证。真实安装升级、后台服务批准、
+网络扩展重启以及 TestFlight 后台更新必须放在独立的 macOS 验证机上，避免影响日常使用的笔记本。
 
 `make restart` 在构建前和安装前各运行一次只读的 [check-debug-rollback.sh](../../scripts/check-debug-rollback.sh)：
 已装 Debug 的 `XDialSourceRevision` 不是当前 HEAD 的祖先时，列出会被丢掉的提交并停止；读不到修订或本地没有该提交时同样停止
