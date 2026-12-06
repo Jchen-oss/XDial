@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -233,6 +234,23 @@ func TestProbeOutboundIPForFamilyAggregatesOnlySafeStageCodes(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sensitive") {
 		t.Fatalf("family probe leaked underlying error: %v", err)
+	}
+}
+
+func TestOutboundAddressProbeSafeCodePrioritizesTimeoutOverStage(t *testing.T) {
+	for _, stage := range []string{"dns-failed", "dial-failed", "request-failed", "body-read-failed"} {
+		t.Run(stage, func(t *testing.T) {
+			for _, cause := range []error{context.DeadlineExceeded, os.ErrDeadlineExceeded} {
+				err := newOutboundAddressProbeError(stage, fmt.Errorf("underlying error: %w", cause))
+				if got := outboundAddressProbeSafeCode(err); got != "timeout" {
+					t.Fatalf("safe code = %q, want timeout", got)
+				}
+			}
+			err := newOutboundAddressProbeError(stage, context.Canceled)
+			if got := outboundAddressProbeSafeCode(err); got != stage {
+				t.Fatalf("safe code = %q, want %q", got, stage)
+			}
+		})
 	}
 }
 

@@ -656,6 +656,7 @@ final class AppState: ObservableObject {
     @Published private(set) var scenarioSwitchFailure: ScenarioSwitchFailure?
     /// 正在向 VPN 扩展请求判断当前网络。
     @Published private(set) var isEvaluatingTunnelScenario = false
+    private var tunnelScenarioGeneration: UInt64 = 0
     private var scenarioCatalogTask: Task<Void, Never>?
     #endif
 
@@ -1361,9 +1362,7 @@ final class AppState: ObservableObject {
         let hadRunningConfiguration = runningProfileSnapshot != nil
         runningProfileSnapshot = nil
         #if os(iOS)
-        switchingScenarioTargetID = nil
-        scenarioSwitchFailure = nil
-        isEvaluatingTunnelScenario = false
+        invalidateTunnelScenarioRequests()
         #endif
         updatePendingRuntimeChanges()
         if reconnectAfterDisconnect {
@@ -1579,6 +1578,9 @@ final class AppState: ObservableObject {
         tunnelManager?.clearPendingAppUpdateRecovery()
         if !persistenceRequiresRecovery { engine.lastError = nil }
         disconnectRequested = engine.status != "disconnected"
+        #if os(iOS)
+        invalidateTunnelScenarioRequests()
+        #endif
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
         if let tunnelManager {
@@ -3267,6 +3269,20 @@ enum InTunnelScenarioSwitchResult: Equatable {
 }
 
 extension AppState {
+    private func invalidateTunnelScenarioRequests() {
+        tunnelScenarioGeneration &+= 1
+        scenarioCatalogTask?.cancel()
+        scenarioCatalogTask = nil
+        isSwitchingScenarioInTunnel = false
+        switchingScenarioTargetID = nil
+        scenarioSwitchFailure = nil
+        isEvaluatingTunnelScenario = false
+    }
+
+    private func isCurrentTunnelScenarioRequest(_ generation: UInt64) -> Bool {
+        generation == tunnelScenarioGeneration && isConnected && !disconnectRequested
+    }
+
     /// 连接成功后，为可能被自动选中的场景生成启动包，交给 VPN 扩展备用。
     func refreshScenarioCatalog() {
         guard let tunnelManager, let snapshot = runningProfileSnapshot,
@@ -3305,7 +3321,7 @@ extension AppState {
 
     /// 已连接时不断开系统 VPN 地切换场景。尚未应用的配置改动随新场景一起生效。
     func switchScenarioInTunnel(to id: String) async -> InTunnelScenarioSwitchResult {
-        guard let tunnelManager, isConnected, runningProfileSnapshot != nil,
+        guard let tunnelManager, isConnected, !disconnectRequested, runningProfileSnapshot != nil,
               !isSwitchingScenarioInTunnel,
               let policy = scenarioAutoPolicyProvider?(profile) else { return .unavailable }
         guard let scenario = profile.scenarios.first(where: { $0.id == id }) else { return .failed }
@@ -3319,20 +3335,25 @@ extension AppState {
             )
             return .failed
         }
+        let generation = tunnelScenarioGeneration
         isSwitchingScenarioInTunnel = true
         switchingScenarioTargetID = id
         defer {
-            isSwitchingScenarioInTunnel = false
-            switchingScenarioTargetID = nil
+            if generation == tunnelScenarioGeneration {
+                isSwitchingScenarioInTunnel = false
+                switchingScenarioTargetID = nil
+            }
         }
         let base = profile
         scenarioCatalogTask?.cancel()
         scenarioCatalogTask = nil
         // 先只生成目标场景，切完再按新配置补齐其他场景。
-        guard let target = scenarioCatalogInput(for: id, in: base),
-              let revision = await tunnelManager.rebuildScenarioCatalog(
-                  inputs: [target], policy: policy, keepingOthers: true
-              ) else {
+        var revision: String?
+        if let target = scenarioCatalogInput(for: id, in: base) {
+            revision = await tunnelManager.rebuildScenarioCatalog(inputs: [target], policy: policy, keepingOthers: true)
+        }
+        guard isCurrentTunnelScenarioRequest(generation) else { return .failed }
+        guard let revision else {
             let message = tr("无法准备新场景的连接配置", "Couldn't prepare the new scenario")
             engine.lastError = message
             scenarioSwitchFailure = ScenarioSwitchFailure(
@@ -3340,7 +3361,11 @@ extension AppState {
             )
             return .failed
         }
-        switch await tunnelManager.requestScenarioSwitch(to: id, revision: revision, reapply: runningProfileSnapshot?.activeScenarioID == id) {
+        let reply = await tunnelManager.requestScenarioSwitch(
+            to: id, revision: revision, reapply: runningProfileSnapshot?.activeScenarioID == id
+        )
+        guard isCurrentTunnelScenarioRequest(generation) else { return .failed }
+        switch reply {
         case .switched(let state):
             engine.lastError = nil
             scenarioSwitchFailure = nil
@@ -3363,10 +3388,15 @@ extension AppState {
     /// App 回到前台、打开「自动」或网络变化时：请扩展按当前网络判断一次。
     /// 用户确认数据使用说明之前不请扩展判断：判断可能查询出口地区。确认后首页会重新判断一次。
     func requestTunnelScenarioEvaluation() async -> TunnelScenarioEvaluationResult {
-        guard dataUseNoticeAccepted, isConnected, let tunnelManager else { return .unavailable }
+        guard dataUseNoticeAccepted, isConnected, !disconnectRequested, let tunnelManager else { return .unavailable }
+        let generation = tunnelScenarioGeneration
         isEvaluatingTunnelScenario = true
-        defer { isEvaluatingTunnelScenario = false }
-        switch await tunnelManager.requestScenarioEvaluation() {
+        defer {
+            if generation == tunnelScenarioGeneration { isEvaluatingTunnelScenario = false }
+        }
+        let reply = await tunnelManager.requestScenarioEvaluation()
+        guard isCurrentTunnelScenarioRequest(generation) else { return .unavailable }
+        switch reply {
         case .evaluated(let state):
             adoptTunnelScenario(state, base: nil)
             return .handled
@@ -3379,8 +3409,10 @@ extension AppState {
 
     /// 扩展通知场景状态变了，或 App 刚回到前台：向扩展读一次并同步。
     func refreshTunnelScenarioState() async {
-        guard isConnected, let tunnelManager,
-              let state = await tunnelManager.requestScenarioState() else { return }
+        let generation = tunnelScenarioGeneration
+        guard isCurrentTunnelScenarioRequest(generation), let tunnelManager,
+              let state = await tunnelManager.requestScenarioState(),
+              isCurrentTunnelScenarioRequest(generation) else { return }
         adoptTunnelScenario(state, base: nil)
     }
 

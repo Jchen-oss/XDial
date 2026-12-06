@@ -555,12 +555,12 @@ func newOutboundAddressProbeError(code string, err error) error {
 }
 
 func outboundAddressProbeSafeCode(err error) string {
+	if isProbeTimeoutError(err) {
+		return "timeout"
+	}
 	var probeError *outboundAddressProbeError
 	if errors.As(err, &probeError) {
 		return probeError.code
-	}
-	if isProbeTimeoutError(err) {
-		return "timeout"
 	}
 	return "request-failed"
 }
@@ -1035,7 +1035,10 @@ func fetchOutboundProbe(
 		addresses, lookupErr := router.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{
 			Transport: transport, Strategy: C.DomainStrategyIPv4Only,
 		})
-		if lookupErr != nil || len(addresses) == 0 {
+		if lookupErr != nil {
+			return nil, newOutboundAddressProbeError("dns-failed", fmt.Errorf("address probe resolution failed: %w", lookupErr))
+		}
+		if len(addresses) == 0 {
 			return nil, newOutboundAddressProbeError("dns-failed", fmt.Errorf("address probe resolution failed"))
 		}
 		destination = M.SocksaddrFrom(addresses[0].Unmap(), destination.Port)
@@ -1085,8 +1088,6 @@ func fetchOutboundProbe(
 		code := "request-failed"
 		if isTypedTLSProbeError(err) {
 			code = "tls-failed"
-		} else if isProbeTimeoutError(err) {
-			code = "timeout"
 		}
 		return nil, newOutboundAddressProbeError(
 			code,
