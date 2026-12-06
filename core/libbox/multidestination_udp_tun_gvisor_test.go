@@ -140,13 +140,15 @@ func TestGVisorTUNUDPMultipleDestinationsAndDirectEIM(t *testing.T) {
 	defer unsolicitedPeer.Close()
 	unsolicitedAddr := M.SocksaddrFromNet(unsolicitedPeer.LocalAddr())
 
+	relayPort, assertRelayed := startUDPTestRelay(t)
 	rejectedPort := freeFlowCorrectionPort(t)
 	config := fmt.Sprintf(`{
 		"log":{"disabled":true},
 		"inbounds":[{"type":"tun","tag":"tun-in","address":["198.18.0.1/15"],"mtu":4064,"stack":"gvisor"}],
 		"outbounds":[
 			{"type":"direct","tag":"direct"},
-			{"type":"direct","tag":"other-line"}
+			{"type":"shadowsocks","tag":"other-line","server":"127.0.0.1","server_port":%d,
+				"method":"aes-128-gcm","password":"fixture"}
 		],
 		"route":{
 			"rules":[
@@ -155,7 +157,7 @@ func TestGVisorTUNUDPMultipleDestinationsAndDirectEIM(t *testing.T) {
 			],
 			"final":"direct"
 		}
-	}`, rejectedPort, otherLine.Port)
+	}`, relayPort, rejectedPort, otherLine.Port)
 
 	for _, stableIngress := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stable-packet-ingress=%t", stableIngress), func(t *testing.T) {
@@ -200,6 +202,7 @@ func TestGVisorTUNUDPMultipleDestinationsAndDirectEIM(t *testing.T) {
 			const clientPort1 uint16 = 50000
 			// 1. Send to non-direct outbound FIRST (reproducing WebRTC TURN-first pinning).
 			roundTrip(clientPort1, otherLine, "turn-first", "X:turn-first")
+			assertRelayed(t, otherLine)
 			fromOther := <-seenOther
 
 			// 2. Subsequent direct destinations on the SAME TUN client port must route to

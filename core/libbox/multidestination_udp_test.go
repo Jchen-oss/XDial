@@ -12,11 +12,17 @@ import (
 	"testing"
 	"time"
 
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/shadowsocks"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/service"
 )
 
 type udpRouteObservation struct {
@@ -41,6 +47,52 @@ func (o *udpRouteObserver) RoutedPacketConnection(ctx context.Context, conn N.Pa
 		}
 	}
 	return conn
+}
+
+func startUDPTestRelay(t *testing.T) (int, func(*testing.T, M.Socksaddr)) {
+	t.Helper()
+	reservation, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reservation.LocalAddr().(*net.UDPAddr).Port
+	defer reservation.Close()
+	ctx := boxContext(context.Background())
+	shadowsocks.RegisterInbound(service.FromContext[adapter.InboundRegistry](ctx).(*inbound.Registry))
+	config, err := json.UnmarshalExtendedContext[option.Options](ctx, fmt.Appendf(nil, `{
+		"log":{"disabled":true},
+		"inbounds":[{"type":"shadowsocks","tag":"udp-relay","listen":"127.0.0.1","listen_port":%d,
+			"network":"udp","method":"aes-128-gcm","password":"fixture"}],
+		"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{"final":"direct"}
+	}`, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := box.New(box.Options{Options: config, Context: ctx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relay.Close() })
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := relay.Start(); err != nil {
+		t.Fatal(err)
+	}
+	observer := &udpRouteObserver{routes: make(chan udpRouteObservation, 16)}
+	relay.Router().AppendTracker(observer)
+	return port, func(t *testing.T, want M.Socksaddr) {
+		t.Helper()
+		select {
+		case route := <-observer.routes:
+			if route.metadata.Inbound != "udp-relay" || route.metadata.Destination.Unwrap() != want.Unwrap() {
+				t.Fatalf("Shadowsocks relay routed %s from %q, want %s from udp-relay", route.metadata.Destination, route.metadata.Inbound, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Shadowsocks relay did not route %s", want)
+		}
+	}
 }
 
 // Each real server signs the reply with its own label. Verify who received the
@@ -752,17 +804,19 @@ func TestRouterDemuxesTransparentAndTProxyUDPWithDirectEIM(t *testing.T) {
 
 	for _, inboundType := range []string{"transparent", "tproxy"} {
 		t.Run(inboundType, func(t *testing.T) {
+			relayPort, assertRelayed := startUDPTestRelay(t)
 			rt := newLoopbackFlowRuntimeWithConfig(t, fmt.Sprintf(`{
 				"log":{"disabled":true},
 				"outbounds":[
 					{"type":"direct","tag":"direct"},
-					{"type":"direct","tag":"other-line"}
+					{"type":"shadowsocks","tag":"other-line","server":"127.0.0.1","server_port":%d,
+						"method":"aes-128-gcm","password":"fixture"}
 				],
 				"route":{
 					"rules":[{"port":%d,"action":"route","outbound":"other-line"}],
 					"final":"direct"
 				}
-			}`, otherLine.Port))
+			}`, relayPort, otherLine.Port))
 			defer rt.Stop()
 
 			observer := &udpRouteObserver{routes: make(chan udpRouteObservation, 16)}
@@ -803,6 +857,7 @@ func TestRouterDemuxesTransparentAndTProxyUDPWithDirectEIM(t *testing.T) {
 			// First datagram goes to non-direct outbound; direct peers still route to
 			// "direct" and share one outbound UDP port (EIM).
 			roundTrip(otherLine, "first-other", "X:first-other")
+			assertRelayed(t, otherLine)
 			fromOther := <-seenOther
 
 			if inboundType == "tproxy" {

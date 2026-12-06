@@ -267,6 +267,7 @@ SOCKS 入口与路由器层按目标地址和端口分别建立转发，由 sing
 的非连接目标通过共享的 `adapter.XDialDirectPacketPool` 复用同一个底层未连接 UDP 套接字，
 保持 Endpoint-Independent Mapping 与 Endpoint-Independent Filtering（Full-Cone NAT 语义），
 并将该套接字收到的任意远端回包按原来源送回该关联；命中不同出口的目标仍独立转发、互不串路。
+路由器层除单个目标的超时外，也按整个关联的收发活动回收空闲关联及其共享 Direct 套接字。
 系统提供的 flow 域名仅用于初始目标。跨 Line 的 NAT 映射和 QUIC 连接迁移仍由各出口决定。
 
 入口：[地址核对补丁](patches/sing-box/0017-correct-flow-address-from-matched-line.patch)、

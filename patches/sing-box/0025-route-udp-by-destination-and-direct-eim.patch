@@ -841,7 +841,7 @@
  		N.CloseOnHandshakeFailure(conn, onClose, err)
 --- a/route/xdial_udp_demux.go
 +++ b/route/xdial_udp_demux.go
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,322 @@
 +package route
 +
 +import (
@@ -893,18 +893,20 @@
 +}
 +
 +func (r *Router) routeXDialDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-+	go r.runXDialDemuxedUDP(ctx, conn, metadata, onClose)
++	go r.runXDialDemuxedUDP(ctx, conn, metadata, onClose, C.UDPTimeout)
 +}
 +
-+func (r *Router) runXDialDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-+	assocCtx, assocCancel := context.WithCancel(ctx)
-+	stopAssoc := context.AfterFunc(assocCtx, func() { _ = conn.Close() })
++func (r *Router) runXDialDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, idleTimeout time.Duration) {
++	assocCtx, assocCancel := context.WithCancelCause(ctx)
++	activity := canceler.New(assocCtx, assocCancel, idleTimeout)
++	closeConn := sync.OnceFunc(func() { _ = conn.Close() })
++	stopAssoc := context.AfterFunc(assocCtx, closeConn)
 +	var stopRouter func() bool
 +	if r.ctx != nil {
-+		stopRouter = context.AfterFunc(r.ctx, func() { assocCancel() })
++		stopRouter = context.AfterFunc(r.ctx, func() { assocCancel(context.Cause(r.ctx)) })
 +	}
 +
-+	writer := &xdialLockedPacketWriter{writer: conn}
++	writer := &xdialLockedPacketWriter{writer: conn, activity: activity}
 +	directPool := adapter.NewXDialDirectPacketPool(assocCtx, writer)
 +	poolCtx := adapter.ContextWithXDialDirectPacketPool(assocCtx, directPool)
 +
@@ -926,10 +928,11 @@
 +			stopRouter()
 +		}
 +		stopAssoc()
-+		assocCancel()
++		assocCancel(net.ErrClosed)
++		_ = activity.Close()
 +		directPool.Close()
 +		reportSuccess()
-+		_ = conn.Close()
++		closeConn()
 +		if onClose != nil {
 +			onClose(err)
 +		}
@@ -953,6 +956,9 @@
 +		var destination M.Socksaddr
 +		destination, err = conn.ReadPacket(packet)
 +		if err != nil {
++			if cause := context.Cause(assocCtx); cause != nil {
++				err = cause
++			}
 +			return
 +		}
 +		if !destination.IsValid() {
@@ -961,6 +967,7 @@
 +		if isXDialTProxyLoopback(metadata, destination) {
 +			continue
 +		}
++		activity.Update()
 +		key := destination.Unwrap()
 +		target, ok := targets.Load(key)
 +		if !ok || target.ctx.Err() != nil {
@@ -1043,14 +1050,19 @@
 +}
 +
 +type xdialLockedPacketWriter struct {
-+	mu     sync.Mutex
-+	writer N.PacketWriter
++	mu       sync.Mutex
++	writer   N.PacketWriter
++	activity *canceler.Instance
 +}
 +
 +func (w *xdialLockedPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 +	w.mu.Lock()
 +	defer w.mu.Unlock()
-+	return w.writer.WritePacket(buffer, destination)
++	err := w.writer.WritePacket(buffer, destination)
++	if err == nil {
++		w.activity.Update()
++	}
++	return err
 +}
 +
 +func (w *xdialLockedPacketWriter) Upstream() any {
@@ -1154,7 +1166,7 @@
 +func (p *xdialUDPDemuxTarget) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
 --- a/route/xdial_udp_demux_test.go
 +++ b/route/xdial_udp_demux_test.go
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,252 @@
 +package route
 +
 +import (
@@ -1162,6 +1174,7 @@
 +	"io"
 +	"net"
 +	"net/netip"
++	"os"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
@@ -1170,6 +1183,7 @@
 +	"github.com/sagernet/sing-box/adapter"
 +	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/canceler"
 +	M "github.com/sagernet/sing/common/metadata"
 +	N "github.com/sagernet/sing/common/network"
 +
@@ -1250,6 +1264,28 @@
 +func (c *xdialDemuxTestConn) SetReadDeadline(time.Time) error  { return nil }
 +func (c *xdialDemuxTestConn) SetWriteDeadline(time.Time) error { return nil }
 +
++func TestXDialUDPDemuxClosesIdleAssociation(t *testing.T) {
++	conn := newXDialDemuxTestConn(0)
++	t.Cleanup(func() { _ = conn.Close() })
++	closed := make(chan error, 1)
++	router := &Router{}
++	go router.runXDialDemuxedUDP(context.Background(), conn, adapter.InboundContext{
++		InboundType: "transparent",
++	}, func(err error) { closed <- err }, 25*time.Millisecond)
++
++	select {
++	case err := <-closed:
++		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	case <-time.After(3 * time.Second):
++		t.Fatal("idle association remained blocked in ReadPacket")
++	}
++	select {
++	case <-conn.closed:
++	default:
++		t.Fatal("idle association did not close its ingress")
++	}
++}
++
 +func TestXDialShouldDemuxUDPIngressMatrix(t *testing.T) {
 +	r := &Router{}
 +	base := context.Background()
@@ -1271,11 +1307,12 @@
 +	// targets and preserves headroom for adapter.XDialDirectPacketPoolImpl.
 +	conn := newXDialDemuxTestConn(28)
 +	defer conn.Close()
-+	writer := &xdialLockedPacketWriter{writer: conn}
++	ctx, cancel := context.WithCancelCause(context.Background())
++	activity := canceler.New(ctx, cancel, C.UDPTimeout)
++	defer activity.Close()
++	writer := &xdialLockedPacketWriter{writer: conn, activity: activity}
 +	require.Equal(t, 28, N.CalculateFrontHeadroom(writer))
 +
-+	ctx, cancel := context.WithCancel(context.Background())
-+	defer cancel()
 +	pool := adapter.NewXDialDirectPacketPool(ctx, writer)
 +	defer pool.Close()
 +
