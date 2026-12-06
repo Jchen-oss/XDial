@@ -58,6 +58,9 @@ struct HomeView: View {
                             if let suggested = suggestedScenario {
                                 suggestionCard(suggested)
                             }
+                            if app.isConnected, let switchFailure = app.scenarioSwitchFailure {
+                                switchFailureCard(switchFailure)
+                            }
                             if app.hasPendingRuntimeChanges {
                                 PendingRuntimeChangesBanner()
                             }
@@ -239,10 +242,30 @@ struct HomeView: View {
         return autoPilot.pick
     }
 
+    /// 当前正在隧道内切换的目标场景 ID（App 发起或扩展后台切换）。
+    private var switchingScenarioID: String? {
+        app.switchingScenarioTargetID ?? (app.isConnected ? app.tunnelScenarioState?.switchingTo : nil)
+    }
+
+    private var switchingScenarioName: String? {
+        guard let switchingScenarioID else { return nil }
+        return app.profile.scenarios.first { $0.id == switchingScenarioID }?.name
+    }
+
+    private var switchingStatusText: String {
+        if let name = switchingScenarioName {
+            return app.tr("正在切换到「\(name)」…", "Switching to “\(name)”…")
+        }
+        return app.tr("正在切换上网方式…", "Switching routing…")
+    }
+
     /// 「已连上 Wi-Fi「Office」」「网络出口在日本」这样的一句话。
     private var autoScenarioNote: String {
-        if app.isSwitchingScenarioInTunnel || (app.isConnected && app.tunnelScenarioState?.switchingTo != nil) {
-            return app.tr("正在切换上网方式…", "Switching routing…")
+        if app.isSwitchingScenarioInTunnel || switchingScenarioID != nil {
+            return switchingStatusText
+        }
+        if app.isConnected && app.isEvaluatingTunnelScenario {
+            return app.tr("正在判断所在网络…", "Checking the current network…")
         }
         guard let pick = currentPick else {
             if !(app.isConnected && app.tunnelScenarioState?.lastSurvey != nil),
@@ -289,6 +312,38 @@ struct HomeView: View {
             .buttonStyle(XDialPillButtonStyle())
             Button(app.tr("暂不", "Not Now")) { dismissedSuggestionID = scenario.id }
                 .buttonStyle(XDialPillButtonStyle(tint: XDialTheme.inkSecondary))
+        }
+    }
+
+    private func switchFailureCard(_ failure: AppState.ScenarioSwitchFailure) -> some View {
+        let activeName = app.activeScenario?.name
+        let message: String
+        if let activeName, !activeName.isEmpty {
+            message = app.tr(
+                "仍在使用「\(activeName)」。\(failure.message)",
+                "Still using “\(activeName)”. \(failure.message)"
+            )
+        } else {
+            message = failure.message
+        }
+        return noticeCard(
+            symbol: "exclamationmark.triangle.fill",
+            tint: XDialTheme.warning,
+            title: app.tr("未能切换到「\(failure.targetName)」", "Couldn't switch to “\(failure.targetName)”"),
+            message: message,
+            identifier: "home-scenario-switch-failure"
+        ) {
+            if app.profile.scenarios.contains(where: { $0.id == failure.targetID }) {
+                Button(app.tr("重试", "Retry")) {
+                    Task { await switchWhileConnected(to: failure.targetID) }
+                }
+                .buttonStyle(XDialPillButtonStyle())
+                .disabled(app.isSwitchingScenarioInTunnel || switchingScenarioID != nil)
+            }
+            Button(app.tr("知道了", "Dismiss")) {
+                app.dismissScenarioSwitchFailure()
+            }
+            .buttonStyle(XDialPillButtonStyle(tint: XDialTheme.inkSecondary))
         }
     }
 
@@ -720,8 +775,19 @@ struct HomeView: View {
                     .toggleStyle(.switch)
                     .fixedSize()
                     .scaleEffect(0.82, anchor: .trailing)
+                    .disabled(app.isSwitchingScenarioInTunnel || switchingScenarioID != nil)
                     .accessibilityIdentifier("home-auto-scenario")
                 }
+            }
+            if !autoScenario, app.isSwitchingScenarioInTunnel || switchingScenarioID != nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(switchingStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(XDialTheme.inkSecondary)
+                }
+                .accessibilityIdentifier("home-scenario-switching")
             }
             if autoScenario, !app.profile.scenarios.isEmpty {
                 Button {
@@ -810,6 +876,7 @@ struct HomeView: View {
             summary: ScenarioDescriber.summary(for: scenario, in: app.profile, isChinese: app.language == .zh),
             symbol: ScenarioDescriber.symbol(for: scenario, in: app.profile),
             isActive: scenario.id == app.profile.activeScenarioID,
+            isSwitching: scenario.id == switchingScenarioID,
             requiresConfirmation: !isIdle, tr: app.tr,
             onManualSelection: {
                 autoScenario = false
@@ -819,7 +886,7 @@ struct HomeView: View {
             if isIdle { app.selectScenario(scenario.id) }
             else { Task { await switchWhileConnected(to: scenario.id) } }
         }
-        .disabled(status == "disconnecting")
+        .disabled(status == "disconnecting" || app.isSwitchingScenarioInTunnel || switchingScenarioID != nil)
     }
 
     // MARK: - 账号

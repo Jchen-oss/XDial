@@ -200,6 +200,17 @@ final class ScenarioAutoSwitchRuleTests: XCTestCase {
         let huge = Data(count: ScenarioSwitchCatalog.maxTotalBytes + 1)
         XCTAssertFalse(ScenarioSwitchCatalog(policy: policy, entries: ["a": huge]).isValid)
     }
+
+    func testSwitchVerificationSkipsDirectWhileKeepingNonDirectLines() {
+        XCTAssertEqual(
+            ScenarioSwitchVerificationPolicy.requiredProbeTags(from: ["vpn", "direct", "proxy-hk"]),
+            ["vpn", "proxy-hk"]
+        )
+        XCTAssertEqual(
+            ScenarioSwitchVerificationPolicy.requiredProbeTags(from: ["direct"]),
+            []
+        )
+    }
 }
 
 // MARK: - App 侧的隧道内切换
@@ -230,6 +241,8 @@ private final class SwitchSpyManager: TunnelManaging {
     private(set) var stopCallCount = 0
     private(set) var reapplied = false
     var switchReply: ScenarioSwitchReply = .unsupported
+    var prepareSwitch: (() async -> String?)?
+    var completeSwitch: (() async -> ScenarioSwitchReply)?
     var evaluationState: TunnelScenarioState?
     var evaluationUnsupported = false
 
@@ -261,6 +274,7 @@ private final class SwitchSpyManager: TunnelManaging {
         keepingOthers: Bool
     ) async -> String? {
         catalogBuilds.append((inputs.map(\.scenarioID), policy, keepingOthers))
+        if keepingOthers, let prepareSwitch { return await prepareSwitch() }
         return "revision-\(catalogBuilds.count)"
     }
 
@@ -272,6 +286,7 @@ private final class SwitchSpyManager: TunnelManaging {
     func requestScenarioSwitch(to scenarioID: String, revision: String, reapply: Bool) async -> ScenarioSwitchReply {
         reapplied = reapply
         switchRequests.append((scenarioID, revision))
+        if let completeSwitch { return await completeSwitch() }
         return switchReply
     }
 
@@ -443,7 +458,97 @@ final class ScenarioInTunnelSwitchTests: XCTestCase {
         XCTAssertEqual(app.profile.activeScenarioID, "office")
         XCTAssertTrue(app.isConnected)
         XCTAssertEqual(engine.lastError, "新场景的线路暂时不可用：timeout")
+        XCTAssertEqual(
+            app.scenarioSwitchFailure,
+            AppState.ScenarioSwitchFailure(
+                targetID: "outside",
+                targetName: "外面",
+                message: "新场景的线路暂时不可用：timeout"
+            )
+        )
+        XCTAssertNil(app.switchingScenarioTargetID)
         XCTAssertTrue(manager.adoptedScenarios.isEmpty)
+
+        // 关闭切换失败提示不影响当前连接，并清掉对应的错误状态。
+        app.dismissScenarioSwitchFailure()
+        XCTAssertNil(app.scenarioSwitchFailure)
+        XCTAssertNil(engine.lastError)
+        XCTAssertTrue(app.isConnected)
+
+        // 再次失败后，断开连接也会清掉已连接时的切换失败提示。
+        let retry = await app.switchScenarioInTunnel(to: "outside")
+        XCTAssertEqual(retry, .failed)
+        XCTAssertNotNil(app.scenarioSwitchFailure)
+        app.disconnect()
+        await settle()
+        XCTAssertNil(app.scenarioSwitchFailure)
+        XCTAssertNil(app.switchingScenarioTargetID)
+    }
+
+    func testSuccessfulSwitchClearsPreviousSwitchFailure() async {
+        let (app, engine, manager) = makeApp()
+        app.connect()
+        await settle()
+        manager.switchReply = .failed("新场景的线路暂时不可用：timeout", state(running: "office"))
+        let failed = await app.switchScenarioInTunnel(to: "outside")
+        XCTAssertEqual(failed, .failed)
+        XCTAssertNotNil(app.scenarioSwitchFailure)
+
+        manager.switchReply = .switched(state(running: "manual"))
+        let switched = await app.switchScenarioInTunnel(to: "manual")
+        XCTAssertEqual(switched, .switched)
+        XCTAssertNil(app.scenarioSwitchFailure)
+        XCTAssertNil(engine.lastError)
+        XCTAssertEqual(app.profile.activeScenarioID, "manual")
+    }
+
+    func testCatalogCompletionFromPreviousConnectionDoesNotSendSwitchOrShowFailure() async {
+        for revision in [nil, "stale-revision"] as [String?] {
+            let (app, engine, manager) = makeApp()
+            app.connect()
+            await settle()
+            manager.prepareSwitch = { [unowned app] in
+                app.disconnect()
+                app.connect()
+                await self.settle()
+                return revision
+            }
+
+            let result = await app.switchScenarioInTunnel(to: "outside")
+
+            XCTAssertEqual(result, .failed)
+            XCTAssertTrue(app.isConnected)
+            XCTAssertTrue(manager.switchRequests.isEmpty)
+            XCTAssertNil(app.scenarioSwitchFailure)
+            XCTAssertNil(engine.lastError)
+        }
+    }
+
+    func testSwitchReplyFromPreviousConnectionDoesNotChangeNewConnection() async {
+        let staleState = state(running: "outside")
+        for reply in [ScenarioSwitchReply.failed("old connection timed out", staleState), .switched(staleState)] {
+            let (app, engine, manager) = makeApp()
+            app.connect()
+            await settle()
+            manager.completeSwitch = { [unowned app] in
+                app.disconnect()
+                app.connect()
+                await self.settle()
+                return reply
+            }
+
+            let result = await app.switchScenarioInTunnel(to: "outside")
+
+            XCTAssertEqual(result, .failed)
+            XCTAssertTrue(app.isConnected)
+            XCTAssertEqual(app.profile.activeScenarioID, "office")
+            XCTAssertNil(app.tunnelScenarioState)
+            XCTAssertNil(app.scenarioSwitchFailure)
+            XCTAssertNil(engine.lastError)
+            XCTAssertFalse(app.isSwitchingScenarioInTunnel)
+            XCTAssertNil(app.switchingScenarioTargetID)
+            XCTAssertTrue(manager.adoptedScenarios.isEmpty)
+        }
     }
 
     func testOldExtensionFallsBackToTheCaller() async {

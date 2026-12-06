@@ -13,29 +13,136 @@ enum UnderlayCountryLookup {
         var ms: Int = 0
     }
 
+    enum Service: String, Sendable {
+        case apple = "apple-gcc"
+        case cloudflare = "cloudflare-trace"
+    }
+
+    static let defaultTimeout: TimeInterval = 8.0
+    static let defaultStagger: TimeInterval = 1.5
+
     static func lookup() async -> (code: String?, failure: String?) {
         let evidence = await lookupWithEvidence()
         return (code: evidence.code, failure: evidence.failure)
     }
 
-    /// Apple's region service first, then Cloudflare's trace, both bound to the
-    /// physical interface. A failure never yields a region.
+    /// Apple's region service first, then Cloudflare's trace after a short stagger
+    /// (or immediately if Apple fails early), both bound to the physical interface.
+    /// Each gets the remaining overall budget so high-latency links are not cut off
+    /// prematurely. A failure never yields a region.
     static func lookupWithEvidence() async -> Evidence {
+        await lookupWithEvidence(timeout: defaultTimeout, stagger: defaultStagger) { service, remaining in
+            switch service {
+            case .apple:
+                return await DirectHTTPSProbe(host: "gspe1-ssl.ls.apple.com", path: "/pep/gcc")
+                    .run(timeout: remaining)
+            case .cloudflare:
+                return await DirectHTTPSProbe(host: "www.cloudflare.com", path: "/cdn-cgi/trace")
+                    .run(timeout: remaining)
+            }
+        }
+    }
+
+    static func lookupWithEvidence(
+        timeout: TimeInterval,
+        stagger: TimeInterval,
+        fetch: @escaping @Sendable (Service, TimeInterval) async -> String?
+    ) async -> Evidence {
         let started = Date()
+        let boundedTimeout = max(0.1, timeout)
+        let deadline = started.addingTimeInterval(boundedTimeout)
         func elapsed() -> Int { Int((Date().timeIntervalSince(started) * 1000).rounded()) }
-        let appleReply = await DirectHTTPSProbe(host: "gspe1-ssl.ls.apple.com", path: "/pep/gcc").run()
-        if let code = appleReply.flatMap(countryCode(inAppleReply:)) {
-            return Evidence(code: code, endpoint: "apple-gcc", ms: elapsed())
+        func remaining() -> TimeInterval { max(0.05, deadline.timeIntervalSinceNow) }
+
+        enum Event: Sendable {
+            case reply(Service, String?)
+            case staggerFired
+            case staggerCancelled
         }
-        let appleOutcome = appleReply == nil ? "apple-gcc:no-reply" : "apple-gcc:invalid"
-        let cloudflareReply = await DirectHTTPSProbe(host: "www.cloudflare.com", path: "/cdn-cgi/trace").run()
-        if let code = cloudflareReply.flatMap(countryCode(inCloudflareTrace:)) {
-            return Evidence(code: code, endpoint: "cloudflare-trace", attempts: [appleOutcome], ms: elapsed())
+
+        return await withTaskGroup(of: Event.self) { group in
+            let initialBudget = remaining()
+            group.addTask {
+                .reply(.apple, await fetch(.apple, initialBudget))
+            }
+            let effectiveStagger = min(max(0, stagger), boundedTimeout / 3)
+            var cloudflareStarted = false
+            var staggerPending = true
+            group.addTask {
+                if effectiveStagger > 0 {
+                    do {
+                        try await Task.sleep(for: .seconds(effectiveStagger))
+                    } catch {
+                        return .staggerCancelled
+                    }
+                }
+                return .staggerFired
+            }
+
+            func startCloudflareIfNeeded() {
+                guard !cloudflareStarted, !Task.isCancelled else { return }
+                cloudflareStarted = true
+                let budget = remaining()
+                group.addTask {
+                    .reply(.cloudflare, await fetch(.cloudflare, budget))
+                }
+            }
+
+            var appleReply: String?
+            var appleDone = false
+            var cloudflareReply: String?
+            var cloudflareDone = false
+            var attempts: [String] = []
+
+            while let event = await group.next() {
+                switch event {
+                case .staggerCancelled:
+                    staggerPending = false
+                case .staggerFired:
+                    staggerPending = false
+                    if !appleDone {
+                        startCloudflareIfNeeded()
+                    }
+                case .reply(.apple, let reply):
+                    appleDone = true
+                    appleReply = reply
+                    if let code = reply.flatMap(countryCode(inAppleReply:)) {
+                        group.cancelAll()
+                        return Evidence(
+                            code: code, endpoint: Service.apple.rawValue,
+                            attempts: attempts, ms: elapsed()
+                        )
+                    }
+                    attempts.append(reply == nil ? "apple-gcc:no-reply" : "apple-gcc:invalid")
+                    startCloudflareIfNeeded()
+                case .reply(.cloudflare, let reply):
+                    cloudflareDone = true
+                    cloudflareReply = reply
+                    if let code = reply.flatMap(countryCode(inCloudflareTrace:)) {
+                        group.cancelAll()
+                        return Evidence(
+                            code: code, endpoint: Service.cloudflare.rawValue,
+                            attempts: attempts, ms: elapsed()
+                        )
+                    }
+                    attempts.append(reply == nil ? "cloudflare-trace:no-reply" : "cloudflare-trace:invalid")
+                }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if appleDone && cloudflareDone {
+                    if staggerPending { group.cancelAll() }
+                    break
+                }
+            }
+
+            return Evidence(
+                failure: localFailure(apple: appleReply, cloudflare: cloudflareReply),
+                attempts: attempts,
+                ms: elapsed()
+            )
         }
-        let cloudflareOutcome = cloudflareReply == nil ? "cloudflare-trace:no-reply" : "cloudflare-trace:invalid"
-        return Evidence(
-            failure: localFailure(apple: appleReply, cloudflare: cloudflareReply),
-            attempts: [appleOutcome, cloudflareOutcome], ms: elapsed())
     }
 
     /// 例如「Apple 无回应；Cloudflare 回复无效」。只说结果类别，不带回复内容。
@@ -74,6 +181,7 @@ private final class DirectHTTPSProbe: @unchecked Sendable {
     private let request: Data
     private var buffer = Data()
     private var continuation: CheckedContinuation<String?, Never>?
+    private var cancelled = false
 
     init(host: String, path: String) {
         let parameters = NWParameters.tls
@@ -86,24 +194,41 @@ private final class DirectHTTPSProbe: @unchecked Sendable {
         )
     }
 
-    func run(timeout: TimeInterval = 2.5) async -> String? {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                self.continuation = continuation
-                self.connection.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        self.send()
-                    case .failed, .cancelled:
-                        self.finish()
-                    default:
-                        break
+    func run(timeout: TimeInterval = UnderlayCountryLookup.defaultTimeout) async -> String? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !self.cancelled else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    self.continuation = continuation
+                    self.connection.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            self.send()
+                        case .failed, .cancelled:
+                            self.finish()
+                        default:
+                            break
+                        }
+                    }
+                    self.connection.start(queue: self.queue)
+                    self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        self?.finish()
                     }
                 }
-                self.connection.start(queue: self.queue)
-                self.queue.asyncAfter(deadline: .now() + timeout) { self.finish() }
             }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func cancel() {
+        queue.async {
+            self.cancelled = true
+            self.finish(cancelled: true)
         }
     }
 
@@ -126,10 +251,10 @@ private final class DirectHTTPSProbe: @unchecked Sendable {
         }
     }
 
-    private func finish() {
+    private func finish(cancelled: Bool = false) {
         guard let continuation else { return }
         self.continuation = nil
         connection.cancel()
-        continuation.resume(returning: buffer.isEmpty ? nil : String(decoding: buffer, as: UTF8.self))
+        continuation.resume(returning: (cancelled || buffer.isEmpty) ? nil : String(decoding: buffer, as: UTF8.self))
     }
 }

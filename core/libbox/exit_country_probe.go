@@ -1,13 +1,17 @@
 package libbox
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+var outboundCountryProbeStagger = 1500 * time.Millisecond
 
 type outboundCountryProbeEndpoint struct {
 	outboundAddressProbeEndpoint
@@ -82,29 +86,148 @@ func (l *Libbox) probeOutboundCountry(outboundTag string, timeoutMS int) (outbou
 	}
 	defer release()
 
-	var probeErrors []string
-	for index, endpoint := range outboundCountryProbeEndpoints {
-		body, fetchErr := fetchOutboundProbe(ctx, outbound, endpoint.outboundAddressProbeEndpoint,
-			len(outboundCountryProbeEndpoints)-index)
-		if fetchErr != nil {
-			probeErrors = append(probeErrors, endpoint.destination.String()+": "+outboundAddressProbeSafeCode(fetchErr))
-			evidence.Attempts = append(evidence.Attempts, endpoint.label+":"+outboundAddressProbeSafeCode(fetchErr))
-			continue
+	l.mu.Lock()
+	fetch := l.probeCountryFetchFunc
+	l.mu.Unlock()
+	if fetch == nil {
+		fetch = fetchOutboundProbe
+	}
+
+	endpoints := outboundCountryProbeEndpoints
+	staggerDelay := outboundCountryProbeStagger
+	if budget := time.Until(deadlineFromContext(ctx)); budget > 0 && staggerDelay > budget/3 {
+		staggerDelay = budget / 3
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	type attemptResult struct {
+		index   int
+		code    string
+		errCode string
+	}
+	results := make(chan attemptResult, len(endpoints))
+	start := func(index int) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			endpoint := endpoints[index]
+			// Each endpoint receives the remaining overall budget so high-latency
+			// networks (such as in-flight satellite Wi-Fi) are not cut off at half
+			// the timeout before Apple's region service can answer.
+			body, fetchErr := fetch(raceCtx, outbound, endpoint.outboundAddressProbeEndpoint, 1)
+			if fetchErr != nil {
+				results <- attemptResult{index: index, errCode: outboundAddressProbeSafeCode(fetchErr)}
+				return
+			}
+			code, parseErr := endpoint.parse(body)
+			if parseErr != nil {
+				results <- attemptResult{index: index, errCode: "invalid-country"}
+				return
+			}
+			results <- attemptResult{index: index, code: code}
+		}()
+	}
+
+	var timer *time.Timer
+	var stagger <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			stagger = nil
 		}
-		code, parseErr := endpoint.parse(body)
-		if parseErr != nil {
-			probeErrors = append(probeErrors, endpoint.destination.String()+": invalid-country")
-			evidence.Attempts = append(evidence.Attempts, endpoint.label+":invalid-country")
-			continue
+	}
+	defer stopTimer()
+
+	startedCount := 0
+	finishedCount := 0
+	errCodes := make([]string, len(endpoints))
+	if len(endpoints) > 0 {
+		start(0)
+		startedCount = 1
+		if len(endpoints) > 1 {
+			timer = time.NewTimer(staggerDelay)
+			stagger = timer.C
 		}
-		if !l.probeGenerationIsCurrent(generation) {
-			finish()
-			return evidence, fmt.Errorf("connection changed during exit country probe")
+	}
+
+	winnerIndex := -1
+	winnerCode := ""
+	for finishedCount < len(endpoints) {
+		select {
+		case <-ctx.Done():
+			finishedCount = len(endpoints)
+		case <-stagger:
+			if startedCount < len(endpoints) {
+				start(startedCount)
+				startedCount++
+				if startedCount < len(endpoints) {
+					timer.Reset(staggerDelay)
+				} else {
+					stagger = nil
+				}
+			}
+		case res := <-results:
+			finishedCount++
+			if res.errCode == "" && ctx.Err() == nil {
+				winnerIndex = res.index
+				winnerCode = res.code
+				finishedCount = len(endpoints)
+				break
+			}
+			if res.errCode != "" {
+				errCodes[res.index] = res.errCode
+			}
+			// Start the fallback immediately when an endpoint fails early.
+			if startedCount < len(endpoints) {
+				stopTimer()
+				start(startedCount)
+				startedCount++
+				if startedCount < len(endpoints) {
+					timer = time.NewTimer(staggerDelay)
+					stagger = timer.C
+				}
+			}
 		}
-		evidence.Code = code
-		evidence.Endpoint = endpoint.label
+	}
+	cancel()
+	workers.Wait()
+
+	if !l.probeGenerationIsCurrent(generation) {
+		finish()
+		return evidence, fmt.Errorf("connection changed during exit country probe")
+	}
+	if winnerIndex >= 0 {
+		evidence.Code = winnerCode
+		evidence.Endpoint = endpoints[winnerIndex].label
+		for i, code := range errCodes {
+			if i != winnerIndex && code != "" {
+				evidence.Attempts = append(evidence.Attempts, endpoints[i].label+":"+code)
+			}
+		}
 		finish()
 		return evidence, nil
+	}
+
+	for {
+		select {
+		case res := <-results:
+			if res.errCode != "" && errCodes[res.index] == "" {
+				errCodes[res.index] = res.errCode
+			}
+		default:
+			goto summarize
+		}
+	}
+summarize:
+	var probeErrors []string
+	for i := 0; i < startedCount; i++ {
+		code := errCodes[i]
+		if code == "" {
+			code = outboundAddressProbeSafeCode(ctx.Err())
+		}
+		probeErrors = append(probeErrors, endpoints[i].destination.String()+": "+code)
+		evidence.Attempts = append(evidence.Attempts, endpoints[i].label+":"+code)
 	}
 	finish()
 	return evidence, fmt.Errorf("exit country probe failed: %s", strings.Join(probeErrors, "; "))

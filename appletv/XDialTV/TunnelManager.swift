@@ -2443,11 +2443,11 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         guard let session = providerSession else {
             return ExitCountryProbeResult(code: nil, failure: "VPN 扩展不可用")
         }
-        let request = Data("{\"cmd\":\"probe-exit-country\",\"timeout_ms\":\"8000\"}".utf8)
+        let request = Data("{\"cmd\":\"probe-exit-country\",\"timeout_ms\":\"10000\"}".utf8)
         return await withCheckedContinuation { continuation in
             let oneShot = OneShotContinuation<ExitCountryProbeResult>(continuation)
-            // 扩展内最多用 8 秒，留出排队的余量。
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12) {
+            // 扩展内最多用 10 秒，留出排队的余量。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 14) {
                 oneShot.finish(ExitCountryProbeResult(code: nil, failure: "VPN 扩展没有及时回应"))
             }
             do {
