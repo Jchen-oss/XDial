@@ -49,6 +49,23 @@ enum ScenarioSwitchNetworkTransaction {
     }
 }
 
+/// Decides which outbounds must pass an external reachability probe before
+/// committing an in-tunnel scenario switch.
+///
+/// Direct shares the already-active physical underlay and has no remote server
+/// or handshake to prepare. On high-latency or restricted networks (such as
+/// in-flight satellite Wi-Fi or mainland China exits where overseas IP-probe
+/// endpoints time out over Direct), blocking a switch on Direct reachability
+/// traps the user in the wrong scenario. Non-Direct lines (VPN, proxies,
+/// Tailscale exit nodes, subscription groups) still require reachability proof
+/// before handover, and `adoptSwitchedScenario` re-runs full data-path checks
+/// after commit.
+enum ScenarioSwitchVerificationPolicy {
+    static func requiredProbeTags(from tags: [String]) -> [String] {
+        tags.filter { $0 != "direct" }
+    }
+}
+
 // MARK: - 判断规则
 
 /// Main actor owned catalog build state. Policy changes survive the first build;

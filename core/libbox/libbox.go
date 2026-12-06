@@ -183,6 +183,12 @@ type Libbox struct {
 		outboundAddressProbeEndpoint,
 		int,
 	) (string, error)
+	probeCountryFetchFunc func(
+		context.Context,
+		adapter.Outbound,
+		outboundAddressProbeEndpoint,
+		int,
+	) ([]byte, error)
 	probeOutboundTLSCapabilitiesFunc func(
 		context.Context,
 		adapter.Outbound,
@@ -549,12 +555,25 @@ func newOutboundAddressProbeError(code string, err error) error {
 }
 
 func outboundAddressProbeSafeCode(err error) string {
+	if isProbeTimeoutError(err) {
+		return "timeout"
+	}
 	var probeError *outboundAddressProbeError
 	if errors.As(err, &probeError) {
 		return probeError.code
 	}
 	return "request-failed"
 }
+
+func isProbeTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+var legacyAddressProbeStagger = 1500 * time.Millisecond
 
 var outboundAddressProbeEndpoints = []outboundAddressProbeEndpoint{
 	{
@@ -686,21 +705,138 @@ func (l *Libbox) probeOutboundIP(
 		return address, err
 	}
 
-	var probeErrors []string
-	for index, endpoint := range endpoints {
-		address, err := probe(ctx, outbound, endpoint, len(endpoints)-index)
-		if err == nil {
-			if !l.probeGenerationIsCurrent(generation) {
-				return "", fmt.Errorf("connection changed during outbound address probe")
-			}
-			return address, nil
-		}
-		probeErrors = append(probeErrors, err.Error())
-	}
+	address, probeErr := raceLegacyOutboundAddresses(
+		ctx,
+		outbound,
+		endpoints,
+		legacyAddressProbeStagger,
+		probe,
+	)
 	if !l.probeGenerationIsCurrent(generation) {
 		return "", fmt.Errorf("connection changed during outbound address probe")
 	}
-	return "", fmt.Errorf("outbound address probe failed: %s", strings.Join(probeErrors, "; "))
+	if probeErr != nil {
+		return "", fmt.Errorf("outbound address probe failed: %w", probeErr)
+	}
+	return address, nil
+}
+
+// raceLegacyOutboundAddresses starts the preferred endpoint with the full
+// remaining budget and launches fallback endpoints after a short stagger (or
+// immediately on early failure). Every worker exits before returning so the
+// caller's outbound or switch-candidate lease stays valid for the whole race.
+func raceLegacyOutboundAddresses(
+	ctx context.Context,
+	outbound adapter.Outbound,
+	endpoints []outboundAddressProbeEndpoint,
+	staggerDelay time.Duration,
+	probe addressProbeFunc,
+) (string, error) {
+	if len(endpoints) == 0 {
+		return "", fmt.Errorf("no address probe endpoints")
+	}
+	if budget := time.Until(deadlineFromContext(ctx)); budget > 0 && staggerDelay > budget/3 {
+		staggerDelay = budget / 3
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	type attempt struct {
+		index   int
+		address string
+		err     error
+	}
+	results := make(chan attempt, len(endpoints))
+	start := func(index int) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			address, err := probe(raceCtx, outbound, endpoints[index], 1)
+			results <- attempt{index: index, address: address, err: err}
+		}()
+	}
+
+	var timer *time.Timer
+	var stagger <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			stagger = nil
+		}
+	}
+	defer stopTimer()
+
+	start(0)
+	started, finished := 1, 0
+	if len(endpoints) > 1 {
+		timer = time.NewTimer(staggerDelay)
+		stagger = timer.C
+	}
+	errs := make([]error, len(endpoints))
+	winner := ""
+	won := false
+	for finished < len(endpoints) {
+		select {
+		case <-ctx.Done():
+			finished = len(endpoints)
+		case <-stagger:
+			if started < len(endpoints) {
+				start(started)
+				started++
+				if started < len(endpoints) {
+					timer.Reset(staggerDelay)
+				} else {
+					stagger = nil
+				}
+			}
+		case res := <-results:
+			finished++
+			if res.err == nil && ctx.Err() == nil {
+				winner = res.address
+				won = true
+				finished = len(endpoints)
+				break
+			}
+			if res.err != nil {
+				errs[res.index] = res.err
+			}
+			if started < len(endpoints) {
+				stopTimer()
+				start(started)
+				started++
+				if started < len(endpoints) {
+					timer = time.NewTimer(staggerDelay)
+					stagger = timer.C
+				}
+			}
+		}
+	}
+	cancel()
+	workers.Wait()
+	if won {
+		return winner, nil
+	}
+	for {
+		select {
+		case res := <-results:
+			if res.err != nil && errs[res.index] == nil {
+				errs[res.index] = res.err
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	probeErrors := make([]string, 0, started)
+	for i := 0; i < started; i++ {
+		err := errs[i]
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			probeErrors = append(probeErrors, err.Error())
+		}
+	}
+	return "", fmt.Errorf("%s", strings.Join(probeErrors, "; "))
 }
 
 func familyProbeFailureCode(addressFamily string, endpointIndex int, code string) string {
@@ -899,7 +1035,10 @@ func fetchOutboundProbe(
 		addresses, lookupErr := router.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{
 			Transport: transport, Strategy: C.DomainStrategyIPv4Only,
 		})
-		if lookupErr != nil || len(addresses) == 0 {
+		if lookupErr != nil {
+			return nil, newOutboundAddressProbeError("dns-failed", fmt.Errorf("address probe resolution failed: %w", lookupErr))
+		}
+		if len(addresses) == 0 {
 			return nil, newOutboundAddressProbeError("dns-failed", fmt.Errorf("address probe resolution failed"))
 		}
 		destination = M.SocksaddrFrom(addresses[0].Unmap(), destination.Port)
@@ -2444,33 +2583,25 @@ func (l *Libbox) ProbePreparedSwitchOutboundIP(
 	defer l.switchCandidateUsers.Done()
 	defer cancel()
 
-	var probeErrors []string
-	for index, endpoint := range outboundAddressProbeEndpoints {
-		address, err := probe(
-			ctx,
-			outbound,
-			endpoint,
-			len(outboundAddressProbeEndpoints)-index,
-		)
-		if err == nil {
-			if !l.preparedSwitchIsCurrent(candidate) {
-				return "", fmt.Errorf(
-					"switch candidate changed during outbound address probe",
-				)
-			}
-			return address, nil
-		}
-		probeErrors = append(probeErrors, err.Error())
-	}
+	address, probeErr := raceLegacyOutboundAddresses(
+		ctx,
+		outbound,
+		outboundAddressProbeEndpoints,
+		legacyAddressProbeStagger,
+		probe,
+	)
 	if !l.preparedSwitchIsCurrent(candidate) {
 		return "", fmt.Errorf(
 			"switch candidate changed during outbound address probe",
 		)
 	}
-	return "", fmt.Errorf(
-		"switch outbound address probe failed: %s",
-		strings.Join(probeErrors, "; "),
-	)
+	if probeErr != nil {
+		return "", fmt.Errorf(
+			"switch outbound address probe failed: %w",
+			probeErr,
+		)
+	}
+	return address, nil
 }
 
 func (l *Libbox) preparedSwitchIsCurrent(

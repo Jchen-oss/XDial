@@ -463,6 +463,7 @@ struct MainPopover: View {
                                 summary: ScenarioDescriber.summary(for: scenario, in: state.profile, isChinese: state.language == .zh),
                                 symbol: ScenarioDescriber.symbol(for: scenario, in: state.profile),
                                 isActive: scenario.id == state.profile.activeScenarioID,
+                                isSwitching: state.scenarioSwitchTargetID == scenario.id,
                                 requiresConfirmation: state.isConnected || state.isBusy,
                                 compact: true, tr: state.tr
                             ) {

@@ -328,4 +328,77 @@ final class ScenarioAutoPilotTests: XCTestCase {
         ).summary(isChinese: false)
         XCTAssertTrue(english.contains("decided; Wi-Fi not read; exit CN (queried locally); evidence: "))
     }
+
+    func testUnderlayLookupGivesSlowAppleFullBudgetAndCancelsCloudflare() async {
+        let cloudflareCancelled = XCTestExpectation(description: "cloudflare cancelled")
+        let evidence = await UnderlayCountryLookup.lookupWithEvidence(timeout: 0.6, stagger: 0.05) { service, budget in
+            switch service {
+            case .apple:
+                XCTAssertGreaterThan(budget, 0.4)
+                try? await Task.sleep(for: .milliseconds(350))
+                return "HTTP/1.1 200 OK\r\n\r\nCN\n"
+            case .cloudflare:
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    return "HTTP/1.1 200 OK\r\n\r\nloc=US\n"
+                } catch {
+                    cloudflareCancelled.fulfill()
+                    return nil
+                }
+            }
+        }
+        XCTAssertEqual(evidence.code, "CN")
+        XCTAssertEqual(evidence.endpoint, "apple-gcc")
+        XCTAssertTrue(evidence.attempts.isEmpty)
+        await fulfillment(of: [cloudflareCancelled], timeout: 1)
+    }
+
+    func testUnderlayLookupEarlyAppleFailureFallsBackImmediately() async {
+        let started = Date()
+        let evidence = await UnderlayCountryLookup.lookupWithEvidence(timeout: 5.0, stagger: 2.0) { service, _ in
+            switch service {
+            case .apple:
+                return nil
+            case .cloudflare:
+                return "HTTP/1.1 200 OK\r\n\r\nloc=NZ\n"
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        XCTAssertEqual(evidence.code, "NZ")
+        XCTAssertEqual(evidence.endpoint, "cloudflare-trace")
+        XCTAssertEqual(evidence.attempts, ["apple-gcc:no-reply"])
+    }
+
+    func testUnderlayLookupFastAppleNeverContactsCloudflare() async {
+        actor Counter {
+            var count = 0
+            func increment() { count += 1 }
+        }
+        let cloudflareCalls = Counter()
+        let evidence = await UnderlayCountryLookup.lookupWithEvidence(timeout: 2.0, stagger: 0.5) { service, _ in
+            switch service {
+            case .apple:
+                return "HTTP/1.1 200 OK\r\n\r\nCN"
+            case .cloudflare:
+                await cloudflareCalls.increment()
+                return "HTTP/1.1 200 OK\r\n\r\nloc=US\n"
+            }
+        }
+        let called = await cloudflareCalls.count
+        XCTAssertEqual(evidence.code, "CN")
+        XCTAssertEqual(evidence.endpoint, "apple-gcc")
+        XCTAssertEqual(called, 0)
+    }
+
+    func testUnderlayLookupReportsBothFailuresWhenNeitherAnswers() async {
+        let evidence = await UnderlayCountryLookup.lookupWithEvidence(timeout: 1.0, stagger: 0.05) { service, _ in
+            switch service {
+            case .apple: return "HTTP/1.1 503 Service Unavailable\r\n\r\n"
+            case .cloudflare: return nil
+            }
+        }
+        XCTAssertNil(evidence.code)
+        XCTAssertEqual(evidence.failure, "Apple 回复无效；Cloudflare 无回应")
+        XCTAssertEqual(Set(evidence.attempts), Set(["apple-gcc:invalid", "cloudflare-trace:no-reply"]))
+    }
 }
