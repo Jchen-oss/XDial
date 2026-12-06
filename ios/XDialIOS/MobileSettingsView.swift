@@ -151,7 +151,9 @@ struct MobileSettingsView: View {
                             shareTitle: app.tr("分享诊断", "Share diagnostics"),
                             report: diagnosticReport
                         )
-                        .task { timelineSnapshot = await app.connectionTimelineSnapshot() }
+                        .task(id: diagnosticsTimelineRefreshKey) {
+                            timelineSnapshot = await app.connectionTimelineSnapshot()
+                        }
                     } label: {
                         Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
                     }
@@ -295,6 +297,11 @@ struct MobileSettingsView: View {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "\(short) (\(build))"
+    }
+
+    private var diagnosticsTimelineRefreshKey: String {
+        let scenarioUpdated = app.tunnelScenarioState?.updatedAt.timeIntervalSince1970 ?? 0
+        return "\(app.engine.status):\(app.profile.activeScenarioID):\(scenarioUpdated)"
     }
 
     private var diagnosticStatus: String {

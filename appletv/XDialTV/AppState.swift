@@ -638,11 +638,24 @@ final class AppState: ObservableObject {
     private var interruptedTailscaleSetupRecoveryPending = false
 
     #if os(iOS)
+    /// 隧道内切换场景失败时的用户可见提示，保留原连接和原场景。
+    struct ScenarioSwitchFailure: Equatable {
+        let targetID: String
+        let targetName: String
+        let message: String
+    }
+
     /// iOS 主屏提供的自动选场景规则（「自动」开关、各场景登记的 Wi-Fi、打包注入的地区表）。
     var scenarioAutoPolicyProvider: (@MainActor (Profile) -> ScenarioAutoPolicy)?
     /// 正在运行的 VPN 扩展报告的场景状态（判断经过、建议、最近一次切换）。
     @Published private(set) var tunnelScenarioState: TunnelScenarioState?
     @Published private(set) var isSwitchingScenarioInTunnel = false
+    /// 当前正在隧道内切换的目标场景 ID；结束或断开时清空。
+    @Published private(set) var switchingScenarioTargetID: String?
+    /// 最近一次隧道内切换失败的提示；成功、重新切换、断开或用户关闭时清空。
+    @Published private(set) var scenarioSwitchFailure: ScenarioSwitchFailure?
+    /// 正在向 VPN 扩展请求判断当前网络。
+    @Published private(set) var isEvaluatingTunnelScenario = false
     private var scenarioCatalogTask: Task<Void, Never>?
     #endif
 
@@ -1347,6 +1360,11 @@ final class AppState: ObservableObject {
         runtimeTailscaleNeedsLoginIDs = []
         let hadRunningConfiguration = runningProfileSnapshot != nil
         runningProfileSnapshot = nil
+        #if os(iOS)
+        switchingScenarioTargetID = nil
+        scenarioSwitchFailure = nil
+        isEvaluatingTunnelScenario = false
+        #endif
         updatePendingRuntimeChanges()
         if reconnectAfterDisconnect {
             reconnectAfterDisconnect = false
@@ -3276,19 +3294,37 @@ extension AppState {
         _ = tunnelManager.updateScenarioCatalogPolicy(policy)
     }
 
+    /// 关闭已连接时的场景切换失败提示，不影响当前连接。
+    func dismissScenarioSwitchFailure() {
+        let previous = scenarioSwitchFailure
+        scenarioSwitchFailure = nil
+        if let previous, engine.lastError == previous.message {
+            engine.lastError = nil
+        }
+    }
+
     /// 已连接时不断开系统 VPN 地切换场景。尚未应用的配置改动随新场景一起生效。
     func switchScenarioInTunnel(to id: String) async -> InTunnelScenarioSwitchResult {
         guard let tunnelManager, isConnected, runningProfileSnapshot != nil,
               !isSwitchingScenarioInTunnel,
               let policy = scenarioAutoPolicyProvider?(profile) else { return .unavailable }
         guard let scenario = profile.scenarios.first(where: { $0.id == id }) else { return .failed }
+        scenarioSwitchFailure = nil
         let issues = configurationIssues(for: scenario)
         guard issues.isEmpty else {
-            engine.lastError = issues.prefix(3).joined(separator: tr("；", "; "))
+            let message = issues.prefix(3).joined(separator: tr("；", "; "))
+            engine.lastError = message
+            scenarioSwitchFailure = ScenarioSwitchFailure(
+                targetID: id, targetName: scenario.name, message: message
+            )
             return .failed
         }
         isSwitchingScenarioInTunnel = true
-        defer { isSwitchingScenarioInTunnel = false }
+        switchingScenarioTargetID = id
+        defer {
+            isSwitchingScenarioInTunnel = false
+            switchingScenarioTargetID = nil
+        }
         let base = profile
         scenarioCatalogTask?.cancel()
         scenarioCatalogTask = nil
@@ -3297,18 +3333,27 @@ extension AppState {
               let revision = await tunnelManager.rebuildScenarioCatalog(
                   inputs: [target], policy: policy, keepingOthers: true
               ) else {
-            engine.lastError = tr("无法准备新场景的连接配置", "Couldn't prepare the new scenario")
+            let message = tr("无法准备新场景的连接配置", "Couldn't prepare the new scenario")
+            engine.lastError = message
+            scenarioSwitchFailure = ScenarioSwitchFailure(
+                targetID: id, targetName: scenario.name, message: message
+            )
             return .failed
         }
         switch await tunnelManager.requestScenarioSwitch(to: id, revision: revision, reapply: runningProfileSnapshot?.activeScenarioID == id) {
         case .switched(let state):
             engine.lastError = nil
+            scenarioSwitchFailure = nil
             adoptTunnelScenario(state, base: base)
             refreshScenarioCatalog()
             return .switched
         case .failed(let message, let state):
             if let state { tunnelScenarioState = state }
-            engine.lastError = userFacingConnectionText(message)
+            let friendly = userFacingConnectionText(message)
+            engine.lastError = friendly
+            scenarioSwitchFailure = ScenarioSwitchFailure(
+                targetID: id, targetName: scenario.name, message: friendly
+            )
             return .failed
         case .unsupported:
             return .unavailable
@@ -3319,6 +3364,8 @@ extension AppState {
     /// 用户确认数据使用说明之前不请扩展判断：判断可能查询出口地区。确认后首页会重新判断一次。
     func requestTunnelScenarioEvaluation() async -> TunnelScenarioEvaluationResult {
         guard dataUseNoticeAccepted, isConnected, let tunnelManager else { return .unavailable }
+        isEvaluatingTunnelScenario = true
+        defer { isEvaluatingTunnelScenario = false }
         switch await tunnelManager.requestScenarioEvaluation() {
         case .evaluated(let state):
             adoptTunnelScenario(state, base: nil)
@@ -3353,6 +3400,7 @@ extension AppState {
         }
         updatePendingRuntimeChanges()
         if base != nil || snapshotScenario != running {
+            dismissScenarioSwitchFailure()
             tunnelManager?.adoptSwitchedScenario(running)
         }
     }

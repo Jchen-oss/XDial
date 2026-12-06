@@ -418,3 +418,64 @@ func TestProbeOutboundIPRealDirectHTTPSCancelsBeforeBoxClose(
 	}
 	releaseOnce.Do(func() { close(releaseHandler) })
 }
+
+func TestProbeOutboundIPAndPreparedSwitchRaceWithFullBudget(t *testing.T) {
+	originalStagger := legacyAddressProbeStagger
+	legacyAddressProbeStagger = 30 * time.Millisecond
+	t.Cleanup(func() { legacyAddressProbeStagger = originalStagger })
+
+	instance := New(nil)
+	instance.platform.setDefaultInterface("test0", 1)
+	if err := instance.StartStandalone(outboundProbeTestConfig); err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Stop()
+
+	// Primary stays alive past half the 500ms budget while fallback is stalled;
+	// winning cancels the fallback and never slices the primary's remainingEndpoints.
+	fallbackCancelled := make(chan struct{}, 2)
+	instance.probeOutboundAddressFunc = func(
+		ctx context.Context,
+		_ adapter.Outbound,
+		endpoint outboundAddressProbeEndpoint,
+		remainingEndpoints int,
+	) (string, error) {
+		if remainingEndpoints != 1 {
+			return "", fmt.Errorf("expected remainingEndpoints=1, got %d", remainingEndpoints)
+		}
+		if endpoint.destination.Fqdn == "checkip.amazonaws.com" {
+			select {
+			case <-time.After(320 * time.Millisecond):
+				return "203.0.113.10", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		<-ctx.Done()
+		fallbackCancelled <- struct{}{}
+		return "", ctx.Err()
+	}
+
+	if address, err := instance.ProbeOutboundIP("direct", 500); err != nil || address != "203.0.113.10" {
+		t.Fatalf("ProbeOutboundIP slow primary = (%q, %v)", address, err)
+	}
+	select {
+	case <-fallbackCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("ProbeOutboundIP did not cancel losing fallback")
+	}
+
+	if err := prepareSwitchForTest(instance, outboundProbeTestConfig, ""); err != nil {
+		t.Fatalf("PrepareSwitch: %v", err)
+	}
+	defer func() { _ = instance.AbortPreparedSwitch() }()
+
+	if address, err := instance.ProbePreparedSwitchOutboundIP("direct", 500); err != nil || address != "203.0.113.10" {
+		t.Fatalf("ProbePreparedSwitchOutboundIP slow primary = (%q, %v)", address, err)
+	}
+	select {
+	case <-fallbackCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("ProbePreparedSwitchOutboundIP did not cancel losing fallback")
+	}
+}

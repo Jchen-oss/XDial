@@ -1076,7 +1076,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
 
         case "probe-exit-country":
-            let timeoutMS = Int(obj["timeout_ms"] as? String ?? "") ?? 8_000
+            let timeoutMS = Int(obj["timeout_ms"] as? String ?? "") ?? 10_000
             outboundProbeQueue.async { [weak self] in
                 guard let self, let engine = self.currentEngine() else {
                     completion.value(self?.encodeResponse(ok: false, message: "连接引擎未运行"))
@@ -2184,10 +2184,15 @@ extension PacketTunnelProvider {
             if let statusError { throw statusError }
             guard tailscaleBackendIsRunning(raw) else { throw scenarioError("Tailscale 尚未就绪") }
         }
+        var targetTags: [String] = []
+        targetTags.reserveCapacity(targets.count)
         for target in targets {
             guard let tag = target["tag"] as? String, !tag.isEmpty else {
                 throw scenarioError("场景线路验收计划无效")
             }
+            targetTags.append(tag)
+        }
+        for tag in ScenarioSwitchVerificationPolicy.requiredProbeTags(from: targetTags) {
             let timeoutMS = try deadline.probeTimeoutMS()
             var error: NSError?
             let address = prepared
@@ -2514,7 +2519,7 @@ extension PacketTunnelProvider {
         if pick == nil, !policy.regionScenarios.isEmpty {
             var probeError: NSError?
             let regionStartedAt = ProcessInfo.processInfo.systemUptime
-            let raw = engine.probeOutboundCountryEvidence("direct", timeoutMS: 8_000, error: &probeError)
+            let raw = engine.probeOutboundCountryEvidence("direct", timeoutMS: 10_000, error: &probeError)
             evidence = RegionProbeEvidence.decode(raw)
             evidence.ms = evidence.ms ?? ConnectionTimeline.elapsedMilliseconds(since: regionStartedAt)
             let code = evidence.code ?? ""
