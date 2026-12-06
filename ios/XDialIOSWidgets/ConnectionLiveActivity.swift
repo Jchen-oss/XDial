@@ -7,7 +7,8 @@ import WidgetKit
 struct ConnectionLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: XDialConnectionAttributes.self) { context in
-            XDialActivityLockScreenView(state: context.state.displayed(isStale: context.isStale), tint: Self.tint(for: context.state.phase))
+            let state = context.state.displayed(isStale: context.isStale)
+            XDialActivityLockScreenView(state: state, tint: Self.tint(for: state.phase))
                 .activityBackgroundTint(Color.black.opacity(0.55))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -16,40 +17,68 @@ struct ConnectionLiveActivity: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     DialGlyph(filled: state.phase != .working, color: tint)
-                        .frame(width: 44, height: 44)
-                        .padding(.leading, 4)
+                        .frame(width: 30, height: 30)
+                        .padding(.leading, 2)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(state.title)
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         if let detail = state.detail, !detail.isEmpty {
                             Text(detail)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(tint)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
-                        Text(state.scenarioName)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if !state.scenarioName.isEmpty {
+                            Text(state.scenarioName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     XDialElapsedText(connectedAt: state.connectedAt)
-                        .font(.system(.title3, design: .rounded).monospacedDigit())
+                        .font(.system(.subheadline, design: .rounded).weight(.medium).monospacedDigit())
                         .foregroundStyle(tint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxHeight: .infinity)
-                        .padding(.trailing, 4)
+                        .padding(.trailing, 2)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 10) {
-                        if state.connectedAt != nil {
-                            SpeedRow(state: state, tint: tint)
+                    if state.hasSpeed {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 0) {
+                                XDialSpeedPair(
+                                    download: state.downloadBytesPerSecond,
+                                    upload: state.uploadBytesPerSecond,
+                                    tint: tint,
+                                    compact: false
+                                )
+                                .foregroundStyle(.white.opacity(0.82))
+                                Spacer(minLength: 8)
+                                DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: false)
+                            }
+                            HStack(spacing: 0) {
+                                XDialSpeedPair(
+                                    download: state.downloadBytesPerSecond,
+                                    upload: state.uploadBytesPerSecond,
+                                    tint: tint,
+                                    compact: true
+                                )
+                                .foregroundStyle(.white.opacity(0.82))
+                                Spacer(minLength: 8)
+                                DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: false)
+                            }
                         }
-                        DisconnectButton(title: context.attributes.disconnectTitle)
+                    } else {
+                        DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: true)
                     }
                 }
             } compactLeading: {
@@ -81,16 +110,20 @@ struct ConnectionLiveActivity: Widget {
 
 private struct DisconnectButton: View {
     let title: String
+    var fillsWidth = true
 
     var body: some View {
         Button(intent: Self.intent) {
             Label(title, systemImage: "power")
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: fillsWidth ? .infinity : nil)
         }
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
+        .controlSize(.small)
         .tint(.white)
+        .fixedSize(horizontal: !fillsWidth, vertical: false)
     }
 
     private static var intent: SetXDialConnectionIntent {
@@ -167,18 +200,4 @@ private struct WidestDecidesFit: Layout {
     }
 }
 
-/// 灵动岛展开后的一行网速：下载、上传各占一半。
-private struct SpeedRow: View {
-    let state: XDialConnectionAttributes.ContentState
-    let tint: Color
 
-    var body: some View {
-        HStack(spacing: 0) {
-            XDialSpeedLabel(symbol: "arrow.down", value: state.downloadBytesPerSecond, tint: tint)
-                .frame(maxWidth: .infinity)
-            XDialSpeedLabel(symbol: "arrow.up", value: state.uploadBytesPerSecond, tint: tint)
-                .frame(maxWidth: .infinity)
-        }
-        .font(.subheadline)
-    }
-}
