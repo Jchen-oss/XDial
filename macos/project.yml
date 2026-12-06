@@ -395,6 +395,7 @@ targets:
       - Sources/XDial/MenuBarRecoveryController.swift
       - Sources/XDial/MenuBarTrackingRepair.swift
       - Sources/XDial/NetworkChangeNoticeBaseline.swift
+      - ../apple/Notifications/ConnectionNotice.swift
       - Sources/XDial/NetworkInfo.swift
       - Sources/XDial/LineLatencyStore.swift
       - Sources/XDial/RotaryDial.swift

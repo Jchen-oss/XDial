@@ -47,13 +47,35 @@ final class ConnectionTimelineTests: XCTestCase {
                                                      appRequestedStop: tunnel.appRequestedStop(session: "manual")))
         tunnel.beginSession("system", markActive: true)
         XCTAssertEqual(ConnectionNotice.forTunnelStop(.configurationDisabled, wasRunning: true,
-                                                     appRequestedStop: tunnel.appRequestedStop(session: "system")),
+                                                     appRequestedStop: tunnel.appRequestedStop(session: "system"),
+                                                     reconnecting: true),
                        .configurationDisabled)
-        XCTAssertEqual(ConnectionNotice.configurationDisabled.preferenceKey, ConnectionNotice.disconnect.preferenceKey)
+        XCTAssertEqual(ConnectionNotice.configurationDisabled.preferenceKey, ConnectionNotice.disconnectPreferenceKey)
+        XCTAssertEqual(ConnectionNotice.reconnected.preferenceKey, ConnectionNotice.disconnectPreferenceKey)
         XCTAssertNil(ConnectionNotice.forTunnelStop(.configurationDisabled, wasRunning: false, appRequestedStop: false))
         XCTAssertNil(ConnectionNotice.forTunnelStop(.userInitiated, wasRunning: true, appRequestedStop: false))
-        XCTAssertEqual(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true, appRequestedStop: false),
-                       .disconnect)
+        XCTAssertEqual(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true,
+                                                      appRequestedStop: false, reconnecting: true),
+                       .disconnect(reconnecting: true))
+        XCTAssertEqual(ConnectionNotice.forTunnelStop(.noNetworkAvailable, wasRunning: true,
+                                                      appRequestedStop: false, reconnecting: false),
+                       .disconnect(reconnecting: false))
+        XCTAssertEqual(ConnectionNotice.disconnect(reconnecting: true).payload(chinese: true),
+                       .init(title: "XDial 意外断线", body: "正在重连…"))
+        XCTAssertEqual(ConnectionNotice.disconnect(reconnecting: false).payload(chinese: false),
+                       .init(title: "XDial disconnected unexpectedly", body: ""))
+        XCTAssertEqual(ConnectionNotice.reconnected.payload(chinese: true, scenarioName: "在国内"),
+                       .init(title: "XDial 已重连", body: "在国内"))
+
+        let suite = "com.xd.xdial.ios.tests.notice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+        defaults.set(true, forKey: ConnectionNotice.disconnectPreferenceKey)
+        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        XCTAssertTrue(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
     }
 
     func testSystemReconnectReassociatesEventsButPendingManualStartKeepsItsID() {

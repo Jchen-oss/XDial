@@ -261,6 +261,7 @@ protocol TunnelManaging: AnyObject {
                       completion: @escaping @Sendable (Result<Void, Error>) -> Void)
     /// 保存用户的系统级重连意图。手动启动提交成功且安全启动包可用后由系统接管。
     func setSystemOnDemandEnabled(_ enabled: Bool)
+    func setAppAutoReconnectEnabled(_ enabled: Bool)
     /// Tailscale 独立设置期间临时暂停系统接管。与用户开关不同，这个租约必须保留
     /// 已验收的安全启动包，并在系统偏好确认停用后才回调。
     func setSystemOnDemandSuspendedForSetup(
@@ -332,6 +333,7 @@ extension TunnelManaging {
     func clearPendingAppUpdateRecovery() {}
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {}
+    func setAppAutoReconnectEnabled(_ enabled: Bool) {}
     func recheckDataPath() {}
     func setSystemOnDemandSuspendedForSetup(
         _ suspended: Bool,
@@ -542,6 +544,7 @@ final class AppState: ObservableObject {
     @Published var autoReconnectEnabled: Bool {
         didSet {
             persistence.defaults.set(autoReconnectEnabled, forKey: persistence.autoReconnectKey)
+            tunnelManager?.setAppAutoReconnectEnabled(autoReconnectEnabled)
             if !autoReconnectEnabled {
                 autoReconnectTask?.cancel()
                 autoReconnectTask = nil
@@ -1276,6 +1279,7 @@ final class AppState: ObservableObject {
             persistence.defaults.removeObject(forKey: persistence.tailscaleSetupLineKey)
             persistence.defaults.synchronize()
         }
+        tunnelManager?.setAppAutoReconnectEnabled(autoReconnectEnabled)
         tunnelManager?.setSystemOnDemandEnabled(systemOnDemandEnabled)
 
         observedEngineStatus = engine.status
@@ -1391,7 +1395,14 @@ final class AppState: ObservableObject {
               wasUnexpected,
               !engine.isBusy,
               isConnectionConfigured,
-              delaySeconds > 0 else { return }
+              delaySeconds > 0 else {
+            #if os(iOS)
+            if wasUnexpected, !autoReconnectEnabled || delaySeconds <= 0 {
+                ConnectionNotice.clearPendingReconnect()
+            }
+            #endif
+            return
+        }
         autoReconnectAttempt += 1
         engine.lastError = tr(
             "连接中断，\(delaySeconds) 秒后自动重试（\(autoReconnectAttempt)/\(LibboxConnectionRetryLimit)）",

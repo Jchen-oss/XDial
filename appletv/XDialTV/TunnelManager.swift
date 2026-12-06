@@ -1069,6 +1069,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     private var activeStartAttemptID: String?
     private(set) var activeAcceptancePlan: TunnelAcceptancePlan?
     private var systemOnDemandRequested = false
+    private var appAutoReconnectEnabled = true
     private var systemOnDemandSuspendedForSetup = false
     private var onDemandSaveID: UUID?
     private var pendingOnDemandEnvelope: OnDemandStartEnvelope?
@@ -1352,6 +1353,10 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 completion(.success(()))
             }
         }
+    }
+
+    func setAppAutoReconnectEnabled(_ enabled: Bool) {
+        appAutoReconnectEnabled = enabled
     }
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {
@@ -1710,10 +1715,19 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                previousStatus == .connected || previousStatus == .reasserting || previousStatus == .disconnecting {
                 // A killed provider cannot run either of its notification paths.
                 // iOS distinguishes this case from a manual stop and provider-reported errors.
-                connection.fetchLastDisconnectError { error in
+                connection.fetchLastDisconnectError { [weak self] error in
                     guard let error = error as NSError?, error.domain == NEVPNConnectionErrorDomain,
                           error.code == NEVPNConnectionError.pluginFailed.rawValue else { return }
-                    ConnectionNotice.disconnect.post()
+                    Task { @MainActor in
+                        guard let self else { return }
+                        let alreadyConnected = self.manager?.connection.status == .connected
+                        let reconnecting = !alreadyConnected
+                            && (self.systemOnDemandActive || self.appAutoReconnectEnabled)
+                        if !alreadyConnected && self.activeStartAttemptID == nil {
+                            ConnectionNotice.markPendingReconnect()
+                        }
+                        ConnectionNotice.disconnect(reconnecting: reconnecting).post()
+                    }
                 }
             }
             #endif
@@ -2631,6 +2645,11 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                       origin: ConnectionTimeline.StartOrigin,
                       completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         let operationID = beginStartOperation(completion: completion)
+        #if os(iOS)
+        if origin != .autoRetry {
+            ConnectionNotice.clearPendingReconnect()
+        }
+        #endif
         activeStartAllowsSystemOnDemand = allowSystemOnDemand
         let sessionID = UUID().uuidString
         timelineSessionID = sessionID
@@ -3233,6 +3252,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         clearPendingAppUpdateRecovery()
         let connection = manager?.connection
         #if os(iOS)
+        ConnectionNotice.clearPendingReconnect()
         // 用户断开后不再有扩展使用场景目录；下次连接会重建。
         scenarioCatalogBuildState.clear()
         ScenarioSwitchCatalogStore.clear()

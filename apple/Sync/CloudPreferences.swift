@@ -35,8 +35,8 @@ extension AppState {
         #endif
         #endif
         #if !os(tvOS)
-        for notice in [ConnectionNotice.disconnect, .scenario] {
-            settings[notice.preferenceKey] = String(ConnectionNotice.preferences.bool(forKey: notice.preferenceKey))
+        for key in [ConnectionNotice.disconnectPreferenceKey, ConnectionNotice.scenarioPreferenceKey] {
+            settings[key] = String(ConnectionNotice.preferences.bool(forKey: key))
         }
         #endif
         return settings
@@ -71,9 +71,9 @@ extension AppState {
         #endif
         #endif
         #if !os(tvOS)
-        for notice in [ConnectionNotice.disconnect, .scenario] {
-            if let value = settings[notice.preferenceKey].flatMap(Bool.init) {
-                ConnectionNotice.preferences.set(value, forKey: notice.preferenceKey)
+        for key in [ConnectionNotice.disconnectPreferenceKey, ConnectionNotice.scenarioPreferenceKey] {
+            if let value = settings[key].flatMap(Bool.init) {
+                ConnectionNotice.preferences.set(value, forKey: key)
             }
         }
         #endif

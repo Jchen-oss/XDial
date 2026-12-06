@@ -110,6 +110,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     private var latestCapturedUnderlay: HostUnderlaySnapshot?
     private var underlayMonitor: HostUnderlayMonitor?
     private var automaticReconnectInProgress = false
+    private var reconnectNoticeState = ConnectionReconnectNoticeState()
     private var automaticReconnectTrigger: AutomaticReconnectTrigger?
     private var pendingInitialRetryTrigger: AutomaticReconnectTrigger?
     /// The open recovery attempt's own transaction; nil while no attempt is
@@ -322,6 +323,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             )
         }
         clearParkedRecovery()
+        reconnectNoticeState.clear()
         if automaticRetryTrigger == nil {
             automaticRecoveryLedger.noteUserConnection(at: Date())
         }
@@ -1044,6 +1046,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         // Explicit disconnect (and quit, which stops through here) ends a
         // parked recovery immediately together with its observer and timers.
         clearParkedRecovery()
+        reconnectNoticeState.clear()
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,
@@ -2740,12 +2743,18 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                 return
             }
             if lostCommittedSession {
-                ConnectionNotice.disconnect.post()
                 beginUnexpectedDisconnectRecovery(
                     manager: manager,
                     disconnectedAt: disconnectedAt,
                     report: ConnectionReportJournal.read()
                 )
+                let notice = reconnectNoticeState.unexpectedDisconnect(
+                    willRetryNow: automaticReconnectInProgress,
+                    mayRecoverAutomatically:
+                        automaticReconnectInProgress || isAutomaticRecoveryParked,
+                    enabled: ConnectionNotice.isDisconnectEnabled()
+                )
+                notice.post()
                 return
             }
             if automaticReconnectInProgress {
@@ -3367,6 +3376,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         if startAttempt?.transactionID == report.transactionID {
             startAttempt = nil
         }
+        let wasAutomaticReconnect = automaticReconnectInProgress
         if automaticReconnectInProgress {
             if let incidentID = activeReconnectIncidentID {
                 ReconnectIncidentJournal.finish(
@@ -3388,6 +3398,13 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         // A wake or slow-tail attempt that connected ends the parked epoch;
         // its budget still needs five stable minutes to reset.
         clearParkedRecovery()
+        if wasAutomaticReconnect {
+            if let notice = reconnectNoticeState.automaticReconnectCommitted() {
+                notice.post(scenarioName: report.scenario.name)
+            }
+        } else {
+            reconnectNoticeState.clear()
+        }
         if isNewSession || stableConnectionResetWorkItem == nil {
             scheduleStableConnectionReset(
                 transactionID: report.transactionID
@@ -3938,6 +3955,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             cancelAutomaticReconnectRetry(resetAttempts: false)
         }
         clearParkedRecovery()
+        reconnectNoticeState.clear()
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,
@@ -4190,6 +4208,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         automaticReconnectUnderlayWaitEvidence = nil
         cancelAutomaticReconnectRetry(resetAttempts: false)
         clearParkedRecovery()
+        reconnectNoticeState.clear()
         if let incidentID = activeReconnectIncidentID {
             ReconnectIncidentJournal.finish(
                 incidentID: incidentID,
@@ -4877,6 +4896,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             return
         }
         clearParkedRecovery()
+        reconnectNoticeState.clear()
         if !failureQualified {
             MacConnectionContinuityStore.clear(defaults: xdialDefaults)
             if let manager {
