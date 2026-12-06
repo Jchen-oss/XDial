@@ -259,14 +259,19 @@ mDNSResponder 在接管前建立的 querier、应用内置的解析器或接管�
 到达的范围。证书校验仍在应用与服务端之间完成。
 DEBUG 路由探针只返回本窗口内被纠正的 flow 数，不返回原地址或名字。
 
-macOS 透明代理支持同一 UDP 套接字访问多个目标。SOCKS 入口按目标地址和端口分别建立转发，
-由 sing-box 匹配规则，同一目标复用已有转发。各目标沿用应用身份和绑定接口，回包携带对应来源。
-同一 UDP 关联内命中同一 Direct 出口、同一绑定接口与同一地址族的非连接目标共享同一个底层
-未连接 UDP 套接字，保持 Endpoint-Independent Mapping（Full-Cone NAT 语义），并将该套接字
-收到的任意远端回包按原来源送回该关联；命中不同出口的目标仍独立转发、互不串路。
+全平台数据面（macOS 透明代理与本地 SOCKS 共享、iOS / tvOS / Android / 桌面 TUN、
+Linux TProxy 以及 Windows / Linux NativeFlow）统一支持同一 UDP 套接字访问多个目标。
+SOCKS 入口与路由器层按目标地址和端口分别建立转发，由 sing-box 独立匹配规则（不会被首个
+目标锁死整条关联的出口），同一目标复用已有转发，各目标沿用应用身份、绑定接口与原始来源，
+回包携带对应远端来源地址。同一 UDP 关联内命中同一 Direct 出口、同一绑定接口与同一地址族
+的非连接目标通过共享的 `adapter.XDialDirectPacketPool` 复用同一个底层未连接 UDP 套接字，
+保持 Endpoint-Independent Mapping 与 Endpoint-Independent Filtering（Full-Cone NAT 语义），
+并将该套接字收到的任意远端回包按原来源送回该关联；命中不同出口的目标仍独立转发、互不串路。
+路由器层除单个目标的超时外，也按整个关联的收发活动回收空闲关联及其共享 Direct 套接字。
 系统提供的 flow 域名仅用于初始目标。跨 Line 的 NAT 映射和 QUIC 连接迁移仍由各出口决定。
 
 入口：[地址核对补丁](patches/sing-box/0017-correct-flow-address-from-matched-line.patch)、
+[跨平台 UDP 按目标分流与 Direct EIM 补丁](patches/sing-box/0025-route-udp-by-destination-and-direct-eim.patch)、
 [生成器标记](core/config/generator.go)（`markLineOwnedFlowAddressCorrection`）。
 
 ### 4.5 fake IP（D-FAKEIP）

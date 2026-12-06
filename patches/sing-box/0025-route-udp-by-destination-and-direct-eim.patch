@@ -1,0 +1,1421 @@
+--- a/adapter/xdial_udp_pool_impl.go
++++ b/adapter/xdial_udp_pool_impl.go
+@@ -0,0 +1,411 @@
++package adapter
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing/common/buf"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/pipe"
++)
++
++const (
++	xdialUDPDirectMaxDatagram = 65535
++	xdialUDPDirectQueueSize   = 64
++)
++
++var errXDialDirectPeerConflict = errors.New("xdial direct udp peer already owned by an active target")
++
++// XDialDirectPacketPoolImpl owns the shared unconnected Direct UDP sockets for
++// one client UDP association across all XDial ingress paths (macOS Transparent
++// Proxy SOCKS, iOS/tvOS/Android/Desktop TUN, Linux TProxy, and NativeFlow).
++//
++// Each destination still goes through sing-box routing independently (so
++// Direct, VPN, Proxy, and Reject never mix), while destinations that land on
++// the same Direct outbound, bound interface, and address family share one OS
++// UDP socket. All direct peers therefore observe one stable source port
++// (Endpoint-Independent Mapping / Full-Cone NAT semantics), and unsolicited
++// packets arriving on that socket are delivered back to the association with
++// their original remote source address.
++type XDialDirectPacketPoolImpl struct {
++	ctx      context.Context
++	fallback N.PacketWriter
++
++	mu      sync.Mutex
++	closed  bool
++	sockets map[XDialDirectPacketSocketKey]*xdialSharedDirectSocket
++}
++
++func NewXDialDirectPacketPool(ctx context.Context, fallback N.PacketWriter) *XDialDirectPacketPoolImpl {
++	return &XDialDirectPacketPoolImpl{
++		ctx:      ctx,
++		fallback: fallback,
++		sockets:  make(map[XDialDirectPacketSocketKey]*xdialSharedDirectSocket),
++	}
++}
++
++func (p *XDialDirectPacketPoolImpl) Acquire(
++	reqCtx context.Context,
++	key XDialDirectPacketSocketKey,
++	initialPeer M.Socksaddr,
++	open func(context.Context) (net.PacketConn, error),
++) (net.PacketConn, error) {
++	if err := reqCtx.Err(); err != nil {
++		return nil, err
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.closed || p.ctx.Err() != nil {
++		return nil, net.ErrClosed
++	}
++	openCtx := p.ctx
++	if metadata := ContextFrom(reqCtx); metadata != nil {
++		openCtx = WithContext(openCtx, metadata)
++	}
++	if socket := p.sockets[key]; socket != nil {
++		handle, err := socket.newHandle(reqCtx, initialPeer)
++		if err == nil {
++			return handle, nil
++		}
++		if errors.Is(err, errXDialDirectPeerConflict) {
++			// Two live logical targets (e.g. a domain target and a literal-IP
++			// target) resolved to the same concrete IP:port. Sharing one local
++			// UDP port would make their replies indistinguishable on the wire,
++			// so isolate the colliding target on a dedicated socket while
++			// keeping the shared socket intact for all other destinations.
++			return open(openCtx)
++		}
++		delete(p.sockets, key)
++	}
++	raw, err := open(openCtx)
++	if err != nil {
++		return nil, err
++	}
++	socket := newXDialSharedDirectSocket(raw, p.fallback)
++	handle, err := socket.newHandle(reqCtx, initialPeer)
++	if err != nil {
++		_ = raw.Close()
++		return nil, err
++	}
++	p.sockets[key] = socket
++	go socket.readLoop(func(readErr error) {
++		p.removeSocket(key, socket)
++		socket.closeWithError(readErr)
++	})
++	return handle, nil
++}
++
++func (p *XDialDirectPacketPoolImpl) removeSocket(key XDialDirectPacketSocketKey, socket *xdialSharedDirectSocket) {
++	p.mu.Lock()
++	if p.sockets[key] == socket {
++		delete(p.sockets, key)
++	}
++	p.mu.Unlock()
++}
++
++func (p *XDialDirectPacketPoolImpl) Close() {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return
++	}
++	p.closed = true
++	sockets := make([]*xdialSharedDirectSocket, 0, len(p.sockets))
++	for key, socket := range p.sockets {
++		sockets = append(sockets, socket)
++		delete(p.sockets, key)
++	}
++	p.mu.Unlock()
++	for _, socket := range sockets {
++		socket.closeWithError(net.ErrClosed)
++	}
++}
++
++type xdialSharedDatagram struct {
++	data   []byte
++	source M.Socksaddr
++}
++
++type xdialSharedDirectSocket struct {
++	raw      net.PacketConn
++	fallback N.PacketWriter
++
++	mu      sync.RWMutex
++	closed  bool
++	err     error
++	handles map[*xdialSharedDirectHandle]struct{}
++	routes  map[netip.AddrPort]*xdialSharedDirectHandle
++}
++
++func newXDialSharedDirectSocket(raw net.PacketConn, fallback N.PacketWriter) *xdialSharedDirectSocket {
++	return &xdialSharedDirectSocket{
++		raw:      raw,
++		fallback: fallback,
++		handles:  make(map[*xdialSharedDirectHandle]struct{}),
++		routes:   make(map[netip.AddrPort]*xdialSharedDirectHandle),
++	}
++}
++
++func (s *xdialSharedDirectSocket) newHandle(reqCtx context.Context, initialPeer M.Socksaddr) (*xdialSharedDirectHandle, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed {
++		if s.err != nil {
++			return nil, s.err
++		}
++		return nil, net.ErrClosed
++	}
++	peer, hasPeer := XDialDirectPeerKey(initialPeer)
++	if hasPeer {
++		if existing := s.routes[peer]; existing != nil {
++			if existing.reqCtx == nil || existing.reqCtx.Err() == nil {
++				return nil, errXDialDirectPeerConflict
++			}
++			delete(existing.peers, peer)
++			delete(s.routes, peer)
++		}
++	}
++	handle := &xdialSharedDirectHandle{
++		socket:   s,
++		reqCtx:   reqCtx,
++		queue:    make(chan xdialSharedDatagram, xdialUDPDirectQueueSize),
++		done:     make(chan struct{}),
++		deadline: pipe.MakeDeadline(),
++		peers:    make(map[netip.AddrPort]struct{}, 1),
++	}
++	s.handles[handle] = struct{}{}
++	if hasPeer {
++		s.routes[peer] = handle
++		handle.peers[peer] = struct{}{}
++	}
++	return handle, nil
++}
++
++func (s *xdialSharedDirectSocket) ensurePeer(handle *xdialSharedDirectHandle, peer netip.AddrPort) bool {
++	s.mu.RLock()
++	if !s.closed && s.routes[peer] == handle {
++		s.mu.RUnlock()
++		return true
++	}
++	s.mu.RUnlock()
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed {
++		return false
++	}
++	if _, active := s.handles[handle]; !active {
++		return false
++	}
++	if existing := s.routes[peer]; existing == nil {
++		s.routes[peer] = handle
++		handle.peers[peer] = struct{}{}
++	} else if existing != handle && existing.reqCtx != nil && existing.reqCtx.Err() != nil {
++		delete(existing.peers, peer)
++		s.routes[peer] = handle
++		handle.peers[peer] = struct{}{}
++	}
++	return true
++}
++
++func (s *xdialSharedDirectSocket) detachHandle(handle *xdialSharedDirectHandle) {
++	s.mu.Lock()
++	if _, active := s.handles[handle]; active {
++		delete(s.handles, handle)
++		for peer := range handle.peers {
++			if s.routes[peer] == handle {
++				delete(s.routes, peer)
++			}
++		}
++		clear(handle.peers)
++	}
++	s.mu.Unlock()
++}
++
++func (s *xdialSharedDirectSocket) closeWithError(err error) {
++	if err == nil {
++		err = net.ErrClosed
++	}
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		return
++	}
++	s.closed = true
++	s.err = err
++	handles := make([]*xdialSharedDirectHandle, 0, len(s.handles))
++	for handle := range s.handles {
++		handles = append(handles, handle)
++		clear(handle.peers)
++	}
++	clear(s.handles)
++	clear(s.routes)
++	s.mu.Unlock()
++
++	_ = s.raw.Close()
++	for _, handle := range handles {
++		handle.closeLocal(err)
++	}
++}
++
++func (s *xdialSharedDirectSocket) readLoop(onExit func(error)) {
++	buffer := buf.NewSize(xdialUDPDirectMaxDatagram)
++	defer buffer.Release()
++	for {
++		buffer.Reset()
++		n, remoteAddr, err := s.raw.ReadFrom(buffer.FreeBytes())
++		if err != nil {
++			onExit(err)
++			return
++		}
++		source := M.SocksaddrFromNet(remoteAddr).Unwrap()
++		if !source.IsValid() {
++			continue
++		}
++		var target *xdialSharedDirectHandle
++		if peer, ok := XDialDirectPeerKey(source); ok {
++			s.mu.RLock()
++			target = s.routes[peer]
++			s.mu.RUnlock()
++		}
++		payload := buffer.FreeBytes()[:n]
++		if target != nil && target.enqueue(bytes.Clone(payload), source) {
++			continue
++		}
++		s.writeFallback(payload, source)
++	}
++}
++
++func (s *xdialSharedDirectSocket) writeFallback(payload []byte, source M.Socksaddr) {
++	if s.fallback == nil {
++		return
++	}
++	frontHeadroom := N.CalculateFrontHeadroom(s.fallback)
++	rearHeadroom := N.CalculateRearHeadroom(s.fallback)
++	packet := buf.NewSize(frontHeadroom + len(payload) + rearHeadroom)
++	packet.Resize(frontHeadroom, 0)
++	_, _ = packet.Write(payload)
++	_ = s.fallback.WritePacket(packet, source)
++}
++
++type xdialSharedDirectHandle struct {
++	socket   *xdialSharedDirectSocket
++	reqCtx   context.Context
++	queue    chan xdialSharedDatagram
++	done     chan struct{}
++	deadline pipe.Deadline
++
++	closeOnce sync.Once
++	errMu     sync.Mutex
++	closeErr  error
++	peers     map[netip.AddrPort]struct{} // guarded by socket.mu
++}
++
++func (h *xdialSharedDirectHandle) enqueue(data []byte, source M.Socksaddr) bool {
++	select {
++	case <-h.done:
++		return false
++	default:
++	}
++	select {
++	case <-h.done:
++		return false
++	case h.queue <- xdialSharedDatagram{data: data, source: source}:
++		return true
++	default:
++		// Slow target drops its own excess datagrams without stalling other targets.
++		return true
++	}
++}
++
++func (h *xdialSharedDirectHandle) ReadFrom(p []byte) (int, net.Addr, error) {
++	select {
++	case <-h.done:
++		return 0, nil, h.closedError()
++	case <-h.deadline.Wait():
++		return 0, nil, os.ErrDeadlineExceeded
++	case item := <-h.queue:
++		select {
++		case <-h.done:
++			return 0, nil, h.closedError()
++		default:
++		}
++		n := copy(p, item.data)
++		return n, item.source.UDPAddr(), nil
++	}
++}
++
++func (h *xdialSharedDirectHandle) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-h.done:
++		return 0, h.closedError()
++	default:
++	}
++	if peer, ok := XDialDirectPeerKey(M.SocksaddrFromNet(addr)); ok {
++		if !h.socket.ensurePeer(h, peer) {
++			return 0, h.closedError()
++		}
++	}
++	return h.socket.raw.WriteTo(p, addr)
++}
++
++func (h *xdialSharedDirectHandle) Close() error {
++	h.socket.detachHandle(h)
++	h.closeLocal(net.ErrClosed)
++	return nil
++}
++
++func (h *xdialSharedDirectHandle) closeLocal(err error) {
++	h.closeOnce.Do(func() {
++		if err == nil {
++			err = net.ErrClosed
++		}
++		h.errMu.Lock()
++		h.closeErr = err
++		h.errMu.Unlock()
++		close(h.done)
++	})
++}
++
++func (h *xdialSharedDirectHandle) closedError() error {
++	h.errMu.Lock()
++	err := h.closeErr
++	h.errMu.Unlock()
++	if err != nil {
++		return err
++	}
++	return net.ErrClosed
++}
++
++func (h *xdialSharedDirectHandle) LocalAddr() net.Addr {
++	return h.socket.raw.LocalAddr()
++}
++
++func (h *xdialSharedDirectHandle) SetDeadline(t time.Time) error {
++	h.deadline.Set(t)
++	return nil
++}
++
++func (h *xdialSharedDirectHandle) SetReadDeadline(t time.Time) error {
++	h.deadline.Set(t)
++	return nil
++}
++
++func (h *xdialSharedDirectHandle) SetWriteDeadline(time.Time) error {
++	return nil
++}
++
++func XDialDirectPeerKey(addr M.Socksaddr) (netip.AddrPort, bool) {
++	addr = addr.Unwrap()
++	if !addr.IsIP() || !addr.Addr.IsValid() || addr.Port == 0 {
++		return netip.AddrPort{}, false
++	}
++	return netip.AddrPortFrom(addr.Addr.Unmap(), addr.Port), true
++}
+--- a/protocol/socks/xdial_udp_pool.go
++++ b/protocol/socks/xdial_udp_pool.go
+@@ -1,408 +1,20 @@
+ package socks
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"errors"
+-	"net"
+ 	"net/netip"
+-	"os"
+-	"sync"
+-	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing/common/buf"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+-	"github.com/sagernet/sing/common/pipe"
+ )
+ 
+-const xdialUDPDirectQueueSize = 64
++type xdialDirectPacketPool = adapter.XDialDirectPacketPoolImpl
+ 
+-var errXDialDirectPeerConflict = errors.New("xdial direct udp peer already owned by an active target")
+-
+-// xdialDirectPacketPool owns the shared unconnected Direct UDP sockets for one
+-// transparent-proxy SOCKS5 UDP association.
+-//
+-// Each destination still goes through sing-box routing independently (so
+-// Direct, VPN, Proxy, and Reject never mix), while destinations that land on
+-// the same Direct outbound, bound interface, and address family share one OS
+-// UDP socket. All direct peers therefore observe one stable source port
+-// (Endpoint-Independent Mapping / Full-Cone NAT semantics), and unsolicited
+-// packets arriving on that socket are delivered back to the association with
+-// their original remote source address.
+-type xdialDirectPacketPool struct {
+-	ctx      context.Context
+-	fallback N.PacketWriter
+-
+-	mu      sync.Mutex
+-	closed  bool
+-	sockets map[adapter.XDialDirectPacketSocketKey]*xdialSharedDirectSocket
+-}
+-
+ func newXDialDirectPacketPool(ctx context.Context, fallback N.PacketWriter) *xdialDirectPacketPool {
+-	return &xdialDirectPacketPool{
+-		ctx:      ctx,
+-		fallback: fallback,
+-		sockets:  make(map[adapter.XDialDirectPacketSocketKey]*xdialSharedDirectSocket),
+-	}
++	return adapter.NewXDialDirectPacketPool(ctx, fallback)
+ }
+ 
+-func (p *xdialDirectPacketPool) Acquire(
+-	reqCtx context.Context,
+-	key adapter.XDialDirectPacketSocketKey,
+-	initialPeer M.Socksaddr,
+-	open func(context.Context) (net.PacketConn, error),
+-) (net.PacketConn, error) {
+-	if err := reqCtx.Err(); err != nil {
+-		return nil, err
+-	}
+-	p.mu.Lock()
+-	defer p.mu.Unlock()
+-	if p.closed || p.ctx.Err() != nil {
+-		return nil, net.ErrClosed
+-	}
+-	openCtx := p.ctx
+-	if metadata := adapter.ContextFrom(reqCtx); metadata != nil {
+-		openCtx = adapter.WithContext(openCtx, metadata)
+-	}
+-	if socket := p.sockets[key]; socket != nil {
+-		handle, err := socket.newHandle(reqCtx, initialPeer)
+-		if err == nil {
+-			return handle, nil
+-		}
+-		if errors.Is(err, errXDialDirectPeerConflict) {
+-			// Two live logical targets (e.g. a domain target and a literal-IP
+-			// target) resolved to the same concrete IP:port. Sharing one local
+-			// UDP port would make their replies indistinguishable on the wire,
+-			// so isolate the colliding target on a dedicated socket while
+-			// keeping the shared socket intact for all other destinations.
+-			return open(openCtx)
+-		}
+-		delete(p.sockets, key)
+-	}
+-	raw, err := open(openCtx)
+-	if err != nil {
+-		return nil, err
+-	}
+-	socket := newXDialSharedDirectSocket(raw, p.fallback)
+-	handle, err := socket.newHandle(reqCtx, initialPeer)
+-	if err != nil {
+-		_ = raw.Close()
+-		return nil, err
+-	}
+-	p.sockets[key] = socket
+-	go socket.readLoop(func(readErr error) {
+-		p.removeSocket(key, socket)
+-		socket.closeWithError(readErr)
+-	})
+-	return handle, nil
+-}
+-
+-func (p *xdialDirectPacketPool) removeSocket(key adapter.XDialDirectPacketSocketKey, socket *xdialSharedDirectSocket) {
+-	p.mu.Lock()
+-	if p.sockets[key] == socket {
+-		delete(p.sockets, key)
+-	}
+-	p.mu.Unlock()
+-}
+-
+-func (p *xdialDirectPacketPool) Close() {
+-	p.mu.Lock()
+-	if p.closed {
+-		p.mu.Unlock()
+-		return
+-	}
+-	p.closed = true
+-	sockets := make([]*xdialSharedDirectSocket, 0, len(p.sockets))
+-	for key, socket := range p.sockets {
+-		sockets = append(sockets, socket)
+-		delete(p.sockets, key)
+-	}
+-	p.mu.Unlock()
+-	for _, socket := range sockets {
+-		socket.closeWithError(net.ErrClosed)
+-	}
+-}
+-
+-type xdialSharedDatagram struct {
+-	data   []byte
+-	source M.Socksaddr
+-}
+-
+-type xdialSharedDirectSocket struct {
+-	raw      net.PacketConn
+-	fallback N.PacketWriter
+-
+-	mu      sync.RWMutex
+-	closed  bool
+-	err     error
+-	handles map[*xdialSharedDirectHandle]struct{}
+-	routes  map[netip.AddrPort]*xdialSharedDirectHandle
+-}
+-
+-func newXDialSharedDirectSocket(raw net.PacketConn, fallback N.PacketWriter) *xdialSharedDirectSocket {
+-	return &xdialSharedDirectSocket{
+-		raw:      raw,
+-		fallback: fallback,
+-		handles:  make(map[*xdialSharedDirectHandle]struct{}),
+-		routes:   make(map[netip.AddrPort]*xdialSharedDirectHandle),
+-	}
+-}
+-
+-func (s *xdialSharedDirectSocket) newHandle(reqCtx context.Context, initialPeer M.Socksaddr) (*xdialSharedDirectHandle, error) {
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed {
+-		if s.err != nil {
+-			return nil, s.err
+-		}
+-		return nil, net.ErrClosed
+-	}
+-	peer, hasPeer := xdialDirectPeerKey(initialPeer)
+-	if hasPeer {
+-		if existing := s.routes[peer]; existing != nil {
+-			if existing.reqCtx == nil || existing.reqCtx.Err() == nil {
+-				return nil, errXDialDirectPeerConflict
+-			}
+-			delete(existing.peers, peer)
+-			delete(s.routes, peer)
+-		}
+-	}
+-	handle := &xdialSharedDirectHandle{
+-		socket:   s,
+-		reqCtx:   reqCtx,
+-		queue:    make(chan xdialSharedDatagram, xdialUDPDirectQueueSize),
+-		done:     make(chan struct{}),
+-		deadline: pipe.MakeDeadline(),
+-		peers:    make(map[netip.AddrPort]struct{}, 1),
+-	}
+-	s.handles[handle] = struct{}{}
+-	if hasPeer {
+-		s.routes[peer] = handle
+-		handle.peers[peer] = struct{}{}
+-	}
+-	return handle, nil
+-}
+-
+-func (s *xdialSharedDirectSocket) ensurePeer(handle *xdialSharedDirectHandle, peer netip.AddrPort) bool {
+-	s.mu.RLock()
+-	if !s.closed && s.routes[peer] == handle {
+-		s.mu.RUnlock()
+-		return true
+-	}
+-	s.mu.RUnlock()
+-
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed {
+-		return false
+-	}
+-	if _, active := s.handles[handle]; !active {
+-		return false
+-	}
+-	if existing := s.routes[peer]; existing == nil {
+-		s.routes[peer] = handle
+-		handle.peers[peer] = struct{}{}
+-	} else if existing != handle && existing.reqCtx != nil && existing.reqCtx.Err() != nil {
+-		delete(existing.peers, peer)
+-		s.routes[peer] = handle
+-		handle.peers[peer] = struct{}{}
+-	}
+-	return true
+-}
+-
+-func (s *xdialSharedDirectSocket) detachHandle(handle *xdialSharedDirectHandle) {
+-	s.mu.Lock()
+-	if _, active := s.handles[handle]; active {
+-		delete(s.handles, handle)
+-		for peer := range handle.peers {
+-			if s.routes[peer] == handle {
+-				delete(s.routes, peer)
+-			}
+-		}
+-		clear(handle.peers)
+-	}
+-	s.mu.Unlock()
+-}
+-
+-func (s *xdialSharedDirectSocket) closeWithError(err error) {
+-	if err == nil {
+-		err = net.ErrClosed
+-	}
+-	s.mu.Lock()
+-	if s.closed {
+-		s.mu.Unlock()
+-		return
+-	}
+-	s.closed = true
+-	s.err = err
+-	handles := make([]*xdialSharedDirectHandle, 0, len(s.handles))
+-	for handle := range s.handles {
+-		handles = append(handles, handle)
+-		clear(handle.peers)
+-	}
+-	clear(s.handles)
+-	clear(s.routes)
+-	s.mu.Unlock()
+-
+-	_ = s.raw.Close()
+-	for _, handle := range handles {
+-		handle.closeLocal(err)
+-	}
+-}
+-
+-func (s *xdialSharedDirectSocket) readLoop(onExit func(error)) {
+-	buffer := buf.NewSize(xdialUDPMaxDatagram)
+-	defer buffer.Release()
+-	for {
+-		buffer.Reset()
+-		n, remoteAddr, err := s.raw.ReadFrom(buffer.FreeBytes())
+-		if err != nil {
+-			onExit(err)
+-			return
+-		}
+-		source := M.SocksaddrFromNet(remoteAddr).Unwrap()
+-		if !source.IsValid() {
+-			continue
+-		}
+-		var target *xdialSharedDirectHandle
+-		if peer, ok := xdialDirectPeerKey(source); ok {
+-			s.mu.RLock()
+-			target = s.routes[peer]
+-			s.mu.RUnlock()
+-		}
+-		payload := buffer.FreeBytes()[:n]
+-		if target != nil && target.enqueue(bytes.Clone(payload), source) {
+-			continue
+-		}
+-		s.writeFallback(payload, source)
+-	}
+-}
+-
+-func (s *xdialSharedDirectSocket) writeFallback(payload []byte, source M.Socksaddr) {
+-	if s.fallback == nil {
+-		return
+-	}
+-	frontHeadroom := N.CalculateFrontHeadroom(s.fallback)
+-	rearHeadroom := N.CalculateRearHeadroom(s.fallback)
+-	packet := buf.NewSize(frontHeadroom + len(payload) + rearHeadroom)
+-	packet.Resize(frontHeadroom, 0)
+-	_, _ = packet.Write(payload)
+-	_ = s.fallback.WritePacket(packet, source)
+-}
+-
+-type xdialSharedDirectHandle struct {
+-	socket   *xdialSharedDirectSocket
+-	reqCtx   context.Context
+-	queue    chan xdialSharedDatagram
+-	done     chan struct{}
+-	deadline pipe.Deadline
+-
+-	closeOnce sync.Once
+-	errMu     sync.Mutex
+-	closeErr  error
+-	peers     map[netip.AddrPort]struct{} // guarded by socket.mu
+-}
+-
+-func (h *xdialSharedDirectHandle) enqueue(data []byte, source M.Socksaddr) bool {
+-	select {
+-	case <-h.done:
+-		return false
+-	default:
+-	}
+-	select {
+-	case <-h.done:
+-		return false
+-	case h.queue <- xdialSharedDatagram{data: data, source: source}:
+-		return true
+-	default:
+-		// Slow target drops its own excess datagrams without stalling other targets.
+-		return true
+-	}
+-}
+-
+-func (h *xdialSharedDirectHandle) ReadFrom(p []byte) (int, net.Addr, error) {
+-	select {
+-	case <-h.done:
+-		return 0, nil, h.closedError()
+-	case <-h.deadline.Wait():
+-		return 0, nil, os.ErrDeadlineExceeded
+-	case item := <-h.queue:
+-		select {
+-		case <-h.done:
+-			return 0, nil, h.closedError()
+-		default:
+-		}
+-		n := copy(p, item.data)
+-		return n, item.source.UDPAddr(), nil
+-	}
+-}
+-
+-func (h *xdialSharedDirectHandle) WriteTo(p []byte, addr net.Addr) (int, error) {
+-	select {
+-	case <-h.done:
+-		return 0, h.closedError()
+-	default:
+-	}
+-	if peer, ok := xdialDirectPeerKey(M.SocksaddrFromNet(addr)); ok {
+-		if !h.socket.ensurePeer(h, peer) {
+-			return 0, h.closedError()
+-		}
+-	}
+-	return h.socket.raw.WriteTo(p, addr)
+-}
+-
+-func (h *xdialSharedDirectHandle) Close() error {
+-	h.socket.detachHandle(h)
+-	h.closeLocal(net.ErrClosed)
+-	return nil
+-}
+-
+-func (h *xdialSharedDirectHandle) closeLocal(err error) {
+-	h.closeOnce.Do(func() {
+-		if err == nil {
+-			err = net.ErrClosed
+-		}
+-		h.errMu.Lock()
+-		h.closeErr = err
+-		h.errMu.Unlock()
+-		close(h.done)
+-	})
+-}
+-
+-func (h *xdialSharedDirectHandle) closedError() error {
+-	h.errMu.Lock()
+-	err := h.closeErr
+-	h.errMu.Unlock()
+-	if err != nil {
+-		return err
+-	}
+-	return net.ErrClosed
+-}
+-
+-func (h *xdialSharedDirectHandle) LocalAddr() net.Addr {
+-	return h.socket.raw.LocalAddr()
+-}
+-
+-func (h *xdialSharedDirectHandle) SetDeadline(t time.Time) error {
+-	h.deadline.Set(t)
+-	return nil
+-}
+-
+-func (h *xdialSharedDirectHandle) SetReadDeadline(t time.Time) error {
+-	h.deadline.Set(t)
+-	return nil
+-}
+-
+-func (h *xdialSharedDirectHandle) SetWriteDeadline(time.Time) error {
+-	return nil
+-}
+-
+ func xdialDirectPeerKey(addr M.Socksaddr) (netip.AddrPort, bool) {
+-	addr = addr.Unwrap()
+-	if !addr.IsIP() || !addr.Addr.IsValid() || addr.Port == 0 {
+-		return netip.AddrPort{}, false
+-	}
+-	return netip.AddrPortFrom(addr.Addr.Unmap(), addr.Port), true
++	return adapter.XDialDirectPeerKey(addr)
+ }
+--- a/route/route.go
++++ b/route/route.go
+@@ -195,6 +195,10 @@
+ }
+ 
+ func (r *Router) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	if r.shouldDemuxXDialUDP(ctx, metadata) {
++		r.routeXDialDemuxedUDP(ctx, conn, metadata, onClose)
++		return
++	}
+ 	err := r.routePacketConnection(ctx, conn, metadata, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+--- a/route/xdial_udp_demux.go
++++ b/route/xdial_udp_demux.go
+@@ -0,0 +1,322 @@
++package route
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	R "github.com/sagernet/sing-box/route/rule"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/cache"
++	"github.com/sagernet/sing/common/canceler"
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/pipe"
++)
++
++const (
++	xdialUDPDemuxMaxDatagram = 65535
++	xdialUDPDemuxMaxTargets  = 64
++	xdialUDPDemuxQueueSize   = 16
++)
++
++// shouldDemuxXDialUDP enables per-destination routing plus association-scoped
++// Direct EIM socket sharing for every multi-destination UDP ingress that does
++// not already demultiplex packets itself (iOS/tvOS/Android/Desktop TUN, Linux
++// TProxy, and Windows/Linux NativeFlow). macOS Transparent Proxy SOCKS already
++// attaches an XDialDirectPacketPool per association before reaching the router.
++func (r *Router) shouldDemuxXDialUDP(ctx context.Context, metadata adapter.InboundContext) bool {
++	if adapter.XDialDirectPacketPoolFromContext(ctx) != nil {
++		return false
++	}
++	if metadata.InboundDetour != "" || metadata.Protocol == C.ProtocolDNS {
++		return false
++	}
++	switch metadata.InboundType {
++	case C.TypeTun, C.TypeTProxy, "transparent":
++		return true
++	default:
++		return false
++	}
++}
++
++func (r *Router) routeXDialDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	go r.runXDialDemuxedUDP(ctx, conn, metadata, onClose, C.UDPTimeout)
++}
++
++func (r *Router) runXDialDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, idleTimeout time.Duration) {
++	assocCtx, assocCancel := context.WithCancelCause(ctx)
++	activity := canceler.New(assocCtx, assocCancel, idleTimeout)
++	closeConn := sync.OnceFunc(func() { _ = conn.Close() })
++	stopAssoc := context.AfterFunc(assocCtx, closeConn)
++	var stopRouter func() bool
++	if r.ctx != nil {
++		stopRouter = context.AfterFunc(r.ctx, func() { assocCancel(context.Cause(r.ctx)) })
++	}
++
++	writer := &xdialLockedPacketWriter{writer: conn, activity: activity}
++	directPool := adapter.NewXDialDirectPacketPool(assocCtx, writer)
++	poolCtx := adapter.ContextWithXDialDirectPacketPool(assocCtx, directPool)
++
++	var handshakeOnce sync.Once
++	reportSuccess := func() {
++		handshakeOnce.Do(func() {
++			_ = N.ReportHandshakeSuccess(conn)
++		})
++	}
++	reportFailure := func(err error) {
++		handshakeOnce.Do(func() {
++			_ = N.ReportHandshakeFailure(conn, err)
++		})
++	}
++
++	var err error
++	defer func() {
++		if stopRouter != nil {
++			stopRouter()
++		}
++		stopAssoc()
++		assocCancel(net.ErrClosed)
++		_ = activity.Close()
++		directPool.Close()
++		reportSuccess()
++		closeConn()
++		if onClose != nil {
++			onClose(err)
++		}
++	}()
++
++	frontHeadroom := N.CalculateFrontHeadroom(conn)
++	rearHeadroom := N.CalculateRearHeadroom(conn)
++	localAddr := conn.LocalAddr()
++	targets := cache.New(
++		cache.WithSize[M.Socksaddr, *xdialUDPDemuxTarget](xdialUDPDemuxMaxTargets),
++		cache.WithEvict(func(_ M.Socksaddr, target *xdialUDPDemuxTarget) {
++			target.Close()
++		}),
++	)
++
++	packet := buf.NewSize(xdialUDPDemuxMaxDatagram)
++	defer packet.Release()
++	firstTarget := true
++	for {
++		packet.Reset()
++		var destination M.Socksaddr
++		destination, err = conn.ReadPacket(packet)
++		if err != nil {
++			if cause := context.Cause(assocCtx); cause != nil {
++				err = cause
++			}
++			return
++		}
++		if !destination.IsValid() {
++			continue
++		}
++		if isXDialTProxyLoopback(metadata, destination) {
++			continue
++		}
++		activity.Update()
++		key := destination.Unwrap()
++		target, ok := targets.Load(key)
++		if !ok || target.ctx.Err() != nil {
++			peer := resetXDialDemuxPeerMetadata(metadata, destination)
++			peerCtx, end := context.WithCancel(log.ContextWithNewID(poolCtx))
++			var onHandshakeErr func(error)
++			if firstTarget {
++				onHandshakeErr = reportFailure
++				firstTarget = false
++			}
++			target = &xdialUDPDemuxTarget{
++				ctx:            peerCtx,
++				end:            end,
++				writer:         writer,
++				local:          localAddr,
++				destination:    destination,
++				queue:          make(chan []byte, xdialUDPDemuxQueueSize),
++				deadline:       pipe.MakeDeadline(),
++				frontHeadroom:  frontHeadroom,
++				rearHeadroom:   rearHeadroom,
++				onHandshakeOK:  reportSuccess,
++				onHandshakeErr: onHandshakeErr,
++			}
++			targets.Store(key, target)
++			timedCtx, timedConn := canceler.NewPacketConn(peerCtx, target, C.UDPTimeout)
++			go r.routeSingleDemuxedUDP(timedCtx, timedConn, peer, func(error) { end() })
++		}
++		// Single producer: a slow target drops its own excess datagrams without
++		// delaying another destination's route on the same client UDP socket.
++		if len(target.queue) < cap(target.queue) {
++			target.queue <- bytes.Clone(packet.Bytes())
++		}
++	}
++}
++
++func isXDialTProxyLoopback(metadata adapter.InboundContext, destination M.Socksaddr) bool {
++	if metadata.InboundType != C.TypeTProxy || !metadata.OriginDestination.IsValid() {
++		return false
++	}
++	dst := destination.Unwrap()
++	origin := metadata.OriginDestination.Unwrap()
++	return dst.IsIP() && origin.IsIP() && dst.AddrPort() == origin.AddrPort()
++}
++
++func resetXDialDemuxPeerMetadata(base adapter.InboundContext, destination M.Socksaddr) adapter.InboundContext {
++	peer := base
++	peer.Destination = destination
++	peer.IPVersion = 0
++	peer.Outbound = ""
++	peer.XDialOriginalDestinationDomain = ""
++	peer.XDialCorrectedFlowAddress = false
++	peer.Protocol = ""
++	peer.Domain = ""
++	peer.Client = ""
++	peer.SniffContext = nil
++	peer.SnifferNames = nil
++	peer.SniffError = nil
++	peer.RouteOriginalDestination = M.Socksaddr{}
++	peer.DestinationAddresses = nil
++	peer.DNSResponse = nil
++	peer.NamedDNSResponses = nil
++	peer.DestinationAddressMatchFromResponse = false
++	peer.GeoIPCode = ""
++	peer.QueryType = 0
++	peer.FakeIP = false
++	peer.ResetRuleCache()
++	return peer
++}
++
++func (r *Router) routeSingleDemuxedUDP(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	err := r.routePacketConnection(ctx, conn, metadata, onClose)
++	if err != nil {
++		N.CloseOnHandshakeFailure(conn, onClose, err)
++		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
++			r.logger.DebugContext(ctx, "connection closed: ", err)
++		} else {
++			r.logger.ErrorContext(ctx, err)
++		}
++	}
++}
++
++type xdialLockedPacketWriter struct {
++	mu       sync.Mutex
++	writer   N.PacketWriter
++	activity *canceler.Instance
++}
++
++func (w *xdialLockedPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	err := w.writer.WritePacket(buffer, destination)
++	if err == nil {
++		w.activity.Update()
++	}
++	return err
++}
++
++func (w *xdialLockedPacketWriter) Upstream() any {
++	return w.writer
++}
++
++type xdialUDPDemuxTarget struct {
++	ctx            context.Context
++	end            context.CancelFunc
++	writer         N.PacketWriter
++	local          net.Addr
++	destination    M.Socksaddr
++	queue          chan []byte
++	deadline       pipe.Deadline
++	readOptions    N.ReadWaitOptions
++	frontHeadroom  int
++	rearHeadroom   int
++	onHandshakeOK  func()
++	onHandshakeErr func(error)
++}
++
++func (p *xdialUDPDemuxTarget) nextPacket() ([]byte, error) {
++	select {
++	case <-p.ctx.Done():
++		return nil, net.ErrClosed
++	case <-p.deadline.Wait():
++		return nil, os.ErrDeadlineExceeded
++	case data := <-p.queue:
++		// Cancellation and a queued datagram can both be ready after eviction.
++		if p.ctx.Err() != nil {
++			return nil, net.ErrClosed
++		}
++		return data, nil
++	}
++}
++
++func (p *xdialUDPDemuxTarget) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
++	data, err := p.nextPacket()
++	if err != nil {
++		return M.Socksaddr{}, err
++	}
++	if len(data) > buffer.FreeLen() {
++		return M.Socksaddr{}, io.ErrShortBuffer
++	}
++	_, err = buffer.Write(data)
++	return p.destination, err
++}
++
++func (p *xdialUDPDemuxTarget) InitializeReadWaiter(options N.ReadWaitOptions) bool {
++	p.readOptions = options
++	return false
++}
++
++func (p *xdialUDPDemuxTarget) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
++	data, err := p.nextPacket()
++	if err != nil {
++		return nil, M.Socksaddr{}, err
++	}
++	packet := p.readOptions.NewBufferSize(len(data))
++	_, _ = packet.Write(data)
++	p.readOptions.PostReturn(packet)
++	return packet, p.destination, nil
++}
++
++func (p *xdialUDPDemuxTarget) WritePacket(packet *buf.Buffer, source M.Socksaddr) error {
++	if p.ctx.Err() != nil {
++		packet.Release()
++		return net.ErrClosed
++	}
++	return p.writer.WritePacket(packet, source)
++}
++
++func (p *xdialUDPDemuxTarget) Close() error {
++	p.end()
++	return nil
++}
++
++func (p *xdialUDPDemuxTarget) HandshakeSuccess() error {
++	if p.onHandshakeOK != nil {
++		p.onHandshakeOK()
++	}
++	return nil
++}
++
++func (p *xdialUDPDemuxTarget) HandshakeFailure(err error) error {
++	if p.onHandshakeErr != nil {
++		p.onHandshakeErr(err)
++	}
++	return nil
++}
++
++func (p *xdialUDPDemuxTarget) SetReadDeadline(t time.Time) error {
++	p.deadline.Set(t)
++	return nil
++}
++
++func (p *xdialUDPDemuxTarget) FrontHeadroom() int               { return p.frontHeadroom }
++func (p *xdialUDPDemuxTarget) RearHeadroom() int                { return p.rearHeadroom }
++func (p *xdialUDPDemuxTarget) LocalAddr() net.Addr              { return p.local }
++func (p *xdialUDPDemuxTarget) SetDeadline(time.Time) error      { return os.ErrInvalid }
++func (p *xdialUDPDemuxTarget) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
+--- a/route/xdial_udp_demux_test.go
++++ b/route/xdial_udp_demux_test.go
+@@ -0,0 +1,252 @@
++package route
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/canceler"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++type xdialDemuxTestPacket struct {
++	data []byte
++	addr M.Socksaddr
++}
++
++type xdialDemuxTestConn struct {
++	incoming         chan xdialDemuxTestPacket
++	outgoing         chan xdialDemuxTestPacket
++	closed           chan struct{}
++	closeOnce        sync.Once
++	handshakeOK      atomic.Int32
++	handshakeFail    atomic.Int32
++	concurrentWrites atomic.Int32
++	inWrite          atomic.Int32
++	frontHeadroom    int
++}
++
++func newXDialDemuxTestConn(frontHeadroom int) *xdialDemuxTestConn {
++	return &xdialDemuxTestConn{
++		incoming:      make(chan xdialDemuxTestPacket, 64),
++		outgoing:      make(chan xdialDemuxTestPacket, 64),
++		closed:        make(chan struct{}),
++		frontHeadroom: frontHeadroom,
++	}
++}
++
++func (c *xdialDemuxTestConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
++	select {
++	case <-c.closed:
++		return M.Socksaddr{}, io.EOF
++	case pkt := <-c.incoming:
++		_, err := buffer.Write(pkt.data)
++		return pkt.addr, err
++	}
++}
++
++func (c *xdialDemuxTestConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
++	defer buffer.Release()
++	if c.inWrite.Add(1) > 1 {
++		c.concurrentWrites.Add(1)
++	}
++	defer c.inWrite.Add(-1)
++	if buffer.Start() < c.frontHeadroom {
++		panic("packet missing required front headroom")
++	}
++	select {
++	case <-c.closed:
++		return net.ErrClosed
++	case c.outgoing <- xdialDemuxTestPacket{data: append([]byte(nil), buffer.Bytes()...), addr: destination}:
++		return nil
++	}
++}
++
++func (c *xdialDemuxTestConn) Close() error {
++	c.closeOnce.Do(func() { close(c.closed) })
++	return nil
++}
++
++func (c *xdialDemuxTestConn) HandshakeSuccess() error {
++	c.handshakeOK.Add(1)
++	return nil
++}
++
++func (c *xdialDemuxTestConn) HandshakeFailure(error) error {
++	c.handshakeFail.Add(1)
++	return nil
++}
++
++func (c *xdialDemuxTestConn) FrontHeadroom() int               { return c.frontHeadroom }
++func (c *xdialDemuxTestConn) LocalAddr() net.Addr              { return M.ParseSocksaddr("198.18.0.1:50000") }
++func (c *xdialDemuxTestConn) SetDeadline(time.Time) error      { return nil }
++func (c *xdialDemuxTestConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *xdialDemuxTestConn) SetWriteDeadline(time.Time) error { return nil }
++
++func TestXDialUDPDemuxClosesIdleAssociation(t *testing.T) {
++	conn := newXDialDemuxTestConn(0)
++	t.Cleanup(func() { _ = conn.Close() })
++	closed := make(chan error, 1)
++	router := &Router{}
++	go router.runXDialDemuxedUDP(context.Background(), conn, adapter.InboundContext{
++		InboundType: "transparent",
++	}, func(err error) { closed <- err }, 25*time.Millisecond)
++
++	select {
++	case err := <-closed:
++		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	case <-time.After(3 * time.Second):
++		t.Fatal("idle association remained blocked in ReadPacket")
++	}
++	select {
++	case <-conn.closed:
++	default:
++		t.Fatal("idle association did not close its ingress")
++	}
++}
++
++func TestXDialShouldDemuxUDPIngressMatrix(t *testing.T) {
++	r := &Router{}
++	base := context.Background()
++	withPool := adapter.ContextWithXDialDirectPacketPool(base, adapter.NewXDialDirectPacketPool(base, nil))
++
++	for _, inboundType := range []string{C.TypeTun, C.TypeTProxy, "transparent"} {
++		require.True(t, r.shouldDemuxXDialUDP(base, adapter.InboundContext{InboundType: inboundType}), inboundType)
++		require.False(t, r.shouldDemuxXDialUDP(withPool, adapter.InboundContext{InboundType: inboundType}), "already pooled: "+inboundType)
++		require.False(t, r.shouldDemuxXDialUDP(base, adapter.InboundContext{InboundType: inboundType, Protocol: C.ProtocolDNS}))
++		require.False(t, r.shouldDemuxXDialUDP(base, adapter.InboundContext{InboundType: inboundType, InboundDetour: "next"}))
++	}
++	for _, excluded := range []string{"", C.TypeSOCKS, C.TypeMixed, "dns-proxy"} {
++		require.False(t, r.shouldDemuxXDialUDP(base, adapter.InboundContext{InboundType: excluded}), excluded)
++	}
++}
++
++func TestXDialUDPDemuxRoutesByDestinationWithDirectEIM(t *testing.T) {
++	// Verify that LockedPacketWriter serializes concurrent writes from multiple
++	// targets and preserves headroom for adapter.XDialDirectPacketPoolImpl.
++	conn := newXDialDemuxTestConn(28)
++	defer conn.Close()
++	ctx, cancel := context.WithCancelCause(context.Background())
++	activity := canceler.New(ctx, cancel, C.UDPTimeout)
++	defer activity.Close()
++	writer := &xdialLockedPacketWriter{writer: conn, activity: activity}
++	require.Equal(t, 28, N.CalculateFrontHeadroom(writer))
++
++	pool := adapter.NewXDialDirectPacketPool(ctx, writer)
++	defer pool.Close()
++
++	peerA, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer peerA.Close()
++	peerB, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer peerB.Close()
++	peerC, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer peerC.Close()
++
++	deadline := time.Now().Add(5 * time.Second)
++	require.NoError(t, peerA.SetDeadline(deadline))
++	require.NoError(t, peerB.SetDeadline(deadline))
++	require.NoError(t, peerC.SetDeadline(deadline))
++
++	key := adapter.XDialDirectPacketSocketKey{Outbound: "direct"}
++	open := func(context.Context) (net.PacketConn, error) {
++		return net.ListenPacket("udp4", "127.0.0.1:0")
++	}
++	hA, err := pool.Acquire(ctx, key, M.SocksaddrFromNet(peerA.LocalAddr()), open)
++	require.NoError(t, err)
++	defer hA.Close()
++	hB, err := pool.Acquire(ctx, key, M.SocksaddrFromNet(peerB.LocalAddr()), open)
++	require.NoError(t, err)
++	defer hB.Close()
++	require.Equal(t, hA.LocalAddr().String(), hB.LocalAddr().String())
++
++	_, err = hA.WriteTo([]byte("a"), peerA.LocalAddr())
++	require.NoError(t, err)
++	_, err = hB.WriteTo([]byte("b"), peerB.LocalAddr())
++	require.NoError(t, err)
++
++	bufA := make([]byte, 32)
++	_, fromA, err := peerA.ReadFrom(bufA)
++	require.NoError(t, err)
++	bufB := make([]byte, 32)
++	_, fromB, err := peerB.ReadFrom(bufB)
++	require.NoError(t, err)
++	require.Equal(t, fromA.String(), fromB.String())
++
++	// Unsolicited Full-Cone peer C arrives through locked writer with headroom intact.
++	_, err = peerC.WriteTo([]byte("punch"), fromA)
++	require.NoError(t, err)
++
++	// Concurrently write from a simulated sibling non-direct target while peer C delivers.
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			pkt := buf.NewSize(28 + 4)
++			pkt.Resize(28, 0)
++			_, _ = pkt.Write([]byte("sib!"))
++			_ = writer.WritePacket(pkt, M.SocksaddrFrom(netip.MustParseAddr("192.0.2.50"), 443))
++		}()
++	}
++	wg.Wait()
++
++	var sawPunch bool
++	for range 9 {
++		select {
++		case out := <-conn.outgoing:
++			if string(out.data) == "punch" && out.addr == M.SocksaddrFromNet(peerC.LocalAddr()).Unwrap() {
++				sawPunch = true
++			}
++		case <-time.After(3 * time.Second):
++			t.Fatal("timed out draining outgoing packets")
++		}
++	}
++	require.True(t, sawPunch, "unsolicited Full-Cone packet missing")
++	require.Zero(t, conn.concurrentWrites.Load(), "locked writer permitted concurrent writes")
++}
++
++func TestXDialUDPDemuxReportsOuterHandshakeOnce(t *testing.T) {
++	conn := newXDialDemuxTestConn(0)
++	var once sync.Once
++	okFn := func() { once.Do(func() { _ = N.ReportHandshakeSuccess(conn) }) }
++	failFn := func(err error) { once.Do(func() { _ = N.ReportHandshakeFailure(conn, err) }) }
++
++	// Target #2 has nil onHandshakeErr so a late rejection never blames packet #1.
++	t1 := &xdialUDPDemuxTarget{onHandshakeOK: okFn, onHandshakeErr: failFn}
++	t2 := &xdialUDPDemuxTarget{onHandshakeOK: okFn, onHandshakeErr: nil}
++	require.NoError(t, t2.HandshakeFailure(io.ErrUnexpectedEOF))
++	require.Equal(t, int32(0), conn.handshakeFail.Load())
++	require.NoError(t, t1.HandshakeSuccess())
++	require.NoError(t, t1.HandshakeFailure(io.ErrUnexpectedEOF))
++	require.Equal(t, int32(1), conn.handshakeOK.Load())
++	require.Equal(t, int32(0), conn.handshakeFail.Load())
++}
++
++func TestXDialTProxyLoopbackGuardUnwrapsMappedIPv4(t *testing.T) {
++	meta := adapter.InboundContext{
++		InboundType:       C.TypeTProxy,
++		OriginDestination: M.ParseSocksaddr("127.0.0.1:7895"),
++	}
++	require.True(t, isXDialTProxyLoopback(meta, M.ParseSocksaddr("127.0.0.1:7895")))
++	require.True(t, isXDialTProxyLoopback(meta, M.SocksaddrFrom(netip.MustParseAddr("::ffff:127.0.0.1"), 7895)))
++	require.False(t, isXDialTProxyLoopback(meta, M.ParseSocksaddr("127.0.0.1:7896")))
++	require.False(t, isXDialTProxyLoopback(adapter.InboundContext{
++		InboundType:       C.TypeTun,
++		OriginDestination: meta.OriginDestination,
++	}, M.ParseSocksaddr("127.0.0.1:7895")))
++}

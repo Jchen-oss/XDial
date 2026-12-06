@@ -325,10 +325,18 @@ grep -Fq 'options.DisableCache = true' \
 	"${patched_sing_box_dir}/dns/client.go"
 grep -Fq 'func XDialDirectPacketPoolFromContext(' \
 	"${patched_sing_box_dir}/adapter/xdial_udp_pool.go"
+grep -Fq 'func NewXDialDirectPacketPool(' \
+	"${patched_sing_box_dir}/adapter/xdial_udp_pool_impl.go"
 grep -Fq 'newXDialDirectPacketPool(' \
 	"${patched_sing_box_dir}/protocol/socks/xdial_udp.go"
 grep -Fq 'func TestXDialDirectPacketPoolSharesSingleSocketAcrossPeers(' \
 	"${patched_sing_box_dir}/protocol/socks/xdial_udp_pool_test.go"
+grep -Fq 'r.routeXDialDemuxedUDP(' \
+	"${patched_sing_box_dir}/route/route.go"
+grep -Fq 'func (r *Router) shouldDemuxXDialUDP(' \
+	"${patched_sing_box_dir}/route/xdial_udp_demux.go"
+grep -Fq 'func TestXDialUDPDemuxRoutesByDestinationWithDirectEIM(' \
+	"${patched_sing_box_dir}/route/xdial_udp_demux_test.go"
 
 patched_module_dir="${staging_dir}/tailscale"
 cp -R "${source_dir}" "${patched_module_dir}"
