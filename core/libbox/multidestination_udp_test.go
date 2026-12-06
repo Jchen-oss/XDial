@@ -712,3 +712,165 @@ func TestTransparentSOCKSUDPDirectDomainAndLiteralSameResolvedPeer(t *testing.T)
 		})
 	}
 }
+
+// Verify cross-platform router-level UDP demux + Direct EIM for Linux TProxy
+// ("tproxy") and Windows/Linux NativeFlow ("transparent") inbounds.
+func TestRouterDemuxesTransparentAndTProxyUDPWithDirectEIM(t *testing.T) {
+	newObservedServer := func(label byte) (M.Socksaddr, chan net.Addr) {
+		t.Helper()
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		seen := make(chan net.Addr, 8)
+		go func() {
+			var data [2048]byte
+			for {
+				n, from, err := conn.ReadFromUDP(data[:])
+				if err != nil {
+					return
+				}
+				seen <- from
+				reply := append([]byte{label, ':'}, data[:n]...)
+				_, _ = conn.WriteToUDP(reply, from)
+			}
+		}()
+		return M.SocksaddrFromNet(conn.LocalAddr()), seen
+	}
+
+	stunA, seenA := newObservedServer('A')
+	stunB, seenB := newObservedServer('B')
+	otherLine, seenOther := newObservedServer('X')
+
+	unsolicitedPeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsolicitedPeer.Close()
+	unsolicitedAddr := M.SocksaddrFromNet(unsolicitedPeer.LocalAddr())
+
+	for _, inboundType := range []string{"transparent", "tproxy"} {
+		t.Run(inboundType, func(t *testing.T) {
+			rt := newLoopbackFlowRuntimeWithConfig(t, fmt.Sprintf(`{
+				"log":{"disabled":true},
+				"outbounds":[
+					{"type":"direct","tag":"direct"},
+					{"type":"direct","tag":"other-line"}
+				],
+				"route":{
+					"rules":[{"port":%d,"action":"route","outbound":"other-line"}],
+					"final":"direct"
+				}
+			}`, otherLine.Port))
+			defer rt.Stop()
+
+			observer := &udpRouteObserver{routes: make(chan udpRouteObservation, 16)}
+			rt.box.Router().AppendTracker(observer)
+
+			flow := newMemoryFlowPacketConn()
+			closed := make(chan struct{})
+			meta := adapter.InboundContext{
+				Inbound:     inboundType + "-in",
+				InboundType: inboundType,
+				Network:     N.NetworkUDP,
+				Source:      M.ParseSocksaddr("127.0.0.1:45000"),
+				Destination: otherLine,
+			}
+			var tproxyListener M.Socksaddr
+			if inboundType == "tproxy" {
+				tproxyListener = M.ParseSocksaddrHostPort("127.0.0.1", uint16(freeFlowCorrectionPort(t)))
+				meta.OriginDestination = tproxyListener
+			}
+
+			rt.box.Router().RoutePacketConnectionEx(context.Background(), flow, meta, func(error) {
+				close(closed)
+			})
+
+			roundTrip := func(target M.Socksaddr, payload, wantReply string) {
+				t.Helper()
+				flow.incoming <- memoryFlowDatagram{payload: []byte(payload), destination: target}
+				select {
+				case reply := <-flow.outgoing:
+					if reply.destination.Unwrap() != target.Unwrap() || string(reply.payload) != wantReply {
+						t.Fatalf("reply for %s: got %q from %s, want %q from %s", target, string(reply.payload), reply.destination, wantReply, target)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for %s reply from %s", inboundType, target)
+				}
+			}
+
+			// First datagram goes to non-direct outbound; direct peers still route to
+			// "direct" and share one outbound UDP port (EIM).
+			roundTrip(otherLine, "first-other", "X:first-other")
+			fromOther := <-seenOther
+
+			if inboundType == "tproxy" {
+				// Secondary loopback datagrams targeting the TProxy listener itself
+				// (both plain IPv4 and IPv4-mapped IPv6) must be dropped silently.
+				flow.incoming <- memoryFlowDatagram{payload: []byte("loop-v4"), destination: tproxyListener}
+				flow.incoming <- memoryFlowDatagram{
+					payload:     []byte("loop-mapped"),
+					destination: M.SocksaddrFrom(netip.MustParseAddr("::ffff:127.0.0.1"), tproxyListener.Port),
+				}
+			}
+
+			roundTrip(stunA, "probe-a", "A:probe-a")
+			fromA := <-seenA
+			if fromA.String() == fromOther.String() {
+				t.Fatalf("direct target reused other-line socket %s", fromOther)
+			}
+
+			roundTrip(stunB, "probe-b", "B:probe-b")
+			fromB := <-seenB
+			if fromB.String() != fromA.String() {
+				t.Fatalf("%s direct UDP source mapping varied: stunA saw %s, stunB saw %s", inboundType, fromA, fromB)
+			}
+
+			// Unsolicited peer packet arrives back through the association (Full-Cone EIF).
+			if _, err := unsolicitedPeer.WriteToUDP([]byte("full-cone"), fromA.(*net.UDPAddr)); err != nil {
+				t.Fatalf("send unsolicited packet: %v", err)
+			}
+			select {
+			case punch := <-flow.outgoing:
+				if punch.destination.Unwrap() != unsolicitedAddr.Unwrap() || string(punch.payload) != "full-cone" {
+					t.Fatalf("unsolicited reply: got %q from %s, want %q from %s", string(punch.payload), punch.destination, "full-cone", unsolicitedAddr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for unsolicited Full-Cone packet on %s", inboundType)
+			}
+
+			gotOutbounds := map[M.Socksaddr]string{}
+			var routeContexts []context.Context
+			for range 3 {
+				select {
+				case route := <-observer.routes:
+					gotOutbounds[route.metadata.Destination.Unwrap()] = route.outbound
+					routeContexts = append(routeContexts, route.ctx)
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing per-destination route observation")
+				}
+			}
+			if gotOutbounds[otherLine.Unwrap()] != "other-line" ||
+				gotOutbounds[stunA.Unwrap()] != "direct" ||
+				gotOutbounds[stunB.Unwrap()] != "direct" {
+				t.Fatalf("unexpected %s per-destination outbounds: %+v", inboundType, gotOutbounds)
+			}
+
+			// Closing the association must tear down every per-destination route cleanly.
+			_ = flow.Close()
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s association did not invoke onClose", inboundType)
+			}
+			for _, routeCtx := range routeContexts {
+				select {
+				case <-routeCtx.Done():
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s per-destination route outlived closed association", inboundType)
+				}
+			}
+		})
+	}
+}
