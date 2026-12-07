@@ -1069,7 +1069,11 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     private var activeStartAttemptID: String?
     private(set) var activeAcceptancePlan: TunnelAcceptancePlan?
     private var systemOnDemandRequested = false
-    private var appAutoReconnectEnabled = true
+    #if os(iOS)
+    private var providerFailureNotice: ProviderFailureNoticeIncident?
+    private var reconnectScenarioName = ""
+    private var noticeStopRequested = false
+    #endif
     private var systemOnDemandSuspendedForSetup = false
     private var onDemandSaveID: UUID?
     private var pendingOnDemandEnvelope: OnDemandStartEnvelope?
@@ -1319,6 +1323,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     }
 
     func removeProfile(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        #if os(iOS)
+        discardReconnectNotice()
+        #endif
         onDemandSaveID = nil
         pendingOnDemandEnvelope = nil
         systemOnDemandActive = false
@@ -1356,8 +1363,76 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     }
 
     func setAppAutoReconnectEnabled(_ enabled: Bool) {
-        appAutoReconnectEnabled = enabled
+        #if os(iOS)
+        if !enabled && !systemOnDemandActive {
+            cancelReconnectNoticeRecovery()
+        }
+        #endif
     }
+
+    #if os(iOS)
+    func foregroundReconnectScheduled() {
+        providerFailureNotice?.foregroundWillRetry = true
+        guard let sessionID = ConnectionNotice.pendingReconnectSession() else { return }
+        ConnectionNotice.disconnect(reconnecting: true).post(
+            identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID)
+        ) { [timeline] outcome in
+            timeline?.append(session: sessionID, source: .app, stage: "app.disconnect_notice",
+                             result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
+                             detail: outcome.rawValue)
+        }
+    }
+
+    func cancelReconnectNoticeRecovery() {
+        providerFailureNotice?.cancelRecovery()
+        ConnectionNotice.clearPendingReconnect()
+    }
+
+    private func discardReconnectNotice() {
+        providerFailureNotice = nil
+        ConnectionNotice.clearPendingReconnect()
+    }
+
+    private func observeProviderFailure(for connection: NEVPNConnection) {
+        guard !noticeStopRequested, let epoch = ConnectionNotice.disconnectPreferenceEpoch() else { return }
+        let incident = ProviderFailureNoticeIncident(preferenceEpoch: epoch, systemWillRetry: systemOnDemandActive)
+        providerFailureNotice = incident
+        let incidentID = incident.id
+        connection.fetchLastDisconnectError { [weak self] error in
+            let failure = error as NSError?
+            let providerFailed = failure?.domain == NEVPNConnectionErrorDomain
+                && failure?.code == NEVPNConnectionError.pluginFailed.rawValue
+            Task { @MainActor in
+                guard let self, self.providerFailureNotice?.id == incidentID else { return }
+                guard providerFailed, ConnectionNotice.disconnectPreferenceEpoch() == epoch else {
+                    self.providerFailureNotice = nil
+                    return
+                }
+                self.providerFailureNotice?.confirmFailure().post()
+                self.postProviderRecoveryNoticeIfReady()
+            }
+        }
+    }
+
+    private func postProviderRecoveryNoticeIfReady() {
+        guard let scenarioName = providerFailureNotice?.takeRecoveryNotice() else { return }
+        let epoch = providerFailureNotice?.preferenceEpoch
+        providerFailureNotice = nil
+        guard epoch == ConnectionNotice.disconnectPreferenceEpoch() else { return }
+        ConnectionNotice.reconnected.post(scenarioName: scenarioName)
+    }
+
+    private func recordProviderRecovery() {
+        guard !noticeStopRequested, let incident = providerFailureNotice else { return }
+        var scenarioName = reconnectScenarioName
+        if !incident.foregroundWillRetry,
+           case .available(let envelope) = OnDemandStartEnvelopeStore.load() {
+            scenarioName = envelope.parameters[ScenarioStartParameter.scenarioName] ?? scenarioName
+        }
+        providerFailureNotice?.recordRecovery(scenarioName: scenarioName)
+        postProviderRecoveryNoticeIfReady()
+    }
+    #endif
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {
         systemOnDemandRequested = enabled
@@ -1679,6 +1754,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         }
         switch connection.status {
         case .connected:
+            #if os(iOS)
+            if previousStatus != .connected { recordProviderRecovery() }
+            #endif
             armSystemOnDemandIfReady()
             if dataPathVerified {
                 engine?.applySystemStatus("connected", connectedAt: connection.connectedDate)
@@ -1713,22 +1791,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             #if os(iOS)
             if connection.status == .disconnected,
                previousStatus == .connected || previousStatus == .reasserting || previousStatus == .disconnecting {
-                // A killed provider cannot run either of its notification paths.
-                // iOS distinguishes this case from a manual stop and provider-reported errors.
-                connection.fetchLastDisconnectError { [weak self] error in
-                    guard let error = error as NSError?, error.domain == NEVPNConnectionErrorDomain,
-                          error.code == NEVPNConnectionError.pluginFailed.rawValue else { return }
-                    Task { @MainActor in
-                        guard let self else { return }
-                        let alreadyConnected = self.manager?.connection.status == .connected
-                        let reconnecting = !alreadyConnected
-                            && (self.systemOnDemandActive || self.appAutoReconnectEnabled)
-                        if !alreadyConnected && self.activeStartAttemptID == nil {
-                            ConnectionNotice.markPendingReconnect()
-                        }
-                        ConnectionNotice.disconnect(reconnecting: reconnecting).post()
-                    }
-                }
+                observeProviderFailure(for: connection)
             }
             #endif
             dataPathProbeTask?.cancel()
@@ -2647,8 +2710,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let operationID = beginStartOperation(completion: completion)
         #if os(iOS)
         if origin != .autoRetry {
-            ConnectionNotice.clearPendingReconnect()
+            discardReconnectNotice()
         }
+        noticeStopRequested = false
         #endif
         activeStartAllowsSystemOnDemand = allowSystemOnDemand
         let sessionID = UUID().uuidString
@@ -2707,6 +2771,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let owner = UncheckedBox(value: self)
         let scenarioID = profile.activeScenarioID
         let scenarioName = profile.scenarios.first { $0.id == scenarioID }?.name ?? ""
+        #if os(iOS)
+        reconnectScenarioName = scenarioName
+        #endif
         let generationStartedAt = ProcessInfo.processInfo.systemUptime
         Self.configGenerationQueue.submit {
             let outcome = Self.generateStartSession(
@@ -3235,6 +3302,10 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     #endif
 
     private func stopAfterSuspendingOnDemand(_ stop: @escaping @MainActor () -> Void) {
+        #if os(iOS)
+        noticeStopRequested = true
+        discardReconnectNotice()
+        #endif
         timeline?.recordAppStopRequest(fallbackSession: timelineSessionID ?? "")
         suspendSystemOnDemand(clearEnvelope: true, completion: stop)
     }
@@ -3252,7 +3323,6 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         clearPendingAppUpdateRecovery()
         let connection = manager?.connection
         #if os(iOS)
-        ConnectionNotice.clearPendingReconnect()
         // 用户断开后不再有扩展使用场景目录；下次连接会重建。
         scenarioCatalogBuildState.clear()
         ScenarioSwitchCatalogStore.clear()

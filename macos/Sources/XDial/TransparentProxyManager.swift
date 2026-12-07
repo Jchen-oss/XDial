@@ -2752,7 +2752,7 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
                     willRetryNow: automaticReconnectInProgress,
                     mayRecoverAutomatically:
                         automaticReconnectInProgress || isAutomaticRecoveryParked,
-                    enabled: ConnectionNotice.isDisconnectEnabled()
+                    preferenceEpoch: ConnectionNotice.disconnectPreferenceEpoch()
                 )
                 notice.post()
                 return
@@ -3399,7 +3399,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
         // its budget still needs five stable minutes to reset.
         clearParkedRecovery()
         if wasAutomaticReconnect {
-            if let notice = reconnectNoticeState.automaticReconnectCommitted() {
+            if let notice = reconnectNoticeState.automaticReconnectCommitted(
+                preferenceEpoch: ConnectionNotice.disconnectPreferenceEpoch()
+            ) {
                 notice.post(scenarioName: report.scenario.name)
             }
         } else {

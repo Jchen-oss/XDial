@@ -262,6 +262,10 @@ protocol TunnelManaging: AnyObject {
     /// 保存用户的系统级重连意图。手动启动提交成功且安全启动包可用后由系统接管。
     func setSystemOnDemandEnabled(_ enabled: Bool)
     func setAppAutoReconnectEnabled(_ enabled: Bool)
+    #if os(iOS)
+    func foregroundReconnectScheduled()
+    func cancelReconnectNoticeRecovery()
+    #endif
     /// Tailscale 独立设置期间临时暂停系统接管。与用户开关不同，这个租约必须保留
     /// 已验收的安全启动包，并在系统偏好确认停用后才回调。
     func setSystemOnDemandSuspendedForSetup(
@@ -334,6 +338,10 @@ extension TunnelManaging {
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {}
     func setAppAutoReconnectEnabled(_ enabled: Bool) {}
+    #if os(iOS)
+    func foregroundReconnectScheduled() {}
+    func cancelReconnectNoticeRecovery() {}
+    #endif
     func recheckDataPath() {}
     func setSystemOnDemandSuspendedForSetup(
         _ suspended: Bool,
@@ -1393,6 +1401,11 @@ final class AppState: ObservableObject {
             return
         }
         guard engine.consumeAutomaticReconnectPermission() else {
+            #if os(iOS)
+            if tunnelManager?.systemOnDemandActive != true {
+                tunnelManager?.cancelReconnectNoticeRecovery()
+            }
+            #endif
             autoReconnectAttempt = 0
             autoReconnectTask?.cancel()
             autoReconnectTask = nil
@@ -1414,13 +1427,18 @@ final class AppState: ObservableObject {
               isConnectionConfigured,
               delaySeconds > 0 else {
             #if os(iOS)
-            if wasUnexpected, !autoReconnectEnabled || delaySeconds <= 0 {
-                ConnectionNotice.clearPendingReconnect()
+            if wasUnexpected {
+                tunnelManager?.cancelReconnectNoticeRecovery()
             }
             #endif
             return
         }
         autoReconnectAttempt += 1
+        #if os(iOS)
+        if autoReconnectAttempt == 1 {
+            tunnelManager?.foregroundReconnectScheduled()
+        }
+        #endif
         engine.lastError = tr(
             "连接中断，\(delaySeconds) 秒后自动重试（\(autoReconnectAttempt)/\(LibboxConnectionRetryLimit)）",
             "Connection interrupted; retrying in \(delaySeconds)s (\(autoReconnectAttempt)/\(LibboxConnectionRetryLimit))"

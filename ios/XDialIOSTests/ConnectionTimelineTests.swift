@@ -54,6 +54,8 @@ final class ConnectionTimelineTests: XCTestCase {
         XCTAssertEqual(ConnectionNotice.reconnected.preferenceKey, ConnectionNotice.disconnectPreferenceKey)
         XCTAssertNil(ConnectionNotice.forTunnelStop(.configurationDisabled, wasRunning: false, appRequestedStop: false))
         XCTAssertNil(ConnectionNotice.forTunnelStop(.userInitiated, wasRunning: true, appRequestedStop: false))
+        XCTAssertNil(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true, appRequestedStop: true,
+                                                     reconnecting: true))
         XCTAssertEqual(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true,
                                                       appRequestedStop: false, reconnecting: true),
                        .disconnect(reconnecting: true))
@@ -70,12 +72,52 @@ final class ConnectionTimelineTests: XCTestCase {
         let suite = "com.xd.xdial.ios.tests.notice.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
         XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
-        defaults.set(true, forKey: ConnectionNotice.disconnectPreferenceKey)
-        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
+        XCTAssertEqual(ConnectionNotice.pendingReconnectSession(defaults: defaults), "failed")
         XCTAssertTrue(ConnectionNotice.consumePendingReconnect(defaults: defaults))
         XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(false, defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        XCTAssertNil(ConnectionNotice.pendingReconnectSession(defaults: defaults))
+    }
+
+    func testProviderFailureConfirmedBeforeForegroundRecovery() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: false)
+        incident.foregroundWillRetry = true
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: true))
+        XCTAssertNil(incident.takeRecoveryNotice())
+        incident.recordRecovery(scenarioName: "Work")
+        XCTAssertEqual(incident.takeRecoveryNotice(), "Work")
+        XCTAssertNil(incident.takeRecoveryNotice())
+    }
+
+    func testForegroundUpdateUsesOnlyItsDisconnectedSessionsNotificationID() {
+        XCTAssertEqual(ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "first"),
+                       "xdial.tunnel.disconnect.first")
+        XCTAssertNotEqual(ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "first"),
+                          ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "second"))
+    }
+
+    func testProviderFailureConfirmedAfterSystemRecovery() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: true)
+        incident.recordRecovery(scenarioName: "Home")
+        XCTAssertNil(incident.takeRecoveryNotice())
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: false))
+        XCTAssertEqual(incident.takeRecoveryNotice(), "Home")
+        XCTAssertNil(incident.takeRecoveryNotice())
+    }
+
+    func testProviderFailureAfterRecoveryCancelledOnlyNotifiesDisconnect() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: true)
+        incident.cancelRecovery()
+        incident.recordRecovery(scenarioName: "Home")
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: false))
+        XCTAssertNil(incident.takeRecoveryNotice())
     }
 
     func testSystemReconnectReassociatesEventsButPendingManualStartKeepsItsID() {

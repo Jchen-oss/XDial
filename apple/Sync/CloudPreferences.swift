@@ -71,10 +71,11 @@ extension AppState {
         #endif
         #endif
         #if !os(tvOS)
-        for key in [ConnectionNotice.disconnectPreferenceKey, ConnectionNotice.scenarioPreferenceKey] {
-            if let value = settings[key].flatMap(Bool.init) {
-                ConnectionNotice.preferences.set(value, forKey: key)
-            }
+        if let value = settings[ConnectionNotice.disconnectPreferenceKey].flatMap(Bool.init) {
+            ConnectionNotice.setDisconnectEnabled(value)
+        }
+        if let value = settings[ConnectionNotice.scenarioPreferenceKey].flatMap(Bool.init) {
+            ConnectionNotice.preferences.set(value, forKey: ConnectionNotice.scenarioPreferenceKey)
         }
         #endif
     }

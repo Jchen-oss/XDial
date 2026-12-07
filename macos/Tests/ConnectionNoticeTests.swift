@@ -41,19 +41,19 @@ final class ConnectionNoticeTests: XCTestCase {
 
     func testReconnectStateNotifiesOnceAfterUnexpectedDisconnectRecovery() {
         var state = ConnectionReconnectNoticeState()
-        XCTAssertNil(state.automaticReconnectCommitted())
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: "initial"))
 
         let disconnect = state.unexpectedDisconnect(
             willRetryNow: true,
             mayRecoverAutomatically: true,
-            enabled: true
+            preferenceEpoch: "initial"
         )
         XCTAssertEqual(disconnect, .disconnect(reconnecting: true))
         XCTAssertTrue(state.awaitingReconnect)
 
-        XCTAssertEqual(state.automaticReconnectCommitted(), .reconnected)
+        XCTAssertEqual(state.automaticReconnectCommitted(preferenceEpoch: "initial"), .reconnected)
         XCTAssertFalse(state.awaitingReconnect)
-        XCTAssertNil(state.automaticReconnectCommitted())
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: "initial"))
     }
 
     func testReconnectStateKeepsAwaitingAcrossParkedRecoveryAndClearsOnTerminalOrManualStop() {
@@ -62,31 +62,31 @@ final class ConnectionNoticeTests: XCTestCase {
         let parkedDisconnect = state.unexpectedDisconnect(
             willRetryNow: false,
             mayRecoverAutomatically: true,
-            enabled: true
+            preferenceEpoch: "initial"
         )
         XCTAssertEqual(parkedDisconnect, .disconnect(reconnecting: false))
         XCTAssertTrue(state.awaitingReconnect)
-        XCTAssertEqual(state.automaticReconnectCommitted(), .reconnected)
+        XCTAssertEqual(state.automaticReconnectCommitted(preferenceEpoch: "initial"), .reconnected)
 
         // Manual disconnect or terminal failure clears pending reconnect notice.
         _ = state.unexpectedDisconnect(
             willRetryNow: true,
             mayRecoverAutomatically: true,
-            enabled: true
+            preferenceEpoch: "initial"
         )
         state.clear()
         XCTAssertFalse(state.awaitingReconnect)
-        XCTAssertNil(state.automaticReconnectCommitted())
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: "initial"))
 
         // Non-recoverable disconnect never arms a reconnect notice.
         let terminalDisconnect = state.unexpectedDisconnect(
             willRetryNow: false,
             mayRecoverAutomatically: false,
-            enabled: true
+            preferenceEpoch: "initial"
         )
         XCTAssertEqual(terminalDisconnect, .disconnect(reconnecting: false))
         XCTAssertFalse(state.awaitingReconnect)
-        XCTAssertNil(state.automaticReconnectCommitted())
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: "initial"))
     }
 
     func testReconnectStateStaysQuietWhenNoticePreferenceWasOffAtDisconnect() {
@@ -94,10 +94,10 @@ final class ConnectionNoticeTests: XCTestCase {
         _ = state.unexpectedDisconnect(
             willRetryNow: true,
             mayRecoverAutomatically: true,
-            enabled: false
+            preferenceEpoch: nil
         )
         XCTAssertFalse(state.awaitingReconnect)
-        XCTAssertNil(state.automaticReconnectCommitted())
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: "initial"))
     }
 
     func testPendingReconnectDefaultsRoundTripRespectsDisconnectPreference() {
@@ -105,16 +105,32 @@ final class ConnectionNoticeTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "old", defaults: defaults)
         XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
 
-        defaults.set(true, forKey: ConnectionNotice.disconnectPreferenceKey)
-        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "old", defaults: defaults)
         XCTAssertTrue(ConnectionNotice.consumePendingReconnect(defaults: defaults))
         XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
 
-        ConnectionNotice.markPendingReconnect(defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "old", defaults: defaults)
         ConnectionNotice.clearPendingReconnect(defaults: defaults)
         XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+    }
+
+    func testDisablingThenReenablingNoticesInvalidatesParkedRecovery() {
+        let suite = "com.xd.xdial.tests.notice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        var state = ConnectionReconnectNoticeState()
+        _ = state.unexpectedDisconnect(willRetryNow: false, mayRecoverAutomatically: true,
+                                       preferenceEpoch: ConnectionNotice.disconnectPreferenceEpoch(defaults: defaults))
+        ConnectionNotice.setDisconnectEnabled(false, defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        let currentEpoch = ConnectionNotice.disconnectPreferenceEpoch(defaults: defaults)
+        XCTAssertNil(state.automaticReconnectCommitted(preferenceEpoch: currentEpoch))
+        _ = state.unexpectedDisconnect(willRetryNow: true, mayRecoverAutomatically: true, preferenceEpoch: currentEpoch)
+        XCTAssertEqual(state.automaticReconnectCommitted(preferenceEpoch: currentEpoch), .reconnected)
     }
 }

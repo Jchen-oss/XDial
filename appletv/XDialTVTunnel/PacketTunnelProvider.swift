@@ -579,12 +579,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     appRequestedStop: appRequestedStop,
                     reconnecting: Self.hasOnDemandStartEnvelope()
                 ) {
-                    if case .disconnect = notice {
-                        ConnectionNotice.markPendingReconnect()
+                    let delay: TimeInterval?
+                    if case let .disconnect(reconnecting) = notice {
+                        ConnectionNotice.markPendingReconnect(sessionID: sessionID)
+                        delay = reconnecting ? nil : ConnectionNotice.foregroundNoticeGracePeriod
                     } else {
                         ConnectionNotice.clearPendingReconnect()
+                        delay = nil
                     }
-                    notice.post { [timeline = self?.timeline] outcome in
+                    notice.post(identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID),
+                                delay: delay) { [timeline = self?.timeline] outcome in
                         timeline?.append(session: sessionID, source: .tunnel, stage: "tunnel.disconnect_notice",
                                          result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
                                          detail: outcome.rawValue)
@@ -952,11 +956,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // The same secure configuration already started this tunnel successfully.
         // Keep it for the next system reconnect after a transport drop.
         let reconnecting = Self.hasOnDemandStartEnvelope()
-        ConnectionNotice.markPendingReconnect()
         diagnosticLock.lock()
         let sessionID = timelineSessionID
         diagnosticLock.unlock()
-        ConnectionNotice.disconnect(reconnecting: reconnecting).post { [timeline] outcome in
+        ConnectionNotice.markPendingReconnect(sessionID: sessionID)
+        ConnectionNotice.disconnect(reconnecting: reconnecting).post(
+            identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID),
+            delay: reconnecting ? nil : ConnectionNotice.foregroundNoticeGracePeriod
+        ) { [timeline] outcome in
             timeline?.append(
                 session: sessionID,
                 source: .tunnel,

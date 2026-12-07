@@ -19,6 +19,7 @@ enum ConnectionNotice: Equatable {
     static let disconnectPreferenceKey = "xdial.notify.disconnect"
     static let scenarioPreferenceKey = "xdial.notify.scenario"
     static let pendingReconnectKey = "xdial.notify.pendingReconnect"
+    private static let disconnectPreferenceEpochKey = "xdial.notify.disconnectEpoch"
 
     var preferenceKey: String {
         switch self {
@@ -42,9 +43,9 @@ enum ConnectionNotice: Equatable {
         appRequestedStop: @autoclosure () -> Bool,
         reconnecting: @autoclosure () -> Bool = false
     ) -> Self? {
-        guard wasRunning else { return nil }
+        guard wasRunning, !appRequestedStop() else { return nil }
         switch reason {
-        case .configurationDisabled: return appRequestedStop() ? nil : .configurationDisabled
+        case .configurationDisabled: return .configurationDisabled
         case .providerFailed, .noNetworkAvailable, .unrecoverableNetworkChange,
              .connectionFailed, .internalError, .idleTimeout:
             return .disconnect(reconnecting: reconnecting())
@@ -67,22 +68,41 @@ enum ConnectionNotice: Equatable {
         defaults.bool(forKey: disconnectPreferenceKey)
     }
 
-    static func markPendingReconnect(defaults: UserDefaults = Self.preferences) {
-        guard isDisconnectEnabled(defaults: defaults) else {
-            defaults.removeObject(forKey: pendingReconnectKey)
+    static func setDisconnectEnabled(_ enabled: Bool, defaults: UserDefaults = Self.preferences) {
+        defaults.set(enabled, forKey: disconnectPreferenceKey)
+        if !enabled {
+            defaults.set(UUID().uuidString, forKey: disconnectPreferenceEpochKey)
+            clearPendingReconnect(defaults: defaults)
+        }
+    }
+
+    static func disconnectPreferenceEpoch(defaults: UserDefaults = Self.preferences) -> String? {
+        guard isDisconnectEnabled(defaults: defaults) else { return nil }
+        return defaults.string(forKey: disconnectPreferenceEpochKey) ?? ""
+    }
+
+    static func markPendingReconnect(sessionID: String, defaults: UserDefaults = Self.preferences) {
+        guard let epoch = disconnectPreferenceEpoch(defaults: defaults) else {
+            clearPendingReconnect(defaults: defaults)
             return
         }
-        defaults.set(true, forKey: pendingReconnectKey)
+        defaults.set([sessionID, epoch], forKey: pendingReconnectKey)
     }
 
     static func clearPendingReconnect(defaults: UserDefaults = Self.preferences) {
         defaults.removeObject(forKey: pendingReconnectKey)
     }
 
+    static func pendingReconnectSession(defaults: UserDefaults = Self.preferences) -> String? {
+        guard let pending = defaults.stringArray(forKey: pendingReconnectKey), pending.count == 2,
+              disconnectPreferenceEpoch(defaults: defaults) == pending[1] else { return nil }
+        return pending[0]
+    }
+
     static func consumePendingReconnect(defaults: UserDefaults = Self.preferences) -> Bool {
-        guard defaults.bool(forKey: pendingReconnectKey) else { return false }
-        defaults.removeObject(forKey: pendingReconnectKey)
-        return true
+        let sessionID = pendingReconnectSession(defaults: defaults)
+        clearPendingReconnect(defaults: defaults)
+        return sessionID != nil
     }
 
     func payload(chinese: Bool, scenarioName: String = "") -> Payload {
@@ -123,7 +143,12 @@ enum ConnectionNotice: Equatable {
         }
     }
 
-    func post(scenarioName: String = "", completion: @escaping @Sendable (Submission) -> Void = { _ in }) {
+    func post(
+        scenarioName: String = "",
+        identifier: String = UUID().uuidString,
+        delay: TimeInterval? = nil,
+        completion: @escaping @Sendable (Submission) -> Void = { _ in }
+    ) {
         let defaults = Self.preferences
         guard defaults.bool(forKey: preferenceKey) else { completion(.disabled); return }
         let language = defaults.string(forKey: "xdial.language") ?? Locale.preferredLanguages.first
@@ -132,7 +157,8 @@ enum ConnectionNotice: Equatable {
         let content = UNMutableNotificationContent()
         content.title = payload.title
         content.body = payload.body
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        let trigger = delay.map { UNTimeIntervalNotificationTrigger(timeInterval: $0, repeats: false) }
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
         UNUserNotificationCenter.current().add(request) { error in
             if let error {
                 NSLog("XDial notification failed: %@", error.localizedDescription)
@@ -142,27 +168,74 @@ enum ConnectionNotice: Equatable {
             }
         }
     }
+
+    #if os(iOS)
+    static let foregroundNoticeGracePeriod: TimeInterval = 1
+
+    static func tunnelDisconnectIdentifier(sessionID: String) -> String {
+        "xdial.tunnel.disconnect.\(sessionID)"
+    }
+    #endif
 }
 
 struct ConnectionReconnectNoticeState: Equatable {
-    private(set) var awaitingReconnect = false
+    private var pendingEpoch: String?
+    var awaitingReconnect: Bool { pendingEpoch != nil }
 
     mutating func unexpectedDisconnect(
         willRetryNow: Bool,
         mayRecoverAutomatically: Bool,
-        enabled: Bool
+        preferenceEpoch: String?
     ) -> ConnectionNotice {
-        awaitingReconnect = enabled && (willRetryNow || mayRecoverAutomatically)
+        pendingEpoch = willRetryNow || mayRecoverAutomatically ? preferenceEpoch : nil
         return .disconnect(reconnecting: willRetryNow)
     }
 
-    mutating func automaticReconnectCommitted() -> ConnectionNotice? {
-        guard awaitingReconnect else { return nil }
-        awaitingReconnect = false
+    mutating func automaticReconnectCommitted(preferenceEpoch: String?) -> ConnectionNotice? {
+        defer { clear() }
+        guard let pendingEpoch, pendingEpoch == preferenceEpoch else { return nil }
         return .reconnected
     }
 
     mutating func clear() {
-        awaitingReconnect = false
+        pendingEpoch = nil
     }
 }
+
+#if os(iOS)
+struct ProviderFailureNoticeIncident {
+    let id = UUID()
+    let preferenceEpoch: String
+    private var systemWillRetry: Bool
+    var foregroundWillRetry = false
+    private var failureConfirmed = false
+    private var recoveredScenarioName: String?
+
+    init(preferenceEpoch: String, systemWillRetry: Bool) {
+        self.preferenceEpoch = preferenceEpoch
+        self.systemWillRetry = systemWillRetry
+    }
+
+    mutating func confirmFailure() -> ConnectionNotice {
+        failureConfirmed = true
+        return .disconnect(reconnecting: recoveredScenarioName == nil && (systemWillRetry || foregroundWillRetry))
+    }
+
+    mutating func recordRecovery(scenarioName: String) {
+        guard systemWillRetry || foregroundWillRetry else { return }
+        recoveredScenarioName = scenarioName
+    }
+
+    mutating func takeRecoveryNotice() -> String? {
+        guard failureConfirmed else { return nil }
+        defer { recoveredScenarioName = nil }
+        return recoveredScenarioName
+    }
+
+    mutating func cancelRecovery() {
+        systemWillRetry = false
+        foregroundWillRetry = false
+        recoveredScenarioName = nil
+    }
+}
+#endif

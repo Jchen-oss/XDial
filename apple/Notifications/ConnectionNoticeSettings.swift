@@ -26,7 +26,7 @@ struct ConnectionNoticeSettings: View {
     var body: some View {
         Toggle(
             chinese ? "意外断线与重连时通知" : "Notify on unexpected disconnect and reconnect",
-            isOn: $disconnect
+            isOn: Binding(get: { disconnect }, set: { ConnectionNotice.setDisconnectEnabled($0) })
         )
             .task(id: scenePhase) {
                 denied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
@@ -34,8 +34,6 @@ struct ConnectionNoticeSettings: View {
             .onChange(of: disconnect) { _, enabled in
                 if enabled {
                     requestPermission()
-                } else {
-                    ConnectionNotice.clearPendingReconnect()
                 }
             }
         Toggle(chinese ? "场景切换时通知" : "Notify on scenario change", isOn: $scenario)
