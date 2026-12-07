@@ -25,15 +25,24 @@ final class ConnectionActivityTests: XCTestCase {
         XCTAssertNil(sample.displayed(isStale: false, at: now).compactDownloadSpeed)
         sample.speedSampledAt = now
         XCTAssertEqual(sample.displayed(isStale: false, at: now), sample)
+        XCTAssertTrue(sample.displayed(isStale: false, at: now).hasSpeed)
         for expired in [sample.displayed(isStale: true, at: now),
                         sample.displayed(isStale: false, at: now.addingTimeInterval(6))] {
             XCTAssertNil(expired.downloadBytesPerSecond)
             XCTAssertNil(expired.uploadBytesPerSecond)
+            XCTAssertFalse(expired.hasSpeed)
             XCTAssertEqual(expired.connectedAt, sample.connectedAt)
             XCTAssertEqual(expired.phase, sample.phase)
         }
         sample.speedSampledAt = now.addingTimeInterval(7)
         XCTAssertEqual(sample.displayed(isStale: false, at: now.addingTimeInterval(8)).compactUploadSpeed, 3_000)
+    }
+
+    func testHasSpeedReflectsLiveSamplingState() {
+        XCTAssertFalse(state(connected: false, download: 5_000, upload: 5_000).hasSpeed)
+        XCTAssertFalse(state(connected: true, download: nil, upload: nil).hasSpeed)
+        XCTAssertTrue(state(connected: true, download: 0, upload: 0).hasSpeed)
+        XCTAssertTrue(state(connected: true, download: 28_000, upload: nil).hasSpeed)
     }
 
     func testIdleConnectionLeavesTheIslandEmpty() {
