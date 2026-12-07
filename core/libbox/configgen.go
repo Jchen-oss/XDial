@@ -1212,7 +1212,7 @@ func generateNESession(profileJSON, vpnServerIP, basePath string, allowDownload 
 	session := neSession{
 		ConfigJSON:            string(data),
 		LineRuntimeIdentities: identities,
-		RuleSetRefreshes:      neRuleSetRefreshes(pendingRefreshes, lineOutbounds),
+		RuleSetRefreshes:      neRuleSetRefreshes(profile, pendingRefreshes, lineOutbounds),
 	}
 	lineFor := func(lineID string) (*neSessionLine, error) {
 		identity := identities[lineID]
@@ -1322,6 +1322,7 @@ func generatePacketTunnelConfigDataWithRefreshes(profile *config.Profile, basePa
 // whose FetchLineID is not present in the active Scenario's outbounds are
 // omitted rather than diverted to another Line.
 func neRuleSetRefreshes(
+	profile *config.Profile,
 	pending []pendingNERuleSetRefresh,
 	lineOutbounds map[string]string,
 ) []transparentProxyRuleSetRefresh {
@@ -1337,15 +1338,7 @@ func neRuleSetRefreshes(
 		if outboundTag == "" {
 			continue
 		}
-		var resolverTag string
-		switch outboundTag {
-		case "direct":
-			resolverTag = config.MobileDirectDNSTag
-		case "vpn":
-			resolverTag = config.TransparentEnterpriseDNSTag
-		default:
-			resolverTag = "proxy-dns-" + outboundTag
-		}
+		resolverTag, _ := config.NEResolverForOutbound(profile, outboundTag, config.MobileDirectDNSTag)
 		refreshes = append(refreshes, transparentProxyRuleSetRefresh{
 			RuleSetID:    item.RuleSetID,
 			URL:          item.URL,

@@ -22,42 +22,49 @@ func TestInterfaceAddressFamilyCapability(t *testing.T) {
 		prefixes     []string
 		wantIPv4     bool
 		wantGlobalV6 bool
+		wantULAV6    bool
 	}{
 		{
 			name:         "empty fails open",
 			prefixes:     nil,
 			wantIPv4:     false,
 			wantGlobalV6: false,
+			wantULAV6:    false,
 		},
 		{
 			name:         "ipv4 only wifi",
 			prefixes:     []string{"192.168.1.25/24"},
 			wantIPv4:     true,
 			wantGlobalV6: false,
+			wantULAV6:    false,
 		},
 		{
 			name:         "ipv4 with link-local and ULA ipv6",
 			prefixes:     []string{"192.168.1.25/24", "fe80::1/64", "fd12:3456:789a::1/64"},
 			wantIPv4:     true,
 			wantGlobalV6: false,
+			wantULAV6:    true,
 		},
 		{
 			name:         "dual-stack 5G cellular",
 			prefixes:     []string{"10.20.30.40/32", "fe80::1/64", "2409:8900:1234::1/64"},
 			wantIPv4:     true,
 			wantGlobalV6: true,
+			wantULAV6:    false,
 		},
 		{
 			name:         "ipv6-only cellular",
 			prefixes:     []string{"fe80::1/64", "2409:8900:1234::1/64"},
 			wantIPv4:     false,
 			wantGlobalV6: true,
+			wantULAV6:    false,
 		},
 		{
 			name:         "loopback and link-local ipv4 ignored",
 			prefixes:     []string{"127.0.0.1/8", "169.254.1.2/16", "::1/128"},
 			wantIPv4:     false,
 			wantGlobalV6: false,
+			wantULAV6:    false,
 		},
 	}
 
@@ -67,10 +74,10 @@ func TestInterfaceAddressFamilyCapability(t *testing.T) {
 			for _, raw := range tc.prefixes {
 				prefixes = append(prefixes, netip.MustParsePrefix(raw))
 			}
-			gotV4, gotV6 := interfaceAddressFamilyCapability(prefixes)
-			if gotV4 != tc.wantIPv4 || gotV6 != tc.wantGlobalV6 {
-				t.Fatalf("interfaceAddressFamilyCapability(%v) = (%v, %v), want (%v, %v)",
-					tc.prefixes, gotV4, gotV6, tc.wantIPv4, tc.wantGlobalV6)
+			gotV4, gotV6, gotULA := interfaceAddressFamilyCapability(prefixes)
+			if gotV4 != tc.wantIPv4 || gotV6 != tc.wantGlobalV6 || gotULA != tc.wantULAV6 {
+				t.Fatalf("interfaceAddressFamilyCapability(%v) = (%v, %v, %v), want (%v, %v, %v)",
+					tc.prefixes, gotV4, gotV6, gotULA, tc.wantIPv4, tc.wantGlobalV6, tc.wantULAV6)
 			}
 		})
 	}
@@ -81,37 +88,82 @@ func TestMobileUnderlayDNSSuppressesAAAAOnlyWithoutGlobalIPv6(t *testing.T) {
 		name           string
 		addresses      []netip.Prefix
 		qtype          uint16
-		wantSuppressed bool
+		lookupAddrs    []netip.Addr
+		wantCalled     bool
+		wantAnswers    int
+		wantSuppressed uint64
 	}{
 		{
-			name:           "ipv4+ULA wifi suppresses AAAA",
+			name:           "ipv4 only wifi short-circuits AAAA",
+			addresses:      []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24"), netip.MustParsePrefix("fe80::1/64")},
+			qtype:          mDNS.TypeAAAA,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     false,
+			wantAnswers:    0,
+			wantSuppressed: 1,
+		},
+		{
+			name:           "ipv4+ULA wifi filters unreachable global AAAA to NODATA",
 			addresses:      []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24"), netip.MustParsePrefix("fd00:1234::5/64")},
 			qtype:          mDNS.TypeAAAA,
-			wantSuppressed: true,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     true,
+			wantAnswers:    0,
+			wantSuppressed: 1,
+		},
+		{
+			name:           "ipv4+ULA wifi preserves reachable ULA AAAA",
+			addresses:      []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24"), netip.MustParsePrefix("fd00:1234::5/64")},
+			qtype:          mDNS.TypeAAAA,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("fd00:1234::99")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 0,
+		},
+		{
+			name:           "ipv4+ULA wifi keeps ULA and drops global AAAA in mixed response",
+			addresses:      []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24"), netip.MustParsePrefix("fd00:1234::5/64")},
+			qtype:          mDNS.TypeAAAA,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("fd00:1234::99"), netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 1,
 		},
 		{
 			name:           "ipv4+ULA wifi keeps A",
 			addresses:      []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24"), netip.MustParsePrefix("fd00:1234::5/64")},
 			qtype:          mDNS.TypeA,
-			wantSuppressed: false,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("198.51.100.1")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 0,
 		},
 		{
 			name:           "dual-stack 5G keeps AAAA",
 			addresses:      []netip.Prefix{netip.MustParsePrefix("10.1.2.3/32"), netip.MustParsePrefix("2409:8900::1/64")},
 			qtype:          mDNS.TypeAAAA,
-			wantSuppressed: false,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 0,
 		},
 		{
 			name:           "ipv6-only cellular keeps AAAA",
 			addresses:      []netip.Prefix{netip.MustParsePrefix("2409:8900::1/64")},
 			qtype:          mDNS.TypeAAAA,
-			wantSuppressed: false,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 0,
 		},
 		{
 			name:           "unknown empty addresses keeps AAAA",
 			addresses:      nil,
 			qtype:          mDNS.TypeAAAA,
-			wantSuppressed: false,
+			lookupAddrs:    []netip.Addr{netip.MustParseAddr("2409:8a00::1")},
+			wantCalled:     true,
+			wantAnswers:    1,
+			wantSuppressed: 0,
 		},
 	}
 
@@ -124,12 +176,9 @@ func TestMobileUnderlayDNSSuppressesAAAAOnlyWithoutGlobalIPv6(t *testing.T) {
 				diag:               diag,
 				interfaceIndex:     func() int { return 7 },
 				interfaceAddresses: func() []netip.Prefix { return tc.addresses },
-				lookup: func(_ context.Context, _ int, question mDNS.Question, _ time.Duration) (underlayLookupResult, error) {
+				lookup: func(_ context.Context, _ int, _ mDNS.Question, _ time.Duration) (underlayLookupResult, error) {
 					lookupCalled = true
-					if question.Qtype == mDNS.TypeAAAA {
-						return underlayLookupResult{addresses: []netip.Addr{netip.MustParseAddr("2409:8a00::1")}, ttl: 30}, nil
-					}
-					return underlayLookupResult{addresses: []netip.Addr{netip.MustParseAddr("198.51.100.1")}, ttl: 30}, nil
+					return underlayLookupResult{addresses: tc.lookupAddrs, ttl: 30}, nil
 				},
 			}
 			req := new(mDNS.Msg).SetQuestion("pay.example.com.", tc.qtype)
@@ -140,23 +189,14 @@ func TestMobileUnderlayDNSSuppressesAAAAOnlyWithoutGlobalIPv6(t *testing.T) {
 			if resp.Rcode != mDNS.RcodeSuccess {
 				t.Fatalf("rcode = %d, want NOERROR", resp.Rcode)
 			}
-			if tc.wantSuppressed {
-				if lookupCalled {
-					t.Fatal("expected AAAA suppression without invoking native lookup")
-				}
-				if len(resp.Answer) != 0 {
-					t.Fatalf("expected empty NODATA answer, got %v", resp.Answer)
-				}
-				if got := diag.snapshot().UnderlayDNS.SuppressedAAAA; got != 1 {
-					t.Fatalf("suppressed_aaaa = %d, want 1", got)
-				}
-			} else {
-				if !lookupCalled || len(resp.Answer) != 1 {
-					t.Fatalf("expected live lookup answer, called=%v answers=%v", lookupCalled, resp.Answer)
-				}
-				if got := diag.snapshot().UnderlayDNS.SuppressedAAAA; got != 0 {
-					t.Fatalf("suppressed_aaaa = %d, want 0", got)
-				}
+			if lookupCalled != tc.wantCalled {
+				t.Fatalf("lookupCalled = %v, want %v", lookupCalled, tc.wantCalled)
+			}
+			if len(resp.Answer) != tc.wantAnswers {
+				t.Fatalf("answer count = %d (%v), want %d", len(resp.Answer), resp.Answer, tc.wantAnswers)
+			}
+			if got := diag.snapshot().UnderlayDNS.SuppressedAAAA; got != tc.wantSuppressed {
+				t.Fatalf("suppressed_aaaa = %d, want %d", got, tc.wantSuppressed)
 			}
 		})
 	}

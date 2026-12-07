@@ -1992,6 +1992,7 @@ final class AppState: ObservableObject {
             // 预置配置有新增时，给老配置补一次；每个 revision 只补一次，用户之后删掉的不会再回来。
             if let pendingSeed {
                 loaded.adding(seed: pendingSeed.profile, ruleSetHistory: pendingSeed.ruleSetHistory,
+                              ruleSetFetchLineHistory: pendingSeed.ruleSetFetchLineHistory,
                               scenarioHistory: pendingSeed.scenarioHistory)
             }
             let normalizationChanged = loaded != profileBeforeNormalization
@@ -2050,6 +2051,7 @@ final class AppState: ObservableObject {
             normalizeLegacyProfile(&loaded)
             if let pendingSeed {
                 loaded.adding(seed: pendingSeed.profile, ruleSetHistory: pendingSeed.ruleSetHistory,
+                              ruleSetFetchLineHistory: pendingSeed.ruleSetFetchLineHistory,
                               scenarioHistory: pendingSeed.scenarioHistory)
             }
             profile = loaded

@@ -100,6 +100,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// 当前引擎实例的编号（见 EngineCallback.engineToken）。0 表示没有可回调的实例。
     private var activeEngineToken: UInt64 = 0
     private var lastEngineToken: UInt64 = 0
+    /// 后台规则集刷新批次号与待执行任务（由 lifecycleLock 保护）。每次隧道生命周期变化
+    /// 或场景提交切换时递增并取消旧任务，确保旧场景排队的刷新不会落到新场景的线路上。
+    private var ruleSetRefreshEpoch: UInt64 = 0
+    private var pendingRuleSetRefreshWorkItem: DispatchWorkItem?
     /// sslcon 的会话是进程全局资源。创建、StartResolved 与 Stop 必须经过同一
     /// 串行队列，不能让新 generation 与旧会话在底层并发。
     private let engineOperationQueue = DispatchQueue(label: "com.kafeifei.xdial.tunnel.engine")
@@ -243,18 +247,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 let basePath = FileManager.default.containerURL(
                     forSecurityApplicationGroupIdentifier: Self.appGroupID)?.path ?? ""
-                #if os(iOS)
                 let result = LibboxGenerateNESessionResult(startBundle.preparationProfile, startBundle.server, basePath)!
-                #else
-                let result = LibboxGenerateNEConfigResult(startBundle.preparationProfile, startBundle.server, basePath)!
-                #endif
                 guard self.isAttemptStarting(generation) else { return }
                 if !result.message.isEmpty {
                     self.failAttempt(generation, error: self.providerError(5, result.message),
                         diagnosticStage: result.retryable ? "preparation_network_unavailable" : "preparation_failed")
                     return
                 }
-                #if os(iOS)
                 guard let data = result.value.data(using: .utf8),
                       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let config = object["config_json"] as? String else {
@@ -273,9 +272,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                    let refreshJSON = String(data: refreshData, encoding: .utf8) {
                     startBundle.ruleSetRefreshesJSON = refreshJSON
                 }
-                #else
-                startBundle.configJSON = result.value
-                #endif
                 guard startBundle.configJSON.utf8.count <= OnDemandStartEnvelope.maxConfigBytes else {
                     self.failAttempt(generation, error: self.providerError(5, "连接配置过大"),
                         diagnosticStage: "preparation_failed")
@@ -655,6 +651,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         pathMonitor = nil
         startCompletion = nil
         attemptPhase = .idle
+        invalidateRuleSetRefreshesLocked()
         activeGeneration &+= 1
         let generation = activeGeneration
         attemptPhase = .starting
@@ -805,6 +802,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         startCompletion = nil
         attemptPhase = .idle
         activeGenerationUsesSecureEnvelope = false
+        invalidateRuleSetRefreshesLocked()
         activeGeneration &+= 1
         let settingsBarrier = enqueueNetworkSettingsBarrierLocked()
         enqueueEngineCleanupLocked(engine, after: settingsBarrier)
@@ -844,6 +842,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         startCompletion = nil
         attemptPhase = .idle
         activeGenerationUsesSecureEnvelope = false
+        invalidateRuleSetRefreshesLocked()
         activeGeneration &+= 1
         let settingsBarrier = enqueueNetworkSettingsBarrierLocked()
         enqueueEngineCleanupLocked(
@@ -967,6 +966,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         startCompletion = nil
         attemptPhase = .idle
         activeGenerationUsesSecureEnvelope = false
+        invalidateRuleSetRefreshesLocked()
         activeGeneration &+= 1
         let settingsBarrier = enqueueNetworkSettingsBarrierLocked()
         enqueueEngineCleanupLocked(engine, after: settingsBarrier)
@@ -1828,23 +1828,68 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         )
     }
 
+    private func invalidateRuleSetRefreshesLocked() {
+        ruleSetRefreshEpoch &+= 1
+        pendingRuleSetRefreshWorkItem?.cancel()
+        pendingRuleSetRefreshWorkItem = nil
+    }
+
+    private func invalidateRuleSetRefreshes() {
+        lifecycleLock.lock()
+        invalidateRuleSetRefreshesLocked()
+        lifecycleLock.unlock()
+    }
+
+    private func isRuleSetRefreshCurrent(
+        generation: UInt64,
+        epoch: UInt64,
+        engine: LibboxLibbox
+    ) -> Bool {
+        lifecycleLock.lock()
+        let current = activeGeneration == generation
+            && attemptPhase == .running
+            && ruleSetRefreshEpoch == epoch
+            && libbox === engine
+        lifecycleLock.unlock()
+        return current
+    }
+
     /// 隧道进入 running 后在后台刷新已过期的本地规则集缓存。
-    /// 顺序执行并绑定当前 generation，不阻塞流量也不越过重启/断开。
+    /// 顺序执行并绑定当前 generation、场景提交批次（epoch）与具体引擎实例，
+    /// 场景切换或断开时会立即取消并失效旧任务，避免旧请求落到新场景线路上。
     private func scheduleRuleSetRefreshes(_ refreshesJSON: String, generation: UInt64) {
         let requests = OnDemandStartEnvelope.decodeRuleSetRefreshRequests(refreshesJSON)
-        guard !requests.isEmpty else { return }
-        ruleSetRefreshQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self else { return }
+        lifecycleLock.lock()
+        invalidateRuleSetRefreshesLocked()
+        guard !requests.isEmpty,
+              activeGeneration == generation,
+              attemptPhase == .running,
+              let expectedEngine = libbox else {
+            lifecycleLock.unlock()
+            return
+        }
+        let epoch = ruleSetRefreshEpoch
+        let workItem = DispatchWorkItem { [weak self, weak expectedEngine] in
+            guard let self, let expectedEngine else { return }
+            defer {
+                self.lifecycleLock.lock()
+                if self.ruleSetRefreshEpoch == epoch {
+                    self.pendingRuleSetRefreshWorkItem = nil
+                }
+                self.lifecycleLock.unlock()
+            }
             var succeeded = 0
             var failed = 0
             for request in requests {
-                guard self.phase(for: generation) == .running,
-                      let engine = self.engine(for: generation),
-                      engine.isRunning() else {
+                guard self.isRuleSetRefreshCurrent(
+                    generation: generation,
+                    epoch: epoch,
+                    engine: expectedEngine
+                ), expectedEngine.isRunning() else {
                     break
                 }
                 do {
-                    try engine.refreshRuleSet(request)
+                    try expectedEngine.refreshRuleSet(request)
                     succeeded += 1
                 } catch {
                     failed += 1
@@ -1855,6 +1900,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             self.recordTimeline("rule_set_refresh", result: result, detail: "ok=\(succeeded) failed=\(failed)")
             os_log("rule-set refresh finished ok=%d failed=%d", log: self.log, type: .info, succeeded, failed)
         }
+        pendingRuleSetRefreshWorkItem = workItem
+        lifecycleLock.unlock()
+        ruleSetRefreshQueue.asyncAfter(deadline: .now() + 3, execute: workItem)
     }
 
     private func setDiagnosticSensitiveValues(from bundle: StartBundle) {
@@ -2451,6 +2499,7 @@ extension PacketTunnelProvider {
             return .failure(error)
         }
         recordTimeline("scenario_switch_handover")
+        invalidateRuleSetRefreshes()
         do {
             try engine.commitPreparedSwitch()
         } catch {
@@ -2480,6 +2529,7 @@ extension PacketTunnelProvider {
             return .failure(scenarioError("连接已结束"))
         }
         activeEngineToken = 0
+        invalidateRuleSetRefreshesLocked()
         lifecycleLock.unlock()
         try? engine.stop()
         recordDiagnostic("scenario_switch_restarting")

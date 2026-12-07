@@ -202,7 +202,7 @@ func TestMobileKeysExistInThePhoneModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, set := range []map[string]bool{mobileProfileKeys, mobileLineKeys, mobileScenarioKeys, mobileBindingKeys} {
+	for _, set := range []map[string]bool{mobileProfileKeys, mobileLineKeys, mobileRuleKeys, mobileScenarioKeys, mobileBindingKeys} {
 		for key := range set {
 			if strings.Contains(key, "_") && !strings.Contains(string(source), `"`+key+`"`) {
 				t.Errorf("%s is not a key of the phone model", key)
@@ -323,5 +323,52 @@ func TestScenarioHistoryRejectsWhatTheAppsReject(t *testing.T) {
 	empty := strings.Replace(authority, `"revision":2,`, `"revision":2,"scenario_history":{"overseas":[{"default_line_id":"direct"}]},`, 1)
 	if _, err := Load([]byte(empty)); err != nil {
 		t.Fatalf("a version without bindings is valid: %v", err)
+	}
+}
+
+func TestRuleFetchLineAndHistoryAreValidatedAndCompared(t *testing.T) {
+	withFetch := strings.Replace(authority, `"format":"srs"`, `"format":"srs","fetch_line_id":"vpn"`, 1)
+	seed := mustLoad(t, withFetch)
+	if got := seed.Profile.RuleSets[1].EffectiveFetchLineID(); got != seed.Profile.Lines[1].ID {
+		t.Fatalf("fetch_line_id not mapped to imported line ID: got %q, want %q", got, seed.Profile.Lines[1].ID)
+	}
+	if d := Diff(Fingerprint(mustLoad(t, authority), nil), Fingerprint(seed, nil), nil); len(d) == 0 {
+		t.Fatal("fetch_line_id change must be reported in fingerprint")
+	}
+
+	// Invalid fetch_line_id values must be rejected.
+	for name, bad := range map[string]string{
+		"null fetch_line_id":    strings.Replace(authority, `"format":"srs"`, `"format":"srs","fetch_line_id":null`, 1),
+		"unknown fetch_line_id": strings.Replace(authority, `"format":"srs"`, `"format":"srs","fetch_line_id":"gone"`, 1),
+		"manual non-direct":     strings.Replace(authority, `"domains":["example.com"]`, `"domains":["example.com"],"fetch_line_id":"vpn"`, 1),
+	} {
+		if _, err := Load([]byte(bad)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+
+	// rule_set_fetch_line_history maps rule and line IDs and counts in fingerprint.
+	withHistory := strings.Replace(withFetch, `"revision":2,`,
+		`"revision":2,"rule_set_fetch_line_history":{"cn":["direct"]},`, 1)
+	histSeed := mustLoad(t, withHistory)
+	if got := histSeed.RuleFetchHistory[histSeed.Profile.RuleSets[1].ID]; len(got) != 1 || got[0] != "direct" {
+		t.Fatalf("unexpected RuleFetchHistory: %+v", histSeed.RuleFetchHistory)
+	}
+	want := Fingerprint(histSeed, nil)
+	if d := Diff(want, Fingerprint(seed, nil), nil); len(d) == 0 {
+		t.Fatal("dropping rule_set_fetch_line_history must differ")
+	}
+	if d := Diff(want, Fingerprint(seed, nil), []string{"rule_set_fetch_line_history"}); len(d) != 0 {
+		t.Fatalf("declared capability limit must be tolerated: %v", d)
+	}
+
+	for _, bad := range []string{
+		`null`, `[]`, `{"cn":null}`, `{"cn":{}}`, `{"cn":[null]}`, `{"cn":[""]}`, `{"cn":[1]}`,
+		`{"cn":["gone"]}`, `{"intranet":["direct"]}`, `{"gone":["direct"]}`,
+	} {
+		data := strings.Replace(withFetch, `"revision":2,`, `"revision":2,"rule_set_fetch_line_history":`+bad+`,`, 1)
+		if _, err := Load([]byte(data)); err == nil {
+			t.Errorf("invalid rule_set_fetch_line_history %s accepted", bad)
+		}
 	}
 }

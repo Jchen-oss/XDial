@@ -724,7 +724,7 @@ func (p *xdPlatformInterface) diagnostics() platformDiagnostics {
 	if defaultInterface != nil {
 		result.DefaultInterfaceName = defaultInterface.Name
 		result.DefaultInterfaceIndex = defaultInterface.Index
-		result.DefaultInterfaceIPv4, result.DefaultInterfaceIPv6 =
+		result.DefaultInterfaceIPv4, result.DefaultInterfaceIPv6, _ =
 			interfaceAddressFamilyCapability(defaultInterface.Addresses)
 		for _, networkInterface := range networkInterfaces {
 			if networkInterface.Name == defaultInterface.Name &&

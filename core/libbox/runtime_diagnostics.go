@@ -133,11 +133,11 @@ func isAuxiliaryDNSQuestion(question mDNS.Question) bool {
 }
 
 // interfaceAddressFamilyCapability reports whether a physical interface's
-// observed address list contains a usable IPv4 address and/or a publicly
-// routable global unicast IPv6 address (excluding link-local fe80::/10 and
-// ULA fc00::/7). When addresses is empty, both return false so callers fail
-// open rather than assuming IPv6 is absent.
-func interfaceAddressFamilyCapability(addresses []netip.Prefix) (hasIPv4 bool, hasGlobalIPv6 bool) {
+// observed address list contains a usable IPv4 address, a publicly routable
+// global unicast IPv6 address (excluding link-local fe80::/10 and ULA fc00::/7),
+// and/or a ULA IPv6 address (fc00::/7). When addresses is empty, all return
+// false so callers fail open rather than assuming IPv6 is absent.
+func interfaceAddressFamilyCapability(addresses []netip.Prefix) (hasIPv4 bool, hasGlobalIPv6 bool, hasULAIPv6 bool) {
 	for _, prefix := range addresses {
 		if !prefix.IsValid() {
 			continue
@@ -152,11 +152,15 @@ func interfaceAddressFamilyCapability(addresses []netip.Prefix) (hasIPv4 bool, h
 			}
 			continue
 		}
-		if addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
-			hasGlobalIPv6 = true
+		if addr.Is6() && addr.IsGlobalUnicast() {
+			if addr.IsPrivate() {
+				hasULAIPv6 = true
+			} else {
+				hasGlobalIPv6 = true
+			}
 		}
 	}
-	return hasIPv4, hasGlobalIPv6
+	return hasIPv4, hasGlobalIPv6, hasULAIPv6
 }
 
 func interfaceTypeString(interfaceType C.InterfaceType) string {

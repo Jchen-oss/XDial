@@ -1370,6 +1370,12 @@ func buildDNS(
 	return config
 }
 
+// NEResolverForOutbound returns the NetworkExtension DNS resolver tag and
+// address-family strategy that buildNEDNS assigns to outTag.
+func NEResolverForOutbound(profile *Profile, outTag, directResolverTag string) (resolverTag, strategy string) {
+	return neResolverForOutbound(profile, outTag, directResolverTag)
+}
+
 func neResolverForOutbound(profile *Profile, outTag, directResolverTag string) (resolverTag, strategy string) {
 	if outTag == "direct" || selectedGroupUsesDirect(profile, outTag) {
 		return directResolverTag, ""

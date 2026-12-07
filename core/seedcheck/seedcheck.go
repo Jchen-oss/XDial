@@ -36,6 +36,11 @@ type Seed struct {
 	// shipped (rule_set_history). Apps update such a rule to the current
 	// content only while it still equals one of these.
 	RuleHistory map[string][]RuleContent
+	// RuleFetchHistory: imported URL rule ID -> fetch line IDs earlier revisions
+	// shipped (rule_set_fetch_line_history), in imported line IDs ("direct" stays
+	// "direct"). Apps update such a rule's fetch_line_id only while it still
+	// equals one of these.
+	RuleFetchHistory map[string][]string
 	// ScenarioHistory: imported Scenario ID -> routing earlier revisions
 	// shipped (scenario_history), in imported line and rule IDs. Apps replace
 	// such a Scenario's routing only while it still equals one of these.
@@ -103,12 +108,13 @@ func Load(data []byte) (*Seed, error) {
 		return &Seed{Profile: profile}, nil
 	}
 	var envelope struct {
-		SchemaVersion int                                     `json:"schema_version"`
-		Revision      int                                     `json:"revision"`
-		Regions       map[string]string                       `json:"region_scenarios"`
-		Profile       json.RawMessage                         `json:"profile"`
-		RuleHistory   map[string][]map[string]json.RawMessage `json:"rule_set_history"`
-		ScenarioHist  map[string][]json.RawMessage            `json:"scenario_history"`
+		SchemaVersion    int                                     `json:"schema_version"`
+		Revision         int                                     `json:"revision"`
+		Regions          map[string]string                       `json:"region_scenarios"`
+		Profile          json.RawMessage                         `json:"profile"`
+		RuleHistory      map[string][]map[string]json.RawMessage `json:"rule_set_history"`
+		RuleFetchHistory map[string]json.RawMessage              `json:"rule_set_fetch_line_history"`
+		ScenarioHist     map[string][]json.RawMessage            `json:"scenario_history"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil || envelope.SchemaVersion != 1 || envelope.Revision <= 0 {
 		return nil, fmt.Errorf("invalid mobile seed envelope")
@@ -196,12 +202,75 @@ func Load(data []byte) (*Seed, error) {
 			history[profile.RuleSets[index].ID] = append(history[profile.RuleSets[index].ID], content)
 		}
 	}
+	ruleFetchHistory, err := loadRuleFetchHistory(root, envelope.RuleFetchHistory, source.RuleSets, source.Lines, profile)
+	if err != nil {
+		return nil, err
+	}
 	scenarioHistory, err := loadScenarioHistory(root, envelope.ScenarioHist, source.Scenarios, source.RuleSets, source.Lines, profile)
 	if err != nil {
 		return nil, err
 	}
 	return &Seed{Profile: profile, Regions: regions, Revision: envelope.Revision, Mobile: true,
-		RuleHistory: history, ScenarioHistory: scenarioHistory}, nil
+		RuleHistory: history, RuleFetchHistory: ruleFetchHistory, ScenarioHistory: scenarioHistory}, nil
+}
+
+// loadRuleFetchHistory validates rule_set_fetch_line_history as strictly as the
+// Apps do and expresses it in the imported rule and line IDs ("direct" stays
+// "direct").
+func loadRuleFetchHistory(
+	root map[string]json.RawMessage, entries map[string]json.RawMessage,
+	rules, lines []sourceItem, profile *config.Profile,
+) (map[string][]string, error) {
+	if raw, present := root["rule_set_fetch_line_history"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, fmt.Errorf("rule_set_fetch_line_history must be an object")
+	}
+	if len(entries) == 0 {
+		return map[string][]string{}, nil
+	}
+	if len(rules) != len(profile.RuleSets) || len(lines) != len(profile.Lines) {
+		return nil, fmt.Errorf("seed lines or rule sets changed during import")
+	}
+	lineIDs := map[string]string{"direct": "direct"}
+	for i, line := range lines {
+		lineIDs[line.ID] = profile.Lines[i].ID
+	}
+	history := map[string][]string{}
+	for ruleID, rawVersions := range entries {
+		index := -1
+		for i, rule := range rules {
+			if rule.ID == ruleID && rule.Type == "url" {
+				index = i
+			}
+		}
+		if index < 0 {
+			return nil, fmt.Errorf("rule_set_fetch_line_history names %s, which is not a url rule of the preset", ruleID)
+		}
+		var values []*string
+		if json.Unmarshal(rawVersions, &values) != nil || values == nil {
+			return nil, fmt.Errorf("rule_set_fetch_line_history for %s must be a string array", ruleID)
+		}
+		mapped := make([]string, 0, len(values))
+		seen := map[string]bool{}
+		for _, item := range values {
+			if item == nil {
+				return nil, fmt.Errorf("rule_set_fetch_line_history for %s requires strings", ruleID)
+			}
+			sourceLineID := strings.TrimSpace(*item)
+			if sourceLineID == "" {
+				return nil, fmt.Errorf("rule_set_fetch_line_history for %s requires non-empty line IDs", ruleID)
+			}
+			importedLineID, ok := lineIDs[sourceLineID]
+			if !ok {
+				return nil, fmt.Errorf("rule_set_fetch_line_history for %s names unknown line %s", ruleID, sourceLineID)
+			}
+			if !seen[importedLineID] {
+				seen[importedLineID] = true
+				mapped = append(mapped, importedLineID)
+			}
+		}
+		history[profile.RuleSets[index].ID] = mapped
+	}
+	return history, nil
 }
 
 // loadScenarioHistory validates scenario_history as strictly as the Apps do and
@@ -313,7 +382,7 @@ var (
 		"tailscale_exit_node", "tailscale_magic_dns", "tailscale_authenticated")
 	// The phone also reads "ss" (rewritten to "shadowsocks"); the Go importer does not.
 	mobileLineTypes     = keySet("direct", "vpn", "trojan", "shadowsocks", "vmess", "tailscale")
-	mobileRuleKeys      = keySet("id", "name", "type", "enabled", "url", "format", "domains", "cidrs")
+	mobileRuleKeys      = keySet("id", "name", "type", "enabled", "url", "format", "fetch_line_id", "domains", "cidrs")
 	mobileRuleTypes     = keySet("url", "manual")
 	mobileRuleFormats   = keySet("", "auto", "srs", "json", "text")
 	mobileScenarioKeys  = keySet("id", "name", "icon", "match_ssids", "bindings", "default_line_id", "default_subscription_id")
@@ -477,6 +546,23 @@ func requireMobileCompatible(profile json.RawMessage) error {
 		if kind == "url" && ((enabled && strings.TrimSpace(address) == "") || (address != "" && !remoteHTTPS(address))) {
 			return fmt.Errorf("%s needs a remote HTTPS address", what)
 		}
+		if rawFetch, hasFetch := rule["fetch_line_id"]; hasFetch {
+			if bytes.Equal(bytes.TrimSpace(rawFetch), []byte("null")) {
+				return fmt.Errorf("%s has invalid fetch_line_id", what)
+			}
+			var fetchLineID string
+			if json.Unmarshal(rawFetch, &fetchLineID) != nil {
+				return fmt.Errorf("%s has invalid fetch_line_id", what)
+			}
+			if fetchLineID != "" {
+				if kind != "url" && fetchLineID != "direct" {
+					return fmt.Errorf("%s uses fetch_line_id on a non-url rule", what)
+				}
+				if fetchLineID != "direct" && !lineIDs[fetchLineID] {
+					return fmt.Errorf("%s fetches through unknown line %s", what, fetchLineID)
+				}
+			}
+		}
 	}
 	for _, scenario := range document.Scenarios {
 		what := "Scenario " + text(scenario, "id")
@@ -565,7 +651,7 @@ func withoutSecrets(line config.Line) config.Line {
 // Fingerprint is the routing meaning of a seed. Map keys name the parts a
 // platform may declare as unsupported: "lines", "rule_sets", "scenarios",
 // "active_scenario", "regions", "offline_rules", "rule_set_history",
-// "scenario_history".
+// "rule_set_fetch_line_history", "scenario_history".
 func Fingerprint(seed *Seed, offline map[string]string) map[string]any {
 	p := seed.Profile
 	var lines []map[string]any
@@ -616,6 +702,10 @@ func Fingerprint(seed *Seed, offline map[string]string) map[string]any {
 		}
 		ruleHistory[id] = sorted(keys)
 	}
+	ruleFetchHistory := map[string]any{}
+	for id, versions := range seed.RuleFetchHistory {
+		ruleFetchHistory[id] = sorted(versions)
+	}
 	scenarioHistory := map[string]any{}
 	for id, versions := range seed.ScenarioHistory {
 		keys := []string{}
@@ -627,7 +717,8 @@ func Fingerprint(seed *Seed, offline map[string]string) map[string]any {
 	}
 	return canonical(map[string]any{"lines": lines, "rule_sets": rules, "scenarios": scenarios,
 		"active_scenario": p.ActiveScenarioID, "regions": regions, "offline_rules": offlineRules,
-		"rule_set_history": ruleHistory, "scenario_history": scenarioHistory})
+		"rule_set_history": ruleHistory, "rule_set_fetch_line_history": ruleFetchHistory,
+		"scenario_history": scenarioHistory})
 }
 
 // ruleFingerprint is everything a RuleSet matches on. Conditions keep their

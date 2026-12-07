@@ -195,19 +195,25 @@ func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message
 	}
 	// Because NEPacketTunnelNetworkSettings always attaches fd00::1 + ::/0 to
 	// capture IPv6 fail-closed, iOS apps emit AAAA queries even when the live
-	// physical Underlay only has IPv4 (or IPv4 + fe80:: / ULA fc00::/7). When
-	// the bound interface's observed addresses confirm IPv4-only connectivity
-	// with no publicly routable global IPv6, answer NODATA immediately instead
-	// of returning unreachable AAAA records or stalling on a broken IPv6 path.
-	// Dual-stack (e.g. 5G with 2000::/3), IPv6-only, and unknown address sets
-	// remain untouched.
+	// physical Underlay only has IPv4 (or IPv4 + fe80:: / ULA fc00::/7).
+	// - IPv4-only (no global IPv6 and no ULA): answer NODATA immediately instead
+	//   of returning unreachable AAAA records or stalling on a broken IPv6 path.
+	// - IPv4 + ULA (no global IPv6): still consult the underlay resolver so local
+	//   ULA IPv6 destinations stay resolvable, while filtering out unreachable
+	//   public global unicast AAAA answers.
+	// - Dual-stack (e.g. 5G with 2000::/3), IPv6-only, and unknown address sets
+	//   remain untouched.
+	filterGlobalAAAA := false
 	if question.Qclass == mDNS.ClassINET && question.Qtype == mDNS.TypeAAAA {
-		hasIPv4, hasGlobalIPv6 := interfaceAddressFamilyCapability(ifaceAddresses)
+		hasIPv4, hasGlobalIPv6, hasULAIPv6 := interfaceAddressFamilyCapability(ifaceAddresses)
 		if hasIPv4 && !hasGlobalIPv6 {
-			if t.diag != nil {
-				t.diag.underlayDNSSuppressedAAAA.Add(1)
+			if !hasULAIPv6 {
+				if t.diag != nil {
+					t.diag.underlayDNSSuppressedAAAA.Add(1)
+				}
+				return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
 			}
-			return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+			filterGlobalAAAA = true
 		}
 	}
 	semaphore, timeout := mobileUnderlayQueryBudget(question)
@@ -258,16 +264,77 @@ func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message
 		return nil, err
 	}
 	if len(result.records) > 0 {
+		records := result.records
+		if filterGlobalAAAA {
+			filtered, dropped, remainingAAAA := filterGlobalAAAARecords(records)
+			if dropped {
+				if t.diag != nil {
+					t.diag.underlayDNSSuppressedAAAA.Add(1)
+				}
+				if remainingAAAA == 0 {
+					return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+				}
+				records = filtered
+			}
+		}
 		response := new(mDNS.Msg).SetReply(message)
 		response.RecursionAvailable = true
-		response.Answer = result.records
+		response.Answer = records
 		return response, nil
+	}
+	addresses := result.addresses
+	if filterGlobalAAAA {
+		filtered, dropped := filterGlobalAAAAAddresses(addresses)
+		if dropped {
+			if t.diag != nil {
+				t.diag.underlayDNSSuppressedAAAA.Add(1)
+			}
+			if len(filtered) == 0 {
+				return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+			}
+			addresses = filtered
+		}
 	}
 	ttl := result.ttl
 	if ttl == 0 {
 		ttl = boxC.DefaultDNSTTL
 	}
-	return dns.FixedResponse(message.Id, question, result.addresses, ttl), nil
+	return dns.FixedResponse(message.Id, question, addresses, ttl), nil
+}
+
+func isPublicGlobalIPv6(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsValid() && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate()
+}
+
+func filterGlobalAAAAAddresses(addresses []netip.Addr) ([]netip.Addr, bool) {
+	var filtered []netip.Addr
+	dropped := false
+	for _, addr := range addresses {
+		if isPublicGlobalIPv6(addr) {
+			dropped = true
+			continue
+		}
+		filtered = append(filtered, addr)
+	}
+	return filtered, dropped
+}
+
+func filterGlobalAAAARecords(records []mDNS.RR) ([]mDNS.RR, bool, int) {
+	filtered := make([]mDNS.RR, 0, len(records))
+	dropped := false
+	remainingAAAA := 0
+	for _, rr := range records {
+		if aaaa, ok := rr.(*mDNS.AAAA); ok {
+			if addr, valid := netip.AddrFromSlice(aaaa.AAAA); valid && isPublicGlobalIPv6(addr) {
+				dropped = true
+				continue
+			}
+			remainingAAAA++
+		}
+		filtered = append(filtered, rr)
+	}
+	return filtered, dropped, remainingAAAA
 }
 
 var _ adapter.DNSTransport = (*mobileUnderlayDNSTransport)(nil)

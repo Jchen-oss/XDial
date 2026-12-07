@@ -10,7 +10,6 @@ struct OnDemandStartEnvelope: Codable, Equatable, Sendable {
     static let maxConfigBytes = 2 * 1024 * 1024
     static let ruleSetRefreshesParameterKey = "rule_set_refreshes"
     static let maxRuleSetRefreshesBytes = 256 * 1024
-    static let maxRuleSetRefreshItems = 32
 
     /// Decodes a serialized array of rule-set refresh requests into individual
     /// JSON objects ready for `Libbox.refreshRuleSet(_:)`.
@@ -23,7 +22,7 @@ struct OnDemandStartEnvelope: Codable, Equatable, Sendable {
               !items.isEmpty else {
             return []
         }
-        return items.prefix(maxRuleSetRefreshItems).compactMap { item in
+        return items.compactMap { item in
             guard JSONSerialization.isValidJSONObject(item),
                   let encoded = try? JSONSerialization.data(withJSONObject: item),
                   let text = String(data: encoded, encoding: .utf8) else {

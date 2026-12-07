@@ -685,4 +685,74 @@ final class ProfileLibraryMigrationTests: XCTestCase {
                        ["product"] + ["lan", "intranet", "cn"].map { mapping[$0] ?? $0 })
         XCTAssertEqual(updated.scenarios.first { $0.id == "overseas" }?.bindings, [])
     }
+
+    func testRuleFetchLineHistoryFollowsUntouchedRuleAndScopedIDs() throws {
+        let directory = try temporaryHome()
+        let history = #""rule_set_fetch_line_history":{"cn":["direct"]}"#
+        let text = #"{"format":"xdial-mobile-seed","schema_version":1,"revision":9,"#.appending(history)
+            + #","profile":{"lines":[{"id":"direct","type":"direct"},{"id":"vpn","type":"vpn"}],"rule_sets":[{"id":"intranet","type":"manual"},{"id":"cn","type":"url","fetch_line_id":"vpn"}],"scenarios":[{"id":"office"}]}}"#
+        try Data(text.utf8).write(to: directory.appendingPathComponent("公司.json"))
+        let source = try XCTUnwrap(SeedProfile.load(directory: directory))
+        var imported = Profile()
+        imported.lines = [Line(id: "direct", name: "直连", type: "direct"), Line(id: "line-vpn", name: "VPN", type: "vpn")]
+        imported.ruleSets = [RuleSet(id: "rule-intranet", name: "公司内网", type: "manual"),
+                             RuleSet(id: "rule-cn", name: "国内网站", type: "url", fetchLineID: "line-vpn")]
+        XCTAssertEqual(source.ruleSetFetchLineHistory(in: imported), ["rule-cn": ["direct"]])
+
+        for bad in [#""rule_set_fetch_line_history":{"intranet":["direct"]}"#,
+                    #""rule_set_fetch_line_history":{"cn":["gone"]}"#,
+                    #""rule_set_fetch_line_history":{"cn":[null]}"#,
+                    #""rule_set_fetch_line_history":{"gone":["direct"]}"#] {
+            try Data(text.replacingOccurrences(of: history, with: bad).utf8).write(to: directory.appendingPathComponent("公司.json"))
+            XCTAssertThrowsError(try SeedProfile.load(directory: directory), bad)
+        }
+
+        // Untouched URL rule upgrades fetch_line_id; user-edited fetch_line_id is preserved.
+        var previous = try phoneSeed()
+        let prevCN = try XCTUnwrap(previous.ruleSets.firstIndex { $0.id == "cn" })
+        previous.ruleSets[prevCN] = RuleSet(
+            id: "cn", name: "国内网站", type: "url",
+            url: "https://rules.example/cn.srs", format: "srs", fetchLineID: "direct"
+        )
+        let created = try XCTUnwrap(ProfileLibraryMigration.seedLibrary(SeedProfile(name: "公司", text: "v8"), id: "seed") { _, _ in
+            previous
+        })
+        var upgradedSeed = previous
+        upgradedSeed.ruleSets[prevCN].fetchLineID = "vpn"
+        let updated = try ProfileLibraryMigration.addingMobileSeed(
+            upgradedSeed, named: "公司", id: "seed", to: created,
+            ruleSetFetchLineHistory: ["cn": ["direct"]]
+        )
+        XCTAssertEqual(updated.snapshot().ruleSets.first { $0.id == "cn" }?.fetchLineID, "vpn")
+        XCTAssertEqual(try ProfileLibraryMigration.addingMobileSeed(
+            upgradedSeed, named: "公司", id: "seed", to: updated,
+            ruleSetFetchLineHistory: ["cn": ["direct"]]
+        ).snapshot(), updated.snapshot())
+
+        var edited = created
+        edited.profiles[0].profile.lines.append(Line(id: "custom", name: "自建", type: "trojan", trojanServer: "t.example.com", trojanPort: 443))
+        let editedCN = try XCTUnwrap(edited.profiles[0].profile.ruleSets.firstIndex { $0.id == "cn" })
+        edited.profiles[0].profile.ruleSets[editedCN].fetchLineID = "custom"
+        edited = try edited.validated()
+        let kept = try ProfileLibraryMigration.addingMobileSeed(
+            upgradedSeed, named: "公司", id: "seed", to: edited,
+            ruleSetFetchLineHistory: ["cn": ["direct"]]
+        )
+        XCTAssertEqual(kept.snapshot().ruleSets.first { $0.id == "cn" }?.fetchLineID, "custom")
+
+        // Beside another Profile the seed's URL rule and VPN line IDs are scoped; fetch-line history follows them.
+        var userLibrary = try ProfileLibraryMigration.starterLibrary()
+        userLibrary.profiles[0].profile.ruleSets.append(RuleSet(id: "cn", name: "My CN", type: "url", url: "https://user.example/cn.srs"))
+        userLibrary = try userLibrary.validated()
+        let joined = try ProfileLibraryMigration.merging(previous, named: "公司", id: "seed", into: userLibrary).validated()
+        let mapping = try XCTUnwrap(joined.profiles.first { $0.id == "seed" }?.resourceIDs)
+        let scopedCN = try XCTUnwrap(mapping["cn"])
+        let scopedVPN = mapping["vpn"] ?? "vpn"
+        let updatedBeside = try ProfileLibraryMigration.addingMobileSeed(
+            upgradedSeed, named: "公司", id: "seed", to: joined,
+            ruleSetFetchLineHistory: ["cn": ["direct"]]
+        )
+        XCTAssertEqual(updatedBeside.snapshot().ruleSets.first { $0.id == scopedCN }?.fetchLineID, scopedVPN)
+        XCTAssertEqual(updatedBeside.snapshot().ruleSets.first { $0.id == "cn" }?.fetchLineID, "direct")
+    }
 }

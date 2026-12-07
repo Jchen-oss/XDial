@@ -308,6 +308,10 @@ enum MobileConfigurationService {
             if rule.type == "url", !["", "auto", "srs", "binary", "json", "source", "text"].contains(rule.format) {
                 throw MobileConfigurationError.invalidReference("rule.format")
             }
+            if rule.type == "url", !rule.fetchLineID.isEmpty, rule.fetchLineID != "direct",
+               !lineIDs.contains(rule.fetchLineID) {
+                throw MobileConfigurationError.invalidReference("rule.fetch_line_id")
+            }
         }
 
         for scenario in profile.scenarios {

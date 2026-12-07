@@ -2922,8 +2922,8 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 userInfo: [NSLocalizedDescriptionKey: "连接配置过大，无法安全启动"]))
         }
         var genError: NSError?
-        #if os(iOS)
         let raw: String
+        #if os(iOS)
         if cachedOnly {
             raw = LibboxGenerateCachedNESession(profileJSON, server, basePath, &genError)
         } else {
@@ -2941,33 +2941,8 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             }
             raw = result.value
         }
-        if let genError { return .failure(genError) }
-        guard let data = raw.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let configJSON = object["config_json"] as? String else {
-            return .failure(NSError(domain: "XDial", code: -5,
-                userInfo: [NSLocalizedDescriptionKey: "连接配置无效"]))
-        }
-        var parameters = [
-            ScenarioStartParameter.scenarioID: scenarioID,
-            ScenarioStartParameter.scenarioName: scenarioName,
-        ]
-        if let line = object["anyconnect"] as? [String: Any],
-           let lineID = line["line_id"] as? String,
-           let identity = line["runtime_identity"] as? String {
-            parameters[ScenarioStartParameter.anyConnectLineID] = lineID
-            parameters[ScenarioStartParameter.anyConnectRuntimeIdentity] = identity
-        }
-        if let refreshes = object["rule_set_refreshes"] as? [[String: Any]],
-           !refreshes.isEmpty,
-           let refreshData = try? JSONSerialization.data(withJSONObject: refreshes),
-           let refreshJSON = String(data: refreshData, encoding: .utf8) {
-            parameters[OnDemandStartEnvelope.ruleSetRefreshesParameterKey] = refreshJSON
-        }
-        // Tailscale 仍放在各代 Box 里：iOS 配置会带上所有启用的 Tailscale 线路，而由进程持有的
-        // Tailscale 只支持一条。两边都用到 Tailscale 的切换由扩展换引擎完成。
         #else
-        let result = LibboxGenerateNEConfigResult(profileJSON, server, basePath)!
+        let result = LibboxGenerateNESessionResult(profileJSON, server, basePath)!
         if !result.message.isEmpty {
             if result.retryable {
                 return .success(StartSession(configJSON: "{}", parameters: ["preparation_profile": profileJSON]))
@@ -2975,9 +2950,34 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             return .failure(NSError(domain: "XDial", code: -5,
                 userInfo: [NSLocalizedDescriptionKey: result.message]))
         }
-        let configJSON = result.value
-        let parameters: [String: String] = [:]
+        raw = result.value
         #endif
+        if let genError { return .failure(genError) }
+        guard let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let configJSON = object["config_json"] as? String else {
+            return .failure(NSError(domain: "XDial", code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "连接配置无效"]))
+        }
+        var parameters: [String: String] = [:]
+        #if os(iOS)
+        parameters[ScenarioStartParameter.scenarioID] = scenarioID
+        parameters[ScenarioStartParameter.scenarioName] = scenarioName
+        if let line = object["anyconnect"] as? [String: Any],
+           let lineID = line["line_id"] as? String,
+           let identity = line["runtime_identity"] as? String {
+            parameters[ScenarioStartParameter.anyConnectLineID] = lineID
+            parameters[ScenarioStartParameter.anyConnectRuntimeIdentity] = identity
+        }
+        // Tailscale 仍放在各代 Box 里：iOS 配置会带上所有启用的 Tailscale 线路，而由进程持有的
+        // Tailscale 只支持一条。两边都用到 Tailscale 的切换由扩展换引擎完成。
+        #endif
+        if let refreshes = object["rule_set_refreshes"] as? [[String: Any]],
+           !refreshes.isEmpty,
+           let refreshData = try? JSONSerialization.data(withJSONObject: refreshes),
+           let refreshJSON = String(data: refreshData, encoding: .utf8) {
+            parameters[OnDemandStartEnvelope.ruleSetRefreshesParameterKey] = refreshJSON
+        }
         guard configJSON.utf8.count <= kMaxNEConfigBytes else {
             return .failure(NSError(domain: "XDial", code: -5,
                 userInfo: [NSLocalizedDescriptionKey: "连接配置过大，无法安全启动"]))

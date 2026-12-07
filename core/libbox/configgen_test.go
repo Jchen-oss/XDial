@@ -2093,3 +2093,100 @@ func TestGenerateNESessionEmitsRuleSetRefreshesForStaleCachedRuleSets(t *testing
 		}
 	}
 }
+
+func TestGenerateNESessionSelectorDirectFetchLineUsesDirectResolver(t *testing.T) {
+	basePath := t.TempDir()
+	ruleDir, err := prepareNERuleSetDirectory(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"version":3,"rules":[{"domain_suffix":["cn.example"]}]}`)
+	oldTime := time.Now().Add(-48 * time.Hour)
+
+	ruleURL := "https://rules.example/selector-direct.json"
+	cachePath := neRuleSetCachePath(ruleDir, "profile", "cn-domains", ruleURL, "source", "source")
+	if err := os.WriteFile(cachePath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(cachePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	profile := config.Profile{
+		Lines: []config.Line{
+			{ID: "direct", Name: "直连", Type: config.LineTypeDirect, Enabled: true},
+			{
+				ID:             "edge",
+				Name:           "Edge",
+				Type:           config.LineTypeTrojan,
+				Enabled:        true,
+				TrojanServer:   "203.0.113.10",
+				TrojanPort:     443,
+				TrojanPassword: "secret",
+			},
+			{
+				ID:           "auto-group",
+				Name:         "选择",
+				Type:         config.LineTypeSelector,
+				Enabled:      true,
+				GroupMembers: []string{"direct", "edge"},
+				GroupDefault: "direct",
+			},
+		},
+		RuleSets: []config.RuleSet{
+			{
+				ID:          "cn-domains",
+				Name:        "国内网站",
+				Type:        config.RuleSetTypeURL,
+				Enabled:     true,
+				URL:         ruleURL,
+				Format:      "source",
+				FetchLineID: "auto-group",
+			},
+		},
+		Scenarios: []config.Scenario{{
+			ID:   "main",
+			Name: "默认",
+			Bindings: []config.RuleBinding{
+				{RuleSetID: "cn-domains", LineID: "direct"},
+			},
+			DefaultLineID: "auto-group",
+		}},
+		ActiveScenarioID: "main",
+	}
+	profileData, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSession, err := GenerateCachedNESession(string(profileData), "", basePath)
+	if err != nil {
+		t.Fatalf("GenerateCachedNESession: %v", err)
+	}
+	var session neSession
+	if err := json.Unmarshal([]byte(rawSession), &session); err != nil {
+		t.Fatalf("decode neSession: %v", err)
+	}
+	if len(session.RuleSetRefreshes) != 1 {
+		t.Fatalf("expected 1 refresh, got %+v", session.RuleSetRefreshes)
+	}
+	refresh := session.RuleSetRefreshes[0]
+	if refresh.ResolverTag != config.MobileDirectDNSTag {
+		t.Fatalf("selector pointing to direct must use %q, got %q (refresh=%+v)",
+			config.MobileDirectDNSTag, refresh.ResolverTag, refresh)
+	}
+	var generated config.SingBoxConfig
+	if err := json.Unmarshal([]byte(session.ConfigJSON), &generated); err != nil {
+		t.Fatalf("decode generated config: %v", err)
+	}
+	found := false
+	for _, rawServer := range generated.DNS["servers"].([]interface{}) {
+		server := rawServer.(map[string]interface{})
+		if server["tag"] == refresh.ResolverTag {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("refresh resolver %q missing from generated dns.servers", refresh.ResolverTag)
+	}
+}

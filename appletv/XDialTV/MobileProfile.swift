@@ -23,6 +23,8 @@ struct ProfileSeed: Equatable, Sendable {
     var revision: Int
     /// 预置改过内容的手动规则：规则 ID → 之前各版发过的匹配内容。
     var ruleSetHistory: [String: [ShippedRuleContent]] = [:]
+    /// 预置改过获取线路的远程规则：规则 ID → 之前各版发过的线路 ID。
+    var ruleSetFetchLineHistory: [String: [String]] = [:]
     /// 预置改过路由的场景：场景 ID → 之前各版发过的默认出口和规则绑定。
     var scenarioHistory: [String: [ShippedScenarioRouting]] = [:]
 }
@@ -237,6 +239,7 @@ extension Profile {
     /// 之前某一版发的（用户没改过）时换成预置的新路由，名称、图标和 Wi-Fi 触发不动。返回是否有改动。
     @discardableResult
     mutating func adding(seed: Profile, ruleSetHistory: [String: [ShippedRuleContent]] = [:],
+                         ruleSetFetchLineHistory: [String: [String]] = [:],
                          scenarioHistory: [String: [ShippedScenarioRouting]] = [:]) -> Bool {
         let before = self
 
@@ -260,8 +263,20 @@ extension Profile {
             }
         }
 
-        for ruleSet in seed.ruleSets
+        func normalizedFetchLineID(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? "direct" : trimmed
+        }
+        func mappedFetchLineID(_ raw: String) -> String {
+            let normalized = normalizedFetchLineID(raw)
+            return lineIDs[normalized] ?? normalized
+        }
+
+        for var ruleSet in seed.ruleSets
         where !ruleSet.isConnectivityTestRule && !ruleSets.contains(where: { $0.id == ruleSet.id }) {
+            if ruleSet.type == "url" {
+                ruleSet.fetchLineID = mappedFetchLineID(ruleSet.fetchLineID)
+            }
             ruleSets.append(ruleSet)
         }
         // 预置改过内容的规则：用户没动过（仍是之前某一版发的内容）才换成新内容，改过的保留。
@@ -275,6 +290,24 @@ extension Profile {
                 ruleSets[index].cidrs = ruleSet.cidrs
             } else {
                 appLog("seed: kept the user's edits to rule \(ruleSet.id)")
+            }
+        }
+        // 预置改过获取线路的远程规则：用户没动过（仍是之前某一版发的线路）才换成新线路，改过的保留。
+        for ruleSet in seed.ruleSets where ruleSet.type == "url" {
+            guard let shipped = ruleSetFetchLineHistory[ruleSet.id],
+                  let index = ruleSets.firstIndex(where: { $0.id == ruleSet.id && $0.type == "url" }) else { continue }
+            let target = mappedFetchLineID(ruleSet.fetchLineID)
+            let current = normalizedFetchLineID(ruleSets[index].fetchLineID)
+            guard current != target else { continue }
+            let shippedIDs = Set(shipped.flatMap { raw -> [String] in
+                let normalized = normalizedFetchLineID(raw)
+                let mapped = lineIDs[normalized] ?? normalized
+                return normalized == mapped ? [normalized] : [normalized, mapped]
+            })
+            if shippedIDs.contains(current) {
+                ruleSets[index].fetchLineID = target
+            } else {
+                appLog("seed: kept the user's edits to rule \(ruleSet.id) fetch line")
             }
         }
 
