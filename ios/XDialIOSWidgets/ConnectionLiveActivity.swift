@@ -1,5 +1,4 @@
 import ActivityKit
-import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -7,7 +6,8 @@ import WidgetKit
 struct ConnectionLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: XDialConnectionAttributes.self) { context in
-            XDialActivityLockScreenView(state: context.state.displayed(isStale: context.isStale), tint: Self.tint(for: context.state.phase))
+            let state = context.state.displayed(isStale: context.isStale)
+            XDialActivityLockScreenView(state: state, tint: Self.tint(for: state.phase))
                 .activityBackgroundTint(Color.black.opacity(0.55))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -16,41 +16,42 @@ struct ConnectionLiveActivity: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     DialGlyph(filled: state.phase != .working, color: tint)
-                        .frame(width: 44, height: 44)
-                        .padding(.leading, 4)
+                        .frame(width: 30, height: 30)
+                        .padding(.leading, 2)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(state.title)
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         if let detail = state.detail, !detail.isEmpty {
                             Text(detail)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(tint)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
-                        Text(state.scenarioName)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if !state.scenarioName.isEmpty {
+                            Text(state.scenarioName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     XDialElapsedText(connectedAt: state.connectedAt)
-                        .font(.system(.title3, design: .rounded).monospacedDigit())
+                        .font(.system(.subheadline, design: .rounded).weight(.medium).monospacedDigit())
                         .foregroundStyle(tint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxHeight: .infinity)
-                        .padding(.trailing, 4)
+                        .padding(.trailing, 2)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 10) {
-                        if state.connectedAt != nil {
-                            SpeedRow(state: state, tint: tint)
-                        }
-                        DisconnectButton(title: context.attributes.disconnectTitle)
-                    }
+                    XDialActivityExpandedControls(state: state, tint: tint, disconnectTitle: context.attributes.disconnectTitle)
                 }
             } compactLeading: {
                 // 收起时只放网速：左边下载，右边上传，各看各的。哪一侧没有速度可显示就空着不占地方，
@@ -76,27 +77,6 @@ struct ConnectionLiveActivity: Widget {
         case .connected: return Color(red: 0.44, green: 0.80, blue: 0.61)
         case .attention: return Color(red: 0.88, green: 0.70, blue: 0.40)
         }
-    }
-}
-
-private struct DisconnectButton: View {
-    let title: String
-
-    var body: some View {
-        Button(intent: Self.intent) {
-            Label(title, systemImage: "power")
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .tint(.white)
-    }
-
-    private static var intent: SetXDialConnectionIntent {
-        let intent = SetXDialConnectionIntent()
-        intent.value = false
-        return intent
     }
 }
 
@@ -167,18 +147,4 @@ private struct WidestDecidesFit: Layout {
     }
 }
 
-/// 灵动岛展开后的一行网速：下载、上传各占一半。
-private struct SpeedRow: View {
-    let state: XDialConnectionAttributes.ContentState
-    let tint: Color
 
-    var body: some View {
-        HStack(spacing: 0) {
-            XDialSpeedLabel(symbol: "arrow.down", value: state.downloadBytesPerSecond, tint: tint)
-                .frame(maxWidth: .infinity)
-            XDialSpeedLabel(symbol: "arrow.up", value: state.uploadBytesPerSecond, tint: tint)
-                .frame(maxWidth: .infinity)
-        }
-        .font(.subheadline)
-    }
-}

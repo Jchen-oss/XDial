@@ -53,6 +53,11 @@ extension XDialConnectionAttributes.ContentState {
         return copy
     }
 
+    /// 是否有可显示的实时网速采样；未连接、采样过期或未开启后台测速时两者均为空。
+    var hasSpeed: Bool {
+        connectedAt != nil && (downloadBytesPerSecond != nil || uploadBytesPerSecond != nil)
+    }
+
     /// 灵动岛收起时，一个方向的网速到这个数才值得占地方；再小只是零星的后台流量。
     static let compactSpeedThreshold: Double = 1_000
 
