@@ -8,6 +8,7 @@ struct MobileSettingsView: View {
 
     @ObservedObject private var location = LocationScenarios.shared
     @State private var timelineSnapshot: ConnectionTimeline.File?
+    @State private var runtimeDiagnosticSummary: String?
     @State private var exportDocument: MobileJSONDocument?
     @State private var isExporting = false
     @State private var isImporting = false
@@ -152,7 +153,10 @@ struct MobileSettingsView: View {
                             report: diagnosticReport
                         )
                         .task(id: diagnosticsTimelineRefreshKey) {
-                            timelineSnapshot = await app.connectionTimelineSnapshot()
+                            async let timeline = app.connectionTimelineSnapshot()
+                            async let runtime = app.runtimeDiagnosticSummary()
+                            timelineSnapshot = await timeline
+                            runtimeDiagnosticSummary = await runtime
                         }
                     } label: {
                         Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
@@ -351,6 +355,7 @@ struct MobileSettingsView: View {
             connectOnOpen: app.connectOnOpenEnabled,
             environment: MobileDiagnosticsService.environmentSummary(version: version),
             scenarioName: app.activeScenario?.name,
+            runtimeSummary: runtimeDiagnosticSummary,
             timeline: timelineSnapshot,
             isChinese: app.language == .zh
         )

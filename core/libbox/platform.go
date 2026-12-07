@@ -698,6 +698,9 @@ type platformDiagnostics struct {
 	TunName               string
 	DefaultInterfaceName  string
 	DefaultInterfaceIndex int
+	DefaultInterfaceType  string
+	DefaultInterfaceIPv4  bool
+	DefaultInterfaceIPv6  bool
 	TunInPackets          uint64
 	TunInBytes            uint64
 	TunOutPackets         uint64
@@ -707,6 +710,7 @@ type platformDiagnostics struct {
 func (p *xdPlatformInterface) diagnostics() platformDiagnostics {
 	p.mu.Lock()
 	defaultInterface := cloneInterface(p.defaultInterface)
+	networkInterfaces := cloneNetworkInterfaces(p.networkInterfaces)
 	monitor := p.monitor
 	p.mu.Unlock()
 
@@ -720,6 +724,15 @@ func (p *xdPlatformInterface) diagnostics() platformDiagnostics {
 	if defaultInterface != nil {
 		result.DefaultInterfaceName = defaultInterface.Name
 		result.DefaultInterfaceIndex = defaultInterface.Index
+		result.DefaultInterfaceIPv4, result.DefaultInterfaceIPv6 =
+			interfaceAddressFamilyCapability(defaultInterface.Addresses)
+		for _, networkInterface := range networkInterfaces {
+			if networkInterface.Name == defaultInterface.Name &&
+				networkInterface.Index == defaultInterface.Index {
+				result.DefaultInterfaceType = interfaceTypeString(networkInterface.Type)
+				break
+			}
+		}
 	}
 	if monitor != nil {
 		result.TunName = monitor.MyInterface()

@@ -235,6 +235,7 @@ enum SystemOnDemandState: Equatable {
 
 extension TunnelManaging {
     func connectionTimelineSnapshot() async -> ConnectionTimeline.File? { nil }
+    func runtimeDiagnosticSummary() async -> String? { nil }
     func recordUserAction(_ action: String) {}
 }
 
@@ -289,6 +290,8 @@ protocol TunnelManaging: AnyObject {
 
     /// Bounded, redacted connection timeline shared with the tunnel extension.
     func connectionTimelineSnapshot() async -> ConnectionTimeline.File?
+    /// Bounded, redacted engine runtime counters from the live or last tunnel session.
+    func runtimeDiagnosticSummary() async -> String?
     /// Records a user action (for example an explicit disconnect) on the current session.
     func recordUserAction(_ action: String)
     /// True when the extension recorded a `.appUpdate` stop while running and
@@ -708,6 +711,11 @@ final class AppState: ObservableObject {
     /// Connection timeline for the diagnostics report; nil without a tunnel manager.
     func connectionTimelineSnapshot() async -> ConnectionTimeline.File? {
         await tunnelManager?.connectionTimelineSnapshot()
+    }
+
+    /// Bounded engine runtime counters for the diagnostics report; nil without a tunnel manager.
+    func runtimeDiagnosticSummary() async -> String? {
+        await tunnelManager?.runtimeDiagnosticSummary()
     }
 
     func directExitCountry() async -> ExitCountryProbeResult {

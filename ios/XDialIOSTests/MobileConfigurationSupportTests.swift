@@ -256,4 +256,119 @@ final class MobileConfigurationSupportTests: XCTestCase {
         XCTAssertFalse(report.contains("unrelated.example.com"))
         XCTAssertFalse(report.lowercased().contains("vpn"))
     }
+
+    func testEngineRuntimeDiagnosticFormatterAndReportRemainBoundedAndRedacted() {
+        let engine: [String: Any] = [
+            "default_interface_name": "pdp_ip0",
+            "default_interface_type": "cellular",
+            "default_interface_ipv4": true,
+            "default_interface_ipv6": true,
+            "selected_stack": "gvisor",
+            "tun_name": "utun4",
+            "handshake_completed": true,
+            "tun_in_packets": 1200,
+            "tun_out_packets": 1180,
+            "bridge": [
+                "up_packets": 320,
+                "down_packets": 310,
+            ],
+            "anyconnect_outbound": [
+                "tcp_dial_errors": 1,
+                "udp_dial_errors": 0,
+                "ipv6_tcp_rejected": 2,
+                "ipv6_udp_rejected": 0,
+                "dns_resolve_errors": 0,
+            ],
+            "underlay_dns": [
+                "queries": 85,
+                "errors": 1,
+                "timeouts": 1,
+                "suppressed_aaaa": 0,
+            ],
+            "enterprise_dns": [
+                "queries": 14,
+                "errors": 2,
+                "timeouts": 1,
+                "aux_errors": 1,
+            ],
+            "rule_set_refresh": [
+                "succeeded": 2,
+                "failed": 0,
+            ],
+        ]
+
+        let compact = EngineRuntimeDiagnosticFormatter.compactSummary(from: engine)
+        XCTAssertEqual(
+            compact,
+            "if=pdp_ip0(cellular,v4+v6) flow=1200/1180 br=320/310 ac_err=1/0 ac_v6rej=2/0 dns_u=85/e1/t1/s0 dns_ac=14/e2/t1/a1 rs=2/0"
+        )
+        XCTAssertFalse(compact?.lowercased().contains("vpn") ?? true)
+
+        let snapshot: [String: Any] = [
+            "stage": "engine_started",
+            "default_interface_name": "pdp_ip0",
+            "engine": engine,
+        ]
+        let summary = TunnelDiagnosticFormatter.summary(snapshot)
+        XCTAssertNotNil(summary)
+        XCTAssertTrue(summary?.contains("if=pdp_ip0(cellular,v4+v6)") == true)
+        XCTAssertTrue(summary?.contains("ac_v6rej=2/0") == true)
+        XCTAssertTrue(summary?.contains("dns_u=85/e1/t1/s0") == true)
+        XCTAssertTrue(summary?.contains("dns_ac=14/e2/t1/a1") == true)
+        XCTAssertTrue(summary?.contains("rs=2/0") == true)
+
+        let report = MobileDiagnosticsService.report(
+            version: "1.2.3 (45)",
+            status: "Connected",
+            systemProfileInstalled: true,
+            profile: Profile.bootstrap(),
+            lastError: nil,
+            dataPathSummary: nil,
+            runtimeSummary: summary,
+            isChinese: false
+        )
+        XCTAssertTrue(report.contains("Runtime stats: "))
+        XCTAssertTrue(report.contains("if=pdp_ip0(cellular,v4+v6)"))
+        XCTAssertTrue(report.contains("ac_v6rej=2/0"))
+        XCTAssertFalse(report.lowercased().contains("vpn"))
+
+        let wifiEngine: [String: Any] = [
+            "default_interface_name": "en0",
+            "default_interface_type": "wifi",
+            "default_interface_ipv4": true,
+            "default_interface_ipv6": false,
+            "underlay_dns": [
+                "queries": 10,
+                "errors": 0,
+                "timeouts": 0,
+                "suppressed_aaaa": 5,
+            ],
+        ]
+        XCTAssertEqual(
+            EngineRuntimeDiagnosticFormatter.interfaceDescriptor(from: wifiEngine),
+            "if=en0(wifi,v4)"
+        )
+        XCTAssertTrue(
+            EngineRuntimeDiagnosticFormatter.compactSummary(from: wifiEngine)?
+                .contains("dns_u=10/e0/t0/s5") == true
+        )
+    }
+
+    func testDecodeRuleSetRefreshRequestsParsesBoundedJSONArray() {
+        let valid = """
+        [
+          {"rule_set_id":"cn-domains","url":"https://rules.example/cn.srs","local_path":"/tmp/xdial-rule-sets/a.srs","input_format":"binary","stored_format":"binary","outbound_tag":"direct","resolver_tag":"xdial-direct-dns"},
+          {"rule_set_id":"cn-ips","url":"https://rules.example/ip.srs","local_path":"/tmp/xdial-rule-sets/b.srs","input_format":"binary","stored_format":"binary","outbound_tag":"direct","resolver_tag":"xdial-direct-dns"}
+        ]
+        """
+        let decoded = OnDemandStartEnvelope.decodeRuleSetRefreshRequests(valid)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertTrue(decoded[0].contains("cn-domains"))
+        XCTAssertTrue(decoded[1].contains("cn-ips"))
+
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests(nil).isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("").isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("not-json").isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("[]").isEmpty)
+    }
 }

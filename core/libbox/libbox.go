@@ -132,6 +132,7 @@ type Libbox struct {
 	switchCleanupMu          sync.Mutex
 	debugRoutingProbeEnabled bool
 	routingProbe             *routingProbeTracker
+	runtimeDiag              *runtimeDiagnostics
 	// tunHandover selects the Packet Tunnel switch contract (tun_handover.go).
 	// activeTUN is the TUN inbound currently opened by the active generation.
 	tunHandover bool
@@ -227,6 +228,7 @@ type preparedBoxSwitch struct {
 	runtimeCtx                context.Context
 	runtimeCancel             context.CancelFunc
 	routingProbe              *routingProbeTracker
+	runtimeDiag               *runtimeDiagnostics
 	stateLocks                []*os.File
 	lineRuntimeGeneration     uint64
 	usesAnyConnect            bool
@@ -265,9 +267,10 @@ func New(cb Callback) *Libbox {
 		vpn = engine.NewVPNClientWithSocketControl(platform.AutoDetectInterfaceControl)
 	}
 	return &Libbox{
-		cb:       cb,
-		vpn:      vpn,
-		platform: platform,
+		cb:          cb,
+		vpn:         vpn,
+		platform:    platform,
+		runtimeDiag: &runtimeDiagnostics{},
 	}
 }
 
@@ -909,15 +912,33 @@ func (l *Libbox) RefreshRuleSet(refreshJSON string) error {
 	}
 	runtimeCtx := l.runtimeCtx
 	generation := l.boxGeneration
+	runtimeDiag := l.runtimeDiag
 	l.runtimeUsers.Add(1)
 	l.mu.Unlock()
 	defer l.runtimeUsers.Done()
 
+	refreshSucceeded := false
+	defer func() {
+		if runtimeDiag == nil {
+			return
+		}
+		if refreshSucceeded {
+			runtimeDiag.ruleSetRefreshSucceeded.Add(1)
+		} else {
+			runtimeDiag.ruleSetRefreshFailed.Add(1)
+		}
+	}()
+
 	lookup := func(ctx context.Context, _, host string) ([]netip.Addr, error) {
-		return dnsRouter.Lookup(ctx, host, adapter.DNSQueryOptions{
+		queryOptions := adapter.DNSQueryOptions{
 			Transport:    dnsTransport,
 			DisableCache: true,
-		})
+		}
+		if refresh.OutboundTag == "vpn" {
+			// AnyConnect bridge (vpnOutbound) is IPv4-only.
+			queryOptions.Strategy = C.DomainStrategyIPv4Only
+		}
+		return dnsRouter.Lookup(ctx, host, queryOptions)
 	}
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, rawPort, err := net.SplitHostPort(address)
@@ -959,6 +980,7 @@ func (l *Libbox) RefreshRuleSet(refreshJSON string) error {
 	if err := writeNERuleSetCache(cleanPath, content); err != nil {
 		return err
 	}
+	refreshSucceeded = true
 	return nil
 }
 
@@ -1174,21 +1196,28 @@ func validatePublicProbeAddress(rawAddress string) (string, error) {
 }
 
 type diagnostics struct {
-	Running               bool                  `json:"running"`
-	GVisorCompiled        bool                  `json:"gvisor_compiled"`
-	SelectedStack         string                `json:"selected_stack"`
-	TunFDReady            bool                  `json:"tun_fd_ready"`
-	TunName               string                `json:"tun_name,omitempty"`
-	DefaultInterfaceName  string                `json:"default_interface_name,omitempty"`
-	DefaultInterfaceIndex int                   `json:"default_interface_index,omitempty"`
-	HandshakeCompleted    bool                  `json:"handshake_completed"`
-	TunInPackets          uint64                `json:"tun_in_packets"`
-	TunInBytes            uint64                `json:"tun_in_bytes"`
-	TunOutPackets         uint64                `json:"tun_out_packets"`
-	TunOutBytes           uint64                `json:"tun_out_bytes"`
-	Bridge                engine.VPNBridgeStats `json:"bridge"`
-	LastError             string                `json:"last_error,omitempty"`
-	AnyConnect            stdjson.RawMessage    `json:"anyconnect,omitempty"`
+	Running               bool                          `json:"running"`
+	GVisorCompiled        bool                          `json:"gvisor_compiled"`
+	SelectedStack         string                        `json:"selected_stack"`
+	TunFDReady            bool                          `json:"tun_fd_ready"`
+	TunName               string                        `json:"tun_name,omitempty"`
+	DefaultInterfaceName  string                        `json:"default_interface_name,omitempty"`
+	DefaultInterfaceIndex int                           `json:"default_interface_index,omitempty"`
+	DefaultInterfaceType  string                        `json:"default_interface_type,omitempty"`
+	DefaultInterfaceIPv4  bool                          `json:"default_interface_ipv4,omitempty"`
+	DefaultInterfaceIPv6  bool                          `json:"default_interface_ipv6,omitempty"`
+	HandshakeCompleted    bool                          `json:"handshake_completed"`
+	TunInPackets          uint64                        `json:"tun_in_packets"`
+	TunInBytes            uint64                        `json:"tun_in_bytes"`
+	TunOutPackets         uint64                        `json:"tun_out_packets"`
+	TunOutBytes           uint64                        `json:"tun_out_bytes"`
+	Bridge                engine.VPNBridgeStats         `json:"bridge"`
+	AnyConnectOutbound    anyConnectOutboundDiagnostics `json:"anyconnect_outbound"`
+	UnderlayDNS           underlayDNSDiagnostics        `json:"underlay_dns"`
+	EnterpriseDNS         enterpriseDNSDiagnostics      `json:"enterprise_dns"`
+	RuleSetRefresh        ruleSetRefreshDiagnostics     `json:"rule_set_refresh"`
+	LastError             string                        `json:"last_error,omitempty"`
+	AnyConnect            stdjson.RawMessage            `json:"anyconnect,omitempty"`
 }
 
 // Diagnostics 返回不含凭据和服务器地址的运行快照，供 NetworkExtension 在发布版
@@ -1198,6 +1227,7 @@ func (l *Libbox) Diagnostics() string {
 	defer l.mu.Unlock()
 
 	platform := l.platform.diagnostics()
+	runtimeSnapshot := l.runtimeDiag.snapshot()
 	result := diagnostics{
 		Running:               l.running,
 		GVisorCompiled:        tun.WithGVisor,
@@ -1206,11 +1236,18 @@ func (l *Libbox) Diagnostics() string {
 		TunName:               platform.TunName,
 		DefaultInterfaceName:  platform.DefaultInterfaceName,
 		DefaultInterfaceIndex: platform.DefaultInterfaceIndex,
+		DefaultInterfaceType:  platform.DefaultInterfaceType,
+		DefaultInterfaceIPv4:  platform.DefaultInterfaceIPv4,
+		DefaultInterfaceIPv6:  platform.DefaultInterfaceIPv6,
 		HandshakeCompleted:    l.bridge != nil,
 		TunInPackets:          platform.TunInPackets,
 		TunInBytes:            platform.TunInBytes,
 		TunOutPackets:         platform.TunOutPackets,
 		TunOutBytes:           platform.TunOutBytes,
+		AnyConnectOutbound:    runtimeSnapshot.AnyConnectOutbound,
+		UnderlayDNS:           runtimeSnapshot.UnderlayDNS,
+		EnterpriseDNS:         runtimeSnapshot.EnterpriseDNS,
+		RuleSetRefresh:        runtimeSnapshot.RuleSetRefresh,
 		LastError:             l.lastError,
 		AnyConnect:            l.anyConnectDiagnostics,
 	}
@@ -1534,7 +1571,9 @@ func (l *Libbox) coldStart(
 		}
 	}
 
+	runtimeDiag := &runtimeDiagnostics{}
 	ctx := boxContext(baseCtx)
+	ctx = service.ContextWith[*runtimeDiagnostics](ctx, runtimeDiag)
 	if startErr == nil && capability != nil {
 		ctx = service.ContextWith[*anyConnectLineRuntime](
 			ctx,
@@ -1637,6 +1676,7 @@ func (l *Libbox) coldStart(
 			l.runtimeCtx = ctx
 			l.runtimeCancel = cancel
 			l.routingProbe = routingProbe
+			l.runtimeDiag = runtimeDiag
 			l.stateLocks = stateLocks
 			l.activeLineRuntimeGeneration = runtimeGeneration
 			l.activeAnyConnectCapability = capability
@@ -2251,7 +2291,9 @@ func (l *Libbox) prepareSwitchContext(
 		}
 	}
 
+	candidateDiag := &runtimeDiagnostics{}
 	ctx := boxContext(baseCtx)
+	ctx = service.ContextWith[*runtimeDiagnostics](ctx, candidateDiag)
 	if usesAnyConnect && err == nil {
 		ctx = service.ContextWith[*anyConnectLineRuntime](
 			ctx,
@@ -2316,6 +2358,7 @@ func (l *Libbox) prepareSwitchContext(
 						runtimeCtx:                ctx,
 						runtimeCancel:             cancel,
 						routingProbe:              routingProbe,
+						runtimeDiag:               candidateDiag,
 						stateLocks:                stateLocks,
 						lineRuntimeGeneration:     candidateLineRuntimeGeneration,
 						usesAnyConnect:            usesAnyConnect,
@@ -2807,6 +2850,7 @@ func (l *Libbox) CommitPreparedSwitch() error {
 	l.runtimeCtx = candidate.runtimeCtx
 	l.runtimeCancel = candidate.runtimeCancel
 	l.routingProbe = candidate.routingProbe
+	l.runtimeDiag = candidate.runtimeDiag
 	l.stateLocks = candidate.stateLocks
 	l.activeLineRuntimeGeneration = candidate.lineRuntimeGeneration
 	l.activeNetworkReadiness = candidate.networkReadiness

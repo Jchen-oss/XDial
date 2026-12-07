@@ -1161,10 +1161,11 @@ func activeRouteRuleSetTags(configJSON []byte) ([]string, error) {
 // session in the shared Keychain beside the on-demand start envelope, but it
 // must never log them or put them into diagnostics.
 type neSession struct {
-	ConfigJSON            string            `json:"config_json"`
-	LineRuntimeIdentities map[string]string `json:"line_runtime_identities"`
-	AnyConnect            *neSessionLine    `json:"anyconnect,omitempty"`
-	Tailscale             *neSessionLine    `json:"tailscale,omitempty"`
+	ConfigJSON            string                           `json:"config_json"`
+	LineRuntimeIdentities map[string]string                `json:"line_runtime_identities"`
+	AnyConnect            *neSessionLine                   `json:"anyconnect,omitempty"`
+	Tailscale             *neSessionLine                   `json:"tailscale,omitempty"`
+	RuleSetRefreshes      []transparentProxyRuleSetRefresh `json:"rule_set_refreshes,omitempty"`
 }
 
 // neSessionLine names the single AnyConnect or Tailscale Line used by the
@@ -1192,7 +1193,7 @@ func generateNESession(profileJSON, vpnServerIP, basePath string, allowDownload 
 	if err != nil {
 		return "", err
 	}
-	data, err := generateNEConfigData(profile, vpnServerIP, basePath, allowDownload)
+	data, pendingRefreshes, err := generateNEConfigDataWithRefreshes(profile, vpnServerIP, basePath, allowDownload)
 	if err != nil {
 		return "", err
 	}
@@ -1204,9 +1205,14 @@ func generateNESession(profileJSON, vpnServerIP, basePath string, allowDownload 
 	if err != nil {
 		return "", err
 	}
+	lineOutbounds, err := activeLineOutbounds(profile, plan)
+	if err != nil {
+		return "", err
+	}
 	session := neSession{
 		ConfigJSON:            string(data),
 		LineRuntimeIdentities: identities,
+		RuleSetRefreshes:      neRuleSetRefreshes(pendingRefreshes, lineOutbounds),
 	}
 	lineFor := func(lineID string) (*neSessionLine, error) {
 		identity := identities[lineID]
@@ -1258,6 +1264,11 @@ func generatePacketTunnelConfigWithFetcher(profileJSON, basePath string, generat
 }
 
 func generateNEConfigData(profile *config.Profile, vpnServerIP, basePath string, allowDownload bool) ([]byte, error) {
+	data, _, err := generateNEConfigDataWithRefreshes(profile, vpnServerIP, basePath, allowDownload)
+	return data, err
+}
+
+func generateNEConfigDataWithRefreshes(profile *config.Profile, vpnServerIP, basePath string, allowDownload bool) ([]byte, []pendingNERuleSetRefresh, error) {
 	var direct neRuleSetFetcher
 	if allowDownload {
 		direct = subscription.FetchStrictBytes
@@ -1271,33 +1282,84 @@ func generateNEConfigData(profile *config.Profile, vpnServerIP, basePath string,
 			return fetchAppleColdRule(profile, lineID, basePath, url, limit)
 		}
 	}
-	return generatePacketTunnelConfigData(profile, basePath, func(profile *config.Profile) ([]byte, error) {
+	return generatePacketTunnelConfigDataWithRefreshes(profile, basePath, func(profile *config.Profile) ([]byte, error) {
 		return config.GenerateSingBoxFor(profile, 0, vpnServerIP, config.PlatformNE, basePath)
 	}, fetchForRule, direct)
 }
 
 func generatePacketTunnelConfigData(profile *config.Profile, basePath string, generate func(*config.Profile) ([]byte, error), fetchForRule func(*config.RuleSet) neRuleSetFetcher, fetch neRuleSetFetcher) ([]byte, error) {
+	data, _, err := generatePacketTunnelConfigDataWithRefreshes(profile, basePath, generate, fetchForRule, fetch)
+	return data, err
+}
+
+func generatePacketTunnelConfigDataWithRefreshes(profile *config.Profile, basePath string, generate func(*config.Profile) ([]byte, error), fetchForRule func(*config.RuleSet) neRuleSetFetcher, fetch neRuleSetFetcher) ([]byte, []pendingNERuleSetRefresh, error) {
 	ruleDir, err := prepareNERuleSetDirectory(basePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, err := materializeNERuleSetsWithFetchForRule(profile, basePath, fetchForRule, nil); err != nil {
-		return nil, err
+	pendingRefreshes, err := materializeNERuleSetsWithFetchForRule(profile, basePath, fetchForRule, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 	// socksPort 在 NE 模式下不生效(vpn 出口固定用自研 type:"vpn",见
 	// generator.go 里的 NetworkExtension 分支),这里固定传 0。
 	data, err := generate(profile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, err = materializeGeneratedNERuleSets(data, ruleDir, fetch)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxNEConfigBytes {
-		return nil, fmt.Errorf("generated NetworkExtension config exceeds %d-byte limit", maxNEConfigBytes)
+		return nil, nil, fmt.Errorf("generated NetworkExtension config exceeds %d-byte limit", maxNEConfigBytes)
 	}
-	return data, nil
+	return data, pendingRefreshes, nil
+}
+
+// neRuleSetRefreshes maps stale validated NE caches onto active session
+// outbounds and resolvers for post-connect RefreshRuleSet calls. Refreshes
+// whose FetchLineID is not present in the active Scenario's outbounds are
+// omitted rather than diverted to another Line.
+func neRuleSetRefreshes(
+	pending []pendingNERuleSetRefresh,
+	lineOutbounds map[string]string,
+) []transparentProxyRuleSetRefresh {
+	if len(pending) == 0 {
+		return nil
+	}
+	refreshes := make([]transparentProxyRuleSetRefresh, 0, len(pending))
+	for _, item := range pending {
+		outboundTag := lineOutbounds[item.FetchLineID]
+		if outboundTag == "" && item.FetchLineID == "direct" {
+			outboundTag = "direct"
+		}
+		if outboundTag == "" {
+			continue
+		}
+		var resolverTag string
+		switch outboundTag {
+		case "direct":
+			resolverTag = config.MobileDirectDNSTag
+		case "vpn":
+			resolverTag = config.TransparentEnterpriseDNSTag
+		default:
+			resolverTag = "proxy-dns-" + outboundTag
+		}
+		refreshes = append(refreshes, transparentProxyRuleSetRefresh{
+			RuleSetID:    item.RuleSetID,
+			URL:          item.URL,
+			LocalPath:    item.LocalPath,
+			InputFormat:  item.InputFormat,
+			StoredFormat: item.StoredFormat,
+			OutboundTag:  outboundTag,
+			ResolverTag:  resolverTag,
+		})
+	}
+	if len(refreshes) == 0 {
+		return nil
+	}
+	return refreshes
 }
 
 // GenerateAndroidTailscaleSetupConfig uses the same compiler-owned Direct DNS

@@ -8,6 +8,30 @@ struct OnDemandStartEnvelope: Codable, Equatable, Sendable {
     // v4: a deferred cold-cache preparation profile must never be read as a ready config by older builds.
     static let currentSchemaVersion = 4
     static let maxConfigBytes = 2 * 1024 * 1024
+    static let ruleSetRefreshesParameterKey = "rule_set_refreshes"
+    static let maxRuleSetRefreshesBytes = 256 * 1024
+    static let maxRuleSetRefreshItems = 32
+
+    /// Decodes a serialized array of rule-set refresh requests into individual
+    /// JSON objects ready for `Libbox.refreshRuleSet(_:)`.
+    static func decodeRuleSetRefreshRequests(_ rawJSON: String?) -> [String] {
+        guard let rawJSON,
+              !rawJSON.isEmpty,
+              rawJSON.utf8.count <= maxRuleSetRefreshesBytes,
+              let data = rawJSON.data(using: .utf8),
+              let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              !items.isEmpty else {
+            return []
+        }
+        return items.prefix(maxRuleSetRefreshItems).compactMap { item in
+            guard JSONSerialization.isValidJSONObject(item),
+                  let encoded = try? JSONSerialization.data(withJSONObject: item),
+                  let text = String(data: encoded, encoding: .utf8) else {
+                return nil
+            }
+            return text
+        }
+    }
 
     let format: String
     let schemaVersion: Int

@@ -34,6 +34,7 @@ const dnsQueryTimeout = 3 * time.Second
 type vpnOutbound struct {
 	outbound.Adapter
 	line *anyConnectLineRuntime
+	diag *runtimeDiagnostics
 }
 
 var (
@@ -53,6 +54,7 @@ func newVPNOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, 
 	return &vpnOutbound{
 		Adapter: outbound.NewAdapter(typeVPN, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
 		line:    line,
+		diag:    service.FromContext[*runtimeDiagnostics](ctx),
 	}, nil
 }
 
@@ -73,12 +75,19 @@ func (o *vpnOutbound) DialContext(ctx context.Context, network string, destinati
 		if !addr.Is4In6() {
 			// 抓到 IPv6 后必须在受控出口明确失败，不能让 bridge.As4 panic，
 			// 更不能绕过 packetFlow 改走物理网络。
+			if o.diag != nil {
+				o.diag.vpnIPv6TCPRejected.Add(1)
+			}
 			return nil, E.New("AnyConnect outbound: IPv6 TCP destination not supported: ", destination)
 		}
 		addr = netip.AddrFrom4(addr.As4())
 	}
 
-	return o.line.DialTCP(ctx, net.JoinHostPort(addr.String(), strconv.Itoa(int(destination.Port))))
+	conn, err := o.line.DialTCP(ctx, net.JoinHostPort(addr.String(), strconv.Itoa(int(destination.Port))))
+	if err != nil && o.diag != nil {
+		o.diag.vpnTCPDialErrors.Add(1)
+	}
+	return conn, err
 }
 
 func (o *vpnOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -93,6 +102,9 @@ func (o *vpnOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	if !addr.Is4() {
 		if !addr.Is4In6() {
 			// VPNBridge 是 IPv4-only 的 gVisor 栈,纯 IPv6 目标无法经隧道送达。
+			if o.diag != nil {
+				o.diag.vpnIPv6UDPRejected.Add(1)
+			}
 			return nil, E.New("AnyConnect outbound: IPv6 UDP destination not supported: ", destination)
 		}
 		// 4-in-6 形式归一化到 4 字节。
@@ -105,6 +117,9 @@ func (o *vpnOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	// 重定向到 raddr。ListenPacket 语义是"每个目标一条流",连接式最贴合。
 	conn, err := o.line.DialUDP(nil, raddr)
 	if err != nil {
+		if o.diag != nil {
+			o.diag.vpnUDPDialErrors.Add(1)
+		}
 		return nil, E.Cause(err, "AnyConnect outbound: listen packet to ", destination)
 	}
 	return &vpnPacketConn{Conn: conn, remote: raddr}, nil
@@ -144,6 +159,9 @@ func (o *vpnOutbound) resolve(ctx context.Context, fqdn string) (netip.Addr, err
 		}
 	}
 
+	if o.diag != nil {
+		o.diag.vpnDNSResolveErrors.Add(1)
+	}
 	return netip.Addr{}, E.New("AnyConnect outbound: tunnel DNS failed to resolve ", fqdn)
 }
 

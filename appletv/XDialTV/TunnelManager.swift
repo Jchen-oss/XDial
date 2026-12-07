@@ -900,10 +900,13 @@ enum TunnelDiagnosticFormatter {
         }
         let defaultInterfaceName = nonEmptyString(snapshot["default_interface_name"])
             ?? nonEmptyString(snapshot["physical_interface_name"])
-        if let name = defaultInterfaceName {
-            parts.append("if=\(name)")
-        }
         if let engine = snapshot["engine"] as? [String: Any] {
+            if let iface = EngineRuntimeDiagnosticFormatter.interfaceDescriptor(
+                from: engine,
+                fallbackName: defaultInterfaceName
+            ) {
+                parts.append(iface)
+            }
             if let engineError = nonEmptyString(engine["last_error"]),
                engineError != topLevelError {
                 parts.append("engine_error=\(engineError)")
@@ -926,6 +929,47 @@ enum TunnelDiagnosticFormatter {
                 let down = number(bridge["down_packets"])
                 parts.append("bridge=↑\(up)/↓\(down)")
             }
+            if let ac = engine["anyconnect_outbound"] as? [String: Any] {
+                let tcpErr = number(ac["tcp_dial_errors"])
+                let udpErr = number(ac["udp_dial_errors"])
+                let v6TCP = number(ac["ipv6_tcp_rejected"])
+                let v6UDP = number(ac["ipv6_udp_rejected"])
+                let dnsErr = number(ac["dns_resolve_errors"])
+                let handshake = engine["handshake_completed"] as? Bool ?? false
+                if handshake || tcpErr > 0 || udpErr > 0 || v6TCP > 0 || v6UDP > 0 || dnsErr > 0 {
+                    var errPart = "ac_err=\(tcpErr)/\(udpErr)"
+                    if dnsErr > 0 { errPart += "/dns\(dnsErr)" }
+                    parts.append(errPart)
+                    parts.append("ac_v6rej=\(v6TCP)/\(v6UDP)")
+                }
+            }
+            if let underlay = engine["underlay_dns"] as? [String: Any] {
+                let queries = number(underlay["queries"])
+                let errors = number(underlay["errors"])
+                let timeouts = number(underlay["timeouts"])
+                let suppressed = number(underlay["suppressed_aaaa"])
+                if queries > 0 || errors > 0 || timeouts > 0 || suppressed > 0 {
+                    parts.append("dns_u=\(queries)/e\(errors)/t\(timeouts)/s\(suppressed)")
+                }
+            }
+            if let enterprise = engine["enterprise_dns"] as? [String: Any] {
+                let queries = number(enterprise["queries"])
+                let errors = number(enterprise["errors"])
+                let timeouts = number(enterprise["timeouts"])
+                let auxErrors = number(enterprise["aux_errors"])
+                if queries > 0 || errors > 0 || timeouts > 0 || auxErrors > 0 {
+                    parts.append("dns_ac=\(queries)/e\(errors)/t\(timeouts)/a\(auxErrors)")
+                }
+            }
+            if let refresh = engine["rule_set_refresh"] as? [String: Any] {
+                let ok = number(refresh["succeeded"])
+                let fail = number(refresh["failed"])
+                if ok > 0 || fail > 0 {
+                    parts.append("rs=\(ok)/\(fail)")
+                }
+            }
+        } else if let name = defaultInterfaceName {
+            parts.append("if=\(name)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -1117,6 +1161,31 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         default:
             return snapshot
         }
+    }
+
+    /// Privacy-safe runtime counters from the live extension when connected,
+    /// falling back to the last persisted session snapshot when disconnected.
+    func runtimeDiagnosticSummary() async -> String? {
+        if manager?.connection.status == .connected, let session = providerSession {
+            let request = Data("{\"cmd\":\"status\"}".utf8)
+            let live: String? = await withCheckedContinuation { continuation in
+                let oneShot = OneShotContinuation<String?>(continuation)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                    oneShot.finish(nil)
+                }
+                do {
+                    try session.sendProviderMessage(request) { responseData in
+                        oneShot.finish(TunnelDiagnosticFormatter.providerSummary(from: responseData))
+                    }
+                } catch {
+                    oneShot.finish(nil)
+                }
+            }
+            if let live, !live.isEmpty {
+                return live
+            }
+        }
+        return TunnelDiagnosticFormatter.persistedSummary()
     }
 
     func recordUserAction(_ action: String) {
@@ -2888,6 +2957,12 @@ final class TunnelManager: ObservableObject, TunnelManaging {
            let identity = line["runtime_identity"] as? String {
             parameters[ScenarioStartParameter.anyConnectLineID] = lineID
             parameters[ScenarioStartParameter.anyConnectRuntimeIdentity] = identity
+        }
+        if let refreshes = object["rule_set_refreshes"] as? [[String: Any]],
+           !refreshes.isEmpty,
+           let refreshData = try? JSONSerialization.data(withJSONObject: refreshes),
+           let refreshJSON = String(data: refreshData, encoding: .utf8) {
+            parameters[OnDemandStartEnvelope.ruleSetRefreshesParameterKey] = refreshJSON
         }
         // Tailscale 仍放在各代 Box 里：iOS 配置会带上所有启用的 Tailscale 线路，而由进程持有的
         // Tailscale 只支持一条。两边都用到 Tailscale 的切换由扩展换引擎完成。

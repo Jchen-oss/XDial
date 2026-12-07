@@ -111,6 +111,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         qos: .utility,
         attributes: .concurrent
     )
+    /// 后台刷新过期的本地规则集缓存，顺序执行，不阻塞启动探针和正常流量。
+    private let ruleSetRefreshQueue = DispatchQueue(
+        label: "com.kafeifei.xdial.tunnel.rule-set-refresh",
+        qos: .utility
+    )
     /// 设置 job 连同原始系统 completion 严格串行；失效路径会在同一提交锁下
     /// 排入 barrier，因此新 generation 不会越过旧 generation 的未决设置。
     private let networkSettingsSubmissionLock = NSLock()
@@ -134,6 +139,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var defaultInterfaceName = ""
     private var defaultInterfaceIndex = -1
     private var diagnosticSensitiveValues: [String] = []
+    /// 最近一次采集到的脱敏引擎诊断 JSON，断开后仍随持久化快照保留。
+    private var lastEngineDiagnosticsJSON: String?
     /// 最近一次发布给引擎的 Underlay（接口快照与默认接口），场景切换准备候选时使用。
     private var latestUnderlay: UnderlaySnapshot?
     private let diagnosticLock = NSLock()
@@ -259,6 +266,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 if let line = object["anyconnect"] as? [String: Any] {
                     startBundle.anyConnectLineID = line["line_id"] as? String ?? ""
                     startBundle.anyConnectRuntimeIdentity = line["runtime_identity"] as? String ?? ""
+                }
+                if let refreshes = object["rule_set_refreshes"] as? [[String: Any]],
+                   !refreshes.isEmpty,
+                   let refreshData = try? JSONSerialization.data(withJSONObject: refreshes),
+                   let refreshJSON = String(data: refreshData, encoding: .utf8) {
+                    startBundle.ruleSetRefreshesJSON = refreshJSON
                 }
                 #else
                 startBundle.configJSON = result.value
@@ -423,7 +436,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         }
                         guard self.completeAttempt(generation) else { return }
                         AppUpdateRecoveryMarker.clear(defaults: UserDefaults(suiteName: Self.appGroupID))
-                        self.recordDiagnostic("engine_started")
+                        let ifaceDetail = self.captureAndRememberEngineInterfaceDetail(engine: lb)
+                        self.recordDiagnostic("engine_started", detail: ifaceDetail)
+                        self.scheduleRuleSetRefreshes(bundle.ruleSetRefreshesJSON, generation: generation)
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: remoteIPv4)
                         self.postReconnectNoticeIfNeeded(scenarioName: bundle.scenarioName)
@@ -495,7 +510,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         try self.startEngine(engine, bundle: bundle, dialAddress: "")
                         guard self.completeAttempt(generation) else { return }
                         AppUpdateRecoveryMarker.clear(defaults: UserDefaults(suiteName: Self.appGroupID))
-                        self.recordDiagnostic("engine_started")
+                        let ifaceDetail = self.captureAndRememberEngineInterfaceDetail(engine: engine)
+                        self.recordDiagnostic("engine_started", detail: ifaceDetail)
+                        self.scheduleRuleSetRefreshes(bundle.ruleSetRefreshesJSON, generation: generation)
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: "127.0.0.1")
                         self.postReconnectNoticeIfNeeded(scenarioName: bundle.scenarioName)
@@ -547,6 +564,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         diagnosticLock.lock()
         let sessionID = timelineSessionID
         diagnosticLock.unlock()
+        // 在摘除引擎前抓最后一份脱敏运行统计（仅计数与接口类型，不含域名/IP），
+        // 避免用户先断开再导出「XDial 诊断」时丢失关键运行期证据。
+        if let stats = captureFinalEngineDiagnostics() {
+            recordTimeline("engine_stats", detail: stats)
+        }
         // Cleanup can finish before afterCleanupQueued runs. Keep this session
         // alive until the notice result has been queued for its final snapshot.
         let stopRecorded = DispatchGroup()
@@ -1300,6 +1322,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var tailscaleLineID = ""
         var tailscaleRuntimeIdentity = ""
         var acceptancePlanJSON = ""
+        var ruleSetRefreshesJSON = ""
         /// 来自场景目录或按需启动信封时的原文，切换成功后写回按需启动信封。
         var envelope: OnDemandStartEnvelope?
 
@@ -1325,6 +1348,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         mutating func readSwitchParameters(_ value: (String) -> String?) {
             preparationProfile = value("preparation_profile") ?? ""
+            ruleSetRefreshesJSON = value(OnDemandStartEnvelope.ruleSetRefreshesParameterKey) ?? ""
             scenarioID = value("scenario_id") ?? ""
             scenarioName = value("scenario_name") ?? ""
             anyConnectLineID = value("anyconnect_line_id") ?? ""
@@ -1623,6 +1647,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         defaultInterfaceName = ""
         defaultInterfaceIndex = -1
         diagnosticSensitiveValues = []
+        lastEngineDiagnosticsJSON = nil
         diagnosticLock.unlock()
     }
 
@@ -1741,14 +1766,105 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if includeEngine, let engineJSON = currentEngine()?.diagnostics(),
            let data = engineJSON.data(using: .utf8),
            let engine = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            snapshot["engine"] = sanitizedDiagnosticObject(engine)
+            let sanitized = sanitizedDiagnosticObject(engine)
+            snapshot["engine"] = sanitized
+            if let sanitizedData = try? JSONSerialization.data(withJSONObject: sanitized),
+               let sanitizedText = String(data: sanitizedData, encoding: .utf8) {
+                diagnosticLock.lock()
+                lastEngineDiagnosticsJSON = sanitizedText
+                diagnosticLock.unlock()
+            }
+        } else {
+            diagnosticLock.lock()
+            let cachedJSON = lastEngineDiagnosticsJSON
+            diagnosticLock.unlock()
+            if let cachedJSON,
+               let data = cachedJSON.data(using: .utf8),
+               let cached = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                snapshot["engine"] = cached
+            }
         }
         return snapshot
+    }
+
+    private func captureAndRememberEngineInterfaceDetail(engine: LibboxLibbox) -> String? {
+        guard let engineJSON = Optional(engine.diagnostics()),
+              let data = engineJSON.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sanitized = sanitizedDiagnosticObject(raw) as? [String: Any] else {
+            return nil
+        }
+        if let sanitizedData = try? JSONSerialization.data(withJSONObject: sanitized),
+           let sanitizedText = String(data: sanitizedData, encoding: .utf8) {
+            diagnosticLock.lock()
+            lastEngineDiagnosticsJSON = sanitizedText
+            diagnosticLock.unlock()
+        }
+        let fallbackName = captureDiagnosticState().defaultInterfaceName
+        return EngineRuntimeDiagnosticFormatter.interfaceDescriptor(
+            from: sanitized,
+            fallbackName: fallbackName
+        )
+    }
+
+    private func captureFinalEngineDiagnostics() -> String? {
+        guard let engine = currentEngine() else { return nil }
+        let engineJSON = engine.diagnostics()
+        guard let data = engineJSON.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sanitized = sanitizedDiagnosticObject(raw) as? [String: Any] else {
+            return nil
+        }
+        if let sanitizedData = try? JSONSerialization.data(withJSONObject: sanitized),
+           let sanitizedText = String(data: sanitizedData, encoding: .utf8) {
+            diagnosticLock.lock()
+            lastEngineDiagnosticsJSON = sanitizedText
+            diagnosticLock.unlock()
+        }
+        let fallbackName = captureDiagnosticState().defaultInterfaceName
+        return EngineRuntimeDiagnosticFormatter.compactSummary(
+            from: sanitized,
+            fallbackInterfaceName: fallbackName
+        )
+    }
+
+    /// 隧道进入 running 后在后台刷新已过期的本地规则集缓存。
+    /// 顺序执行并绑定当前 generation，不阻塞流量也不越过重启/断开。
+    private func scheduleRuleSetRefreshes(_ refreshesJSON: String, generation: UInt64) {
+        let requests = OnDemandStartEnvelope.decodeRuleSetRefreshRequests(refreshesJSON)
+        guard !requests.isEmpty else { return }
+        ruleSetRefreshQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self else { return }
+            var succeeded = 0
+            var failed = 0
+            for request in requests {
+                guard self.phase(for: generation) == .running,
+                      let engine = self.engine(for: generation),
+                      engine.isRunning() else {
+                    break
+                }
+                do {
+                    try engine.refreshRuleSet(request)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            guard succeeded > 0 || failed > 0 else { return }
+            let result: ConnectionTimeline.Result = failed == 0 ? .ok : (succeeded > 0 ? .inconclusive : .failed)
+            self.recordTimeline("rule_set_refresh", result: result, detail: "ok=\(succeeded) failed=\(failed)")
+            os_log("rule-set refresh finished ok=%d failed=%d", log: self.log, type: .info, succeeded, failed)
+        }
     }
 
     private func setDiagnosticSensitiveValues(from bundle: StartBundle) {
         var values = Set([bundle.server, bundle.username, bundle.password])
         if let data = bundle.configJSON.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) {
+            collectDiagnosticSensitiveValues(from: object, key: nil, into: &values)
+        }
+        if !bundle.ruleSetRefreshesJSON.isEmpty,
+           let data = bundle.ruleSetRefreshesJSON.data(using: .utf8),
            let object = try? JSONSerialization.jsonObject(with: data) {
             collectDiagnosticSensitiveValues(from: object, key: nil, into: &values)
         }
@@ -2054,6 +2170,7 @@ extension PacketTunnelProvider {
                 to: scenarioID,
                 origin: origin,
                 decisionNetwork: decisionNetwork,
+                generation: generation,
                 outcome: outcome
             )
             switch outcome {
@@ -2071,6 +2188,7 @@ extension PacketTunnelProvider {
         to scenarioID: String,
         origin: TunnelScenarioState.SwitchRecord.Origin,
         decisionNetwork: String?,
+        generation: UInt64,
         outcome: Result<ScenarioSwitchOutcome, Error>
     ) -> TunnelScenarioState {
         scenarioLock.lock()
@@ -2092,6 +2210,7 @@ extension PacketTunnelProvider {
                 ConnectionNotice.scenario.post(scenarioName: switched.bundle.scenarioName)
             }
             recordDiagnostic("scenario_switch_\(switched.mode.rawValue)")
+            scheduleRuleSetRefreshes(switched.bundle.ruleSetRefreshesJSON, generation: generation)
             if !switched.bundle.scenarioName.isEmpty {
                 activityUpdater.updateScenarioName(switched.bundle.scenarioName)
             }

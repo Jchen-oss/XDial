@@ -74,12 +74,14 @@ type underlayLookupResult struct {
 type mobileUnderlayDNSTransport struct {
 	dns.TransportAdapter
 
-	networkManager   adapter.NetworkManager
-	transportManager adapter.DNSTransportManager
-	fallbackTag      string
-	fallback         adapter.DNSTransport
-	lookup           func(ctx context.Context, interfaceIndex int, question mDNS.Question, timeout time.Duration) (underlayLookupResult, error)
-	interfaceIndex   func() int
+	networkManager     adapter.NetworkManager
+	transportManager   adapter.DNSTransportManager
+	fallbackTag        string
+	fallback           adapter.DNSTransport
+	diag               *runtimeDiagnostics
+	lookup             func(ctx context.Context, interfaceIndex int, question mDNS.Question, timeout time.Duration) (underlayLookupResult, error)
+	interfaceIndex     func() int
+	interfaceAddresses func() []netip.Prefix
 }
 
 func registerMobileUnderlayDNSTransport(registry *dns.TransportRegistry) {
@@ -106,6 +108,7 @@ func newMobileUnderlayDNSTransport(
 		networkManager:   service.FromContext[adapter.NetworkManager](ctx),
 		transportManager: service.FromContext[adapter.DNSTransportManager](ctx),
 		fallbackTag:      fallbackTag,
+		diag:             service.FromContext[*runtimeDiagnostics](ctx),
 	}, nil
 }
 
@@ -134,18 +137,22 @@ func (t *mobileUnderlayDNSTransport) Close() error {
 
 func (t *mobileUnderlayDNSTransport) Reset() {}
 
-func (t *mobileUnderlayDNSTransport) currentInterfaceIndex() int {
+func (t *mobileUnderlayDNSTransport) currentInterfaceSnapshot() (int, []netip.Prefix) {
 	if t.interfaceIndex != nil {
-		return t.interfaceIndex()
+		var addresses []netip.Prefix
+		if t.interfaceAddresses != nil {
+			addresses = t.interfaceAddresses()
+		}
+		return t.interfaceIndex(), addresses
 	}
 	if t.networkManager == nil {
-		return 0
+		return 0, nil
 	}
 	iface := t.networkManager.DefaultNetworkInterface()
 	if iface == nil || iface.Index <= 0 {
-		return 0
+		return 0, nil
 	}
-	return iface.Index
+	return iface.Index, iface.Addresses
 }
 
 func (t *mobileUnderlayDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
@@ -174,22 +181,55 @@ func (t *mobileUnderlayDNSTransport) ExchangeAsync(
 
 func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	question := message.Question[0]
-	ifaceIndex := t.currentInterfaceIndex()
+	if t.diag != nil {
+		t.diag.underlayDNSQueries.Add(1)
+	}
+	ifaceIndex, ifaceAddresses := t.currentInterfaceSnapshot()
 	if ifaceIndex <= 0 {
 		// Never fall back to kDNSServiceInterfaceIndexAny (0), which would route
 		// back into the Network Extension's 198.18.0.2 DNS and loop.
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+		}
 		return nil, errMobileUnderlayDNSUnavailable
+	}
+	// Because NEPacketTunnelNetworkSettings always attaches fd00::1 + ::/0 to
+	// capture IPv6 fail-closed, iOS apps emit AAAA queries even when the live
+	// physical Underlay only has IPv4 (or IPv4 + fe80:: / ULA fc00::/7). When
+	// the bound interface's observed addresses confirm IPv4-only connectivity
+	// with no publicly routable global IPv6, answer NODATA immediately instead
+	// of returning unreachable AAAA records or stalling on a broken IPv6 path.
+	// Dual-stack (e.g. 5G with 2000::/3), IPv6-only, and unknown address sets
+	// remain untouched.
+	if question.Qclass == mDNS.ClassINET && question.Qtype == mDNS.TypeAAAA {
+		hasIPv4, hasGlobalIPv6 := interfaceAddressFamilyCapability(ifaceAddresses)
+		if hasIPv4 && !hasGlobalIPv6 {
+			if t.diag != nil {
+				t.diag.underlayDNSSuppressedAAAA.Add(1)
+			}
+			return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+		}
 	}
 	semaphore, timeout := mobileUnderlayQueryBudget(question)
 	select {
 	case semaphore <- struct{}{}:
 		defer func() { <-semaphore }()
 	case <-ctx.Done():
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+			if isDiagnosticTimeoutError(ctx.Err()) {
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
+		}
 		return nil, ctx.Err()
 	}
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			if t.diag != nil {
+				t.diag.underlayDNSErrors.Add(1)
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
 			return nil, ctx.Err()
 		}
 		if remaining < timeout {
@@ -208,6 +248,12 @@ func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message
 		}
 		if errors.Is(err, errMobileUnderlayDNSNoData) {
 			return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+		}
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+			if isDiagnosticTimeoutError(err) {
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
 		}
 		return nil, err
 	}

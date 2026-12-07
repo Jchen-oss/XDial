@@ -21,6 +21,7 @@ type anyConnectDNSServerOptions struct{}
 type anyConnectDNSTransport struct {
 	dns.TransportAdapter
 	exchanger mobileDNSExchanger
+	diag      *runtimeDiagnostics
 }
 
 func registerAnyConnectDNSTransport(registry *dns.TransportRegistry) {
@@ -44,6 +45,7 @@ func newAnyConnectDNSTransport(
 	return &anyConnectDNSTransport{
 		TransportAdapter: dns.NewTransportAdapter(typeAnyConnectDNS, tag, nil),
 		exchanger:        line,
+		diag:             service.FromContext[*runtimeDiagnostics](ctx),
 	}, nil
 }
 
@@ -62,11 +64,25 @@ func (t *anyConnectDNSTransport) Exchange(
 	ctx context.Context,
 	message *mDNS.Msg,
 ) (*mDNS.Msg, error) {
+	var question mDNS.Question
+	hasQuestion := message != nil && len(message.Question) == 1
+	if hasQuestion {
+		question = message.Question[0]
+		if t.diag != nil {
+			t.diag.enterpriseDNSQueries.Add(1)
+		}
+	}
 	if t.exchanger == nil {
+		if hasQuestion && t.diag != nil {
+			t.diag.recordEnterpriseDNSError(question, errMobileDNSFailed)
+		}
 		return nil, errMobileDNSFailed
 	}
 	response, err := t.exchanger.Exchange(ctx, message)
 	if err != nil {
+		if hasQuestion && t.diag != nil {
+			t.diag.recordEnterpriseDNSError(question, err)
+		}
 		return nil, errMobileDNSFailed
 	}
 	return response, nil
