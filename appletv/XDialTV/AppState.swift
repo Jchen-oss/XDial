@@ -1402,9 +1402,7 @@ final class AppState: ObservableObject {
         }
         guard engine.consumeAutomaticReconnectPermission() else {
             #if os(iOS)
-            if tunnelManager?.systemOnDemandActive != true {
-                tunnelManager?.cancelReconnectNoticeRecovery()
-            }
+            tunnelManager?.cancelReconnectNoticeRecovery()
             #endif
             autoReconnectAttempt = 0
             autoReconnectTask?.cancel()
