@@ -256,4 +256,223 @@ final class MobileConfigurationSupportTests: XCTestCase {
         XCTAssertFalse(report.contains("unrelated.example.com"))
         XCTAssertFalse(report.lowercased().contains("vpn"))
     }
+
+    func testEngineRuntimeDiagnosticFormatterAndReportRemainBoundedAndRedacted() {
+        let engine: [String: Any] = [
+            "default_interface_name": "pdp_ip0",
+            "default_interface_type": "cellular",
+            "default_interface_ipv4": true,
+            "default_interface_ipv6": true,
+            "selected_stack": "gvisor",
+            "tun_name": "utun4",
+            "handshake_completed": true,
+            "tun_in_packets": 1200,
+            "tun_out_packets": 1180,
+            "bridge": [
+                "up_packets": 320,
+                "down_packets": 310,
+            ],
+            "anyconnect_outbound": [
+                "tcp_dial_errors": 1,
+                "udp_dial_errors": 0,
+                "ipv6_tcp_rejected": 2,
+                "ipv6_udp_rejected": 0,
+                "dns_resolve_errors": 0,
+            ],
+            "underlay_dns": [
+                "queries": 85,
+                "errors": 1,
+                "timeouts": 1,
+                "suppressed_aaaa": 0,
+            ],
+            "enterprise_dns": [
+                "queries": 14,
+                "errors": 2,
+                "timeouts": 1,
+                "aux_errors": 1,
+            ],
+            "rule_set_refresh": [
+                "succeeded": 2,
+                "failed": 0,
+            ],
+        ]
+
+        let compact = EngineRuntimeDiagnosticFormatter.compactSummary(from: engine)
+        XCTAssertEqual(
+            compact,
+            "if=pdp_ip0(cellular,v4+v6) flow=1200/1180 br=320/310 ac_err=1/0 ac_v6rej=2/0 dns_u=85/e1/t1/s0 dns_ac=14/e2/t1/a1 rs=2/0"
+        )
+        XCTAssertFalse(compact?.lowercased().contains("vpn") ?? true)
+
+        let snapshot: [String: Any] = [
+            "stage": "engine_started",
+            "default_interface_name": "pdp_ip0",
+            "engine": engine,
+        ]
+        let summary = TunnelDiagnosticFormatter.summary(snapshot)
+        XCTAssertNotNil(summary)
+        XCTAssertTrue(summary?.contains("if=pdp_ip0(cellular,v4+v6)") == true)
+        XCTAssertTrue(summary?.contains("ac_v6rej=2/0") == true)
+        XCTAssertTrue(summary?.contains("dns_u=85/e1/t1/s0") == true)
+        XCTAssertTrue(summary?.contains("dns_ac=14/e2/t1/a1") == true)
+        XCTAssertTrue(summary?.contains("rs=2/0") == true)
+
+        let report = MobileDiagnosticsService.report(
+            version: "1.2.3 (45)",
+            status: "Connected",
+            systemProfileInstalled: true,
+            profile: Profile.bootstrap(),
+            lastError: nil,
+            dataPathSummary: nil,
+            runtimeSummary: summary,
+            isChinese: false
+        )
+        XCTAssertTrue(report.contains("Runtime stats: "))
+        XCTAssertTrue(report.contains("if=pdp_ip0(cellular,v4+v6)"))
+        XCTAssertTrue(report.contains("ac_v6rej=2/0"))
+        XCTAssertFalse(report.lowercased().contains("vpn"))
+
+        let wifiEngine: [String: Any] = [
+            "default_interface_name": "en0",
+            "default_interface_type": "wifi",
+            "default_interface_ipv4": true,
+            "default_interface_ipv6": false,
+            "underlay_dns": [
+                "queries": 10,
+                "errors": 0,
+                "timeouts": 0,
+                "suppressed_aaaa": 5,
+            ],
+        ]
+        XCTAssertEqual(
+            EngineRuntimeDiagnosticFormatter.interfaceDescriptor(from: wifiEngine),
+            "if=en0(wifi,v4)"
+        )
+        XCTAssertTrue(
+            EngineRuntimeDiagnosticFormatter.compactSummary(from: wifiEngine)?
+                .contains("dns_u=10/e0/t0/s5") == true
+        )
+    }
+
+    func testDecodeRuleSetRefreshRequestsParsesBoundedJSONArray() {
+        let valid = """
+        [
+          {"rule_set_id":"cn-domains","url":"https://rules.example/cn.srs","local_path":"/tmp/xdial-rule-sets/a.srs","input_format":"binary","stored_format":"binary","outbound_tag":"direct","resolver_tag":"xdial-direct-dns"},
+          {"rule_set_id":"cn-ips","url":"https://rules.example/ip.srs","local_path":"/tmp/xdial-rule-sets/b.srs","input_format":"binary","stored_format":"binary","outbound_tag":"direct","resolver_tag":"xdial-direct-dns"}
+        ]
+        """
+        let decoded = OnDemandStartEnvelope.decodeRuleSetRefreshRequests(valid)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertTrue(decoded[0].contains("cn-domains"))
+        XCTAssertTrue(decoded[1].contains("cn-ips"))
+
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests(nil).isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("").isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("not-json").isEmpty)
+        XCTAssertTrue(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("[]").isEmpty)
+
+        // All items within the envelope byte budget are preserved without silent truncation.
+        let many = (0..<40).map { index in
+            """
+            {"rule_set_id":"rule-\(index)","url":"https://rules.example/\(index).srs","local_path":"/tmp/r/\(index).srs","input_format":"binary","stored_format":"binary","outbound_tag":"direct","resolver_tag":"xdial-direct-dns"}
+            """
+        }.joined(separator: ",")
+        XCTAssertEqual(OnDemandStartEnvelope.decodeRuleSetRefreshRequests("[\(many)]").count, 40)
+    }
+
+    func testMobileSeedSupportsFetchLineIDAndFetchLineHistoryUpgrade() throws {
+        let seedJSON = """
+        {
+          "format": "xdial-mobile-seed",
+          "schema_version": 1,
+          "revision": 9,
+          "rule_set_fetch_line_history": {
+            "china-domains": ["direct"]
+          },
+          "profile": {
+            "lines": [
+              {"id": "direct", "name": "直连", "type": "direct", "enabled": true},
+              {"id": "corp-vpn", "name": "公司 VPN", "type": "vpn", "enabled": true, "vpn_server": "vpn.example.com:8443"}
+            ],
+            "rule_sets": [
+              {"id": "china-domains", "name": "国内网站", "type": "url", "enabled": true, "url": "https://rules.example/cn.srs", "format": "srs", "fetch_line_id": "corp-vpn", "domains": [], "cidrs": []}
+            ],
+            "subscriptions": [],
+            "scenarios": [
+              {"id": "domestic", "name": "国内", "default_line_id": "corp-vpn", "bindings": [{"rule_set_id": "china-domains", "line_id": "direct"}]}
+            ],
+            "active_scenario_id": "domestic"
+          }
+        }
+        """
+        let decoded = try MobileSeed.decode(Data(seedJSON.utf8))
+        XCTAssertEqual(decoded.profileSeed.profile.ruleSets.first { $0.id == "china-domains" }?.fetchLineID, "corp-vpn")
+        XCTAssertEqual(decoded.profileSeed.ruleSetFetchLineHistory, ["china-domains": ["direct"]])
+
+        // Untouched existing profile upgrades fetch_line_id and remaps to reused VPN line ID.
+        var existing = Profile()
+        existing.lines = [
+            Line(id: "direct", name: "直连", type: "direct"),
+            Line(id: "saved-vpn", name: "旧公司 VPN", type: "vpn", vpnServer: "vpn.example.com:8443"),
+            Line(id: "other", name: "其他", type: "trojan", trojanServer: "t.example.com", trojanPort: 443),
+        ]
+        existing.ruleSets = [
+            RuleSet(id: "china-domains", name: "国内网站", type: "url", url: "https://rules.example/cn.srs", format: "srs", fetchLineID: "direct"),
+        ]
+        existing.scenarios = [
+            Scenario(id: "domestic", name: "中国内地", bindings: [RuleBinding(ruleSetID: "china-domains", lineID: "direct")], defaultLineID: "saved-vpn"),
+        ]
+        existing.activeScenarioID = "domestic"
+        existing.adding(
+            seed: decoded.profileSeed.profile,
+            ruleSetHistory: decoded.profileSeed.ruleSetHistory,
+            ruleSetFetchLineHistory: decoded.profileSeed.ruleSetFetchLineHistory,
+            scenarioHistory: decoded.profileSeed.scenarioHistory
+        )
+        XCTAssertEqual(existing.ruleSets.first { $0.id == "china-domains" }?.fetchLineID, "saved-vpn")
+
+        // User-customized fetch_line_id is preserved.
+        var customized = existing
+        let idx = try XCTUnwrap(customized.ruleSets.firstIndex { $0.id == "china-domains" })
+        customized.ruleSets[idx].fetchLineID = "other"
+        customized.adding(
+            seed: decoded.profileSeed.profile,
+            ruleSetHistory: decoded.profileSeed.ruleSetHistory,
+            ruleSetFetchLineHistory: decoded.profileSeed.ruleSetFetchLineHistory,
+            scenarioHistory: decoded.profileSeed.scenarioHistory
+        )
+        XCTAssertEqual(customized.ruleSets.first { $0.id == "china-domains" }?.fetchLineID, "other")
+
+        // Newly added URL rule remaps fetch_line_id to reused VPN line ID.
+        var missingRule = Profile()
+        missingRule.lines = [
+            Line(id: "direct", name: "直连", type: "direct"),
+            Line(id: "saved-vpn", name: "旧公司 VPN", type: "vpn", vpnServer: "vpn.example.com:8443"),
+        ]
+        missingRule.adding(
+            seed: decoded.profileSeed.profile,
+            ruleSetHistory: decoded.profileSeed.ruleSetHistory,
+            ruleSetFetchLineHistory: decoded.profileSeed.ruleSetFetchLineHistory,
+            scenarioHistory: decoded.profileSeed.scenarioHistory
+        )
+        XCTAssertEqual(missingRule.ruleSets.first { $0.id == "china-domains" }?.fetchLineID, "saved-vpn")
+
+        // Invalid fetch_line_id and invalid rule_set_fetch_line_history are rejected.
+        let badFetch = seedJSON.replacingOccurrences(of: #""fetch_line_id": "corp-vpn""#, with: #""fetch_line_id": "missing""#)
+        XCTAssertThrowsError(try MobileSeed.decode(Data(badFetch.utf8)))
+        let originalHistory = """
+          "rule_set_fetch_line_history": {
+            "china-domains": ["direct"]
+          }
+        """
+        for badHistory in [
+            #""rule_set_fetch_line_history": {"china-domains": ["missing"]}"#,
+            #""rule_set_fetch_line_history": {"unknown": ["direct"]}"#,
+            #""rule_set_fetch_line_history": {"china-domains": [null]}"#,
+        ] {
+            let mutated = seedJSON.replacingOccurrences(of: originalHistory, with: badHistory)
+            XCTAssertNotEqual(mutated, seedJSON)
+            XCTAssertThrowsError(try MobileSeed.decode(Data(mutated.utf8)), badHistory)
+        }
+    }
 }

@@ -540,3 +540,97 @@ enum ConnectionTimelineReport {
         return String(uuid.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
     }
 }
+
+/// Formats bounded, privacy-safe engine runtime counters from `Libbox.diagnostics()`
+/// for both the connection timeline and shareable diagnostics reports.
+/// Never emits domains, IP addresses, URLs, credentials, or the literal token "vpn".
+enum EngineRuntimeDiagnosticFormatter {
+    static func interfaceDescriptor(from engine: [String: Any], fallbackName: String? = nil) -> String? {
+        let name = nonEmptyString(engine["default_interface_name"]) ?? nonEmptyString(fallbackName)
+        guard let name else { return nil }
+        var tags: [String] = []
+        if let kind = nonEmptyString(engine["default_interface_type"]) {
+            tags.append(kind)
+        }
+        let hasV4 = engine["default_interface_ipv4"] as? Bool ?? false
+        let hasV6 = engine["default_interface_ipv6"] as? Bool ?? false
+        if hasV4 && hasV6 {
+            tags.append("v4+v6")
+        } else if hasV4 {
+            tags.append("v4")
+        } else if hasV6 {
+            tags.append("v6")
+        }
+        if tags.isEmpty {
+            return "if=\(name)"
+        }
+        return "if=\(name)(\(tags.joined(separator: ",")))"
+    }
+
+    static func compactSummary(from engine: [String: Any], fallbackInterfaceName: String? = nil) -> String? {
+        var parts: [String] = []
+        if let iface = interfaceDescriptor(from: engine, fallbackName: fallbackInterfaceName) {
+            parts.append(iface)
+        }
+        let tunIn = number(engine["tun_in_packets"])
+        let tunOut = number(engine["tun_out_packets"])
+        parts.append("flow=\(tunIn)/\(tunOut)")
+
+        let handshake = engine["handshake_completed"] as? Bool ?? false
+        if let bridge = engine["bridge"] as? [String: Any] {
+            let up = number(bridge["up_packets"])
+            let down = number(bridge["down_packets"])
+            if handshake || up > 0 || down > 0 {
+                parts.append("br=\(up)/\(down)")
+            }
+        }
+        if let ac = engine["anyconnect_outbound"] as? [String: Any] {
+            let tcpErr = number(ac["tcp_dial_errors"])
+            let udpErr = number(ac["udp_dial_errors"])
+            let v6TCP = number(ac["ipv6_tcp_rejected"])
+            let v6UDP = number(ac["ipv6_udp_rejected"])
+            let dnsErr = number(ac["dns_resolve_errors"])
+            if handshake || tcpErr > 0 || udpErr > 0 || v6TCP > 0 || v6UDP > 0 || dnsErr > 0 {
+                var errPart = "ac_err=\(tcpErr)/\(udpErr)"
+                if dnsErr > 0 { errPart += "/dns\(dnsErr)" }
+                parts.append(errPart)
+                parts.append("ac_v6rej=\(v6TCP)/\(v6UDP)")
+            }
+        }
+        if let underlay = engine["underlay_dns"] as? [String: Any] {
+            let queries = number(underlay["queries"])
+            let errors = number(underlay["errors"])
+            let timeouts = number(underlay["timeouts"])
+            let suppressed = number(underlay["suppressed_aaaa"])
+            if queries > 0 || errors > 0 || timeouts > 0 || suppressed > 0 {
+                parts.append("dns_u=\(queries)/e\(errors)/t\(timeouts)/s\(suppressed)")
+            }
+        }
+        if let enterprise = engine["enterprise_dns"] as? [String: Any] {
+            let queries = number(enterprise["queries"])
+            let errors = number(enterprise["errors"])
+            let timeouts = number(enterprise["timeouts"])
+            let auxErrors = number(enterprise["aux_errors"])
+            if queries > 0 || errors > 0 || timeouts > 0 || auxErrors > 0 {
+                parts.append("dns_ac=\(queries)/e\(errors)/t\(timeouts)/a\(auxErrors)")
+            }
+        }
+        if let refresh = engine["rule_set_refresh"] as? [String: Any] {
+            let ok = number(refresh["succeeded"])
+            let fail = number(refresh["failed"])
+            if ok > 0 || fail > 0 {
+                parts.append("rs=\(ok)/\(fail)")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private static func number(_ value: Any?) -> Int {
+        (value as? NSNumber)?.intValue ?? 0
+    }
+
+    private static func nonEmptyString(_ value: Any?) -> String? {
+        guard let value = value as? String, !value.isEmpty else { return nil }
+        return value
+    }
+}

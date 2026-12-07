@@ -6,7 +6,7 @@
 每条线路和规则都要写明 `enabled`；trojan、shadowsocks、vmess 线路还要写明端口（以及 shadowsocks 的 `ss_method`）。
 这些字段省略时，手机和 Mac 读出的默认值不同（例如手机当作启用，Mac 当作停用），`xdial-seed check` 会拒绝这样的预置。
 共享预置也只能用手机能读的内容：规则类型只有 `url` 和 `manual`，格式为 `auto`、`srs`、`json` 或 `text`，
-不支持 `invert`、`no_resolve`、`fetch_line_id`、按应用/进程匹配、分组条件、场景的 `match_order` 和订阅。
+远程规则可选填写 `fetch_line_id`（`"direct"` 或预置中的线路 ID），不支持 `invert`、`no_resolve`、按应用/进程匹配、分组条件、场景的 `match_order` 和订阅。
 Mac 能读得更多，但用了这些内容时手机会丢掉或拒绝整个预置，所以检查直接拒绝。
 规则对象要写全 `id`、`name`、`type`、`enabled`、`url`、`format`、`domains`、`cidrs`（手机解码需要每一项，没有的写空值）；
 线路类型写 `shadowsocks`，不要写简称 `ss`。检查还按手机的规则核对引用：每个场景有且只有一条存在的默认线路，
@@ -57,6 +57,15 @@ iPhone、Apple TV 和 Mac 包里必须是 `xdial-mobile-seed` 格式；只有旧
   ```
 
   旧条目不要删，下次再改时把当时的内容加进列表。
+- `rule_set_fetch_line_history` 可选：预置改了已有远程规则的 `fetch_line_id` 时，在这里按规则 ID 列出之前各版发过的线路 ID（`"direct"` 或当前预置中的线路 ID）。例如把远程规则从直连获取改为经公司 VPN 获取：
+
+  ```json
+  "rule_set_fetch_line_history": {
+    "china-domains": ["direct"]
+  }
+  ```
+
+  旧条目同样不要删。未手改过该规则获取线路的客户端会切换到新线路，自己改过的保留并记日志 `seed: kept the user's edits to rule <ID> fetch line`。
 - `scenario_history` 可选：预置改了已有场景的路由（默认出口、规则绑定或它们的顺序）时，在这里按场景 ID
   列出之前各版发过的路由：`default_line_id` 加按顺序的 `bindings`（每条只有 `rule_set_id` 和 `line_id`），
   引用的线路和规则必须在当前预置里。顺序要和当时一致，第一条命中的规则决定出口。例如在「在国外」最前面加一条直连规则：
@@ -78,6 +87,8 @@ App 怎么用它：
   就沿用已有的那条。每个 `revision` 只加一次，用户之后删掉的不会再回来。
 - `rule_set_history` 里列出的规则：用户的这条规则仍等于之前某一版发的内容（没改过）时换成新内容；
   改过的保留，并在日志记 `seed: kept the user's edits to rule <ID>`。
+- `rule_set_fetch_line_history` 里列出的远程规则：用户的这条规则获取线路仍等于之前某一版发的线路 ID 时换成新线路；
+  改过的保留，并在日志记 `seed: kept the user's edits to rule <ID> fetch line`。
 - `scenario_history` 里列出的场景：用户的这个场景的路由仍等于之前某一版发的（App 自己维护的连接验收绑定不算）时，
   换成预置的新默认出口和规则绑定；用户换过出口、调过规则或顺序、用了订阅出口或规则条件的保留，
   并在日志记 `seed: kept the user's edits to scenario <ID>`。新增规则和场景照旧只补一次。

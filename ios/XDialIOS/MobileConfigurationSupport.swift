@@ -308,6 +308,10 @@ enum MobileConfigurationService {
             if rule.type == "url", !["", "auto", "srs", "binary", "json", "source", "text"].contains(rule.format) {
                 throw MobileConfigurationError.invalidReference("rule.format")
             }
+            if rule.type == "url", !rule.fetchLineID.isEmpty, rule.fetchLineID != "direct",
+               !lineIDs.contains(rule.fetchLineID) {
+                throw MobileConfigurationError.invalidReference("rule.fetch_line_id")
+            }
         }
 
         for scenario in profile.scenarios {
@@ -398,6 +402,7 @@ enum MobileDiagnosticsService {
         connectOnOpen: Bool? = nil,
         environment: String? = nil,
         scenarioName: String? = nil,
+        runtimeSummary: String? = nil,
         timeline: ConnectionTimeline.File? = nil,
         isChinese: Bool
     ) -> String {
@@ -426,6 +431,11 @@ enum MobileDiagnosticsService {
             // The selected scenario is a choice; the verified exit region is in the
             // automatic-scenario line with its evidence.
             sections.append((isChinese ? "当前所选场景（不是地区检测结果）：" : "Selected scenario (not a region check result): ") + safe)
+        }
+        if let runtimeSummary,
+           let safe = redacted(runtimeSummary.trimmingCharacters(in: .whitespacesAndNewlines), using: profile),
+           !safe.isEmpty {
+            sections.append((isChinese ? "运行统计：" : "Runtime stats: ") + safe)
         }
         if let timeline {
             let rendered = ConnectionTimelineReport.render(timeline, isChinese: isChinese)

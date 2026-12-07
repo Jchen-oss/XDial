@@ -61,6 +61,7 @@ type mobileDNSTransport struct {
 	// 决定。这样空 resolver 也会 fail closed，而不会落到公共 DNS。
 	enterpriseRequired bool
 	enterprise         mobileDNSExchanger
+	diag               *runtimeDiagnostics
 }
 
 func registerMobileDNSTransport(registry *dns.TransportRegistry) {
@@ -104,6 +105,7 @@ func newMobileDNSTransport(
 		endpointManager:  endpointManager,
 		transportManager: transportManager,
 		options:          options,
+		diag:             service.FromContext[*runtimeDiagnostics](ctx),
 	}
 	if line := service.FromContext[*anyConnectLineRuntime](ctx); line != nil {
 		// Bridge 存在就保持企业 DNS 的 fail-closed 语义。即便服务端没有
@@ -168,11 +170,20 @@ func (t *mobileDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*
 		return response, nil
 	}
 	if t.enterpriseRequired || t.enterprise != nil {
+		if t.diag != nil {
+			t.diag.enterpriseDNSQueries.Add(1)
+		}
 		if t.enterprise == nil {
+			if t.diag != nil {
+				t.diag.recordEnterpriseDNSError(message.Question[0], errMobileDNSFailed)
+			}
 			return nil, errMobileDNSFailed
 		}
 		response, exchangeErr := t.enterprise.Exchange(ctx, message)
 		if exchangeErr != nil {
+			if t.diag != nil {
+				t.diag.recordEnterpriseDNSError(message.Question[0], exchangeErr)
+			}
 			return nil, errMobileDNSFailed
 		}
 		return response, nil

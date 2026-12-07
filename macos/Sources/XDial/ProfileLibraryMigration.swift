@@ -123,6 +123,7 @@ enum ProfileLibraryMigration {
                     updated = try addingMobileSeed(incoming, named: seed.name, id: profileID, to: library,
                                                    aligningLegacySeed: fromLegacySeed,
                                                    ruleSetHistory: seed.ruleSetHistory(in: incoming),
+                                                   ruleSetFetchLineHistory: seed.ruleSetFetchLineHistory(in: incoming),
                                                    scenarioHistory: seed.scenarioHistory(in: incoming))
                 } else if entry != nil {
                     updated = try refreshingSeed(incoming, profileID: profileID, named: seed.name, in: library)
@@ -154,6 +155,7 @@ enum ProfileLibraryMigration {
     static func addingMobileSeed(_ incoming: Profile, named name: String, id: String,
                                  to original: ProfileLibrary, aligningLegacySeed: Bool = false,
                                  ruleSetHistory: [String: [ShippedRuleContent]] = [:],
+                                 ruleSetFetchLineHistory: [String: [String]] = [:],
                                  scenarioHistory: [String: [ShippedScenarioRouting]] = [:]) throws -> ProfileLibrary {
         var library = original
         let existing = library.profiles.first(where: { $0.id == id })
@@ -191,6 +193,32 @@ enum ProfileLibraryMigration {
                 draft.ruleSets[index].cidrs = rule.cidrs
             } else {
                 appLog("seed: \(name) kept the user's edits to rule \(rule.id)")
+            }
+        }
+        let fetchHistory = Dictionary(ruleSetFetchLineHistory.map { key, versions in
+            let ruleKey = scoping[key] ?? key
+            let mapped = versions.map { raw -> String in
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                let normalized = trimmed.isEmpty ? "direct" : trimmed
+                let scopedLine = scoping[normalized] ?? normalized
+                return lineIDs[scopedLine] ?? scopedLine
+            }
+            return (ruleKey, Set(mapped))
+        }, uniquingKeysWith: { a, _ in a })
+        for rule in seed.ruleSets where rule.type == "url" {
+            guard let shipped = fetchHistory[rule.id],
+                  let index = draft.ruleSets.firstIndex(where: { $0.id == rule.id && $0.type == "url" }) else {
+                continue
+            }
+            let targetTrimmed = rule.fetchLineID.trimmingCharacters(in: .whitespaces)
+            let target = targetTrimmed.isEmpty ? "direct" : targetTrimmed
+            let currentTrimmed = draft.ruleSets[index].fetchLineID.trimmingCharacters(in: .whitespaces)
+            let current = currentTrimmed.isEmpty ? "direct" : currentTrimmed
+            guard current != target else { continue }
+            if shipped.contains(current) {
+                draft.ruleSets[index].fetchLineID = target
+            } else {
+                appLog("seed: \(name) kept the user's edits to rule \(rule.id) fetch line")
             }
         }
         // Scenarios added later follow the names the Profile's own Scenarios use: a seed that
@@ -407,6 +435,8 @@ struct SeedProfile: Equatable {
     var sourceRuleSetIDs: [String] = []
     /// Source rule ID -> content earlier revisions shipped (rule_set_history).
     var shippedRuleContents: [String: [ShippedRuleContent]] = [:]
+    /// Source URL rule ID -> fetch line IDs earlier revisions shipped (rule_set_fetch_line_history).
+    var shippedRuleFetchLineIDs: [String: [String]] = [:]
     var sourceLineIDs: [String] = []
     /// Source Scenario ID -> routing earlier revisions shipped, on source IDs (scenario_history).
     var shippedScenarioRoutings: [String: [ShippedScenarioRouting]] = [:]
@@ -417,6 +447,19 @@ struct SeedProfile: Equatable {
         let ids = Dictionary(uniqueKeysWithValues: zip(sourceRuleSetIDs, imported.ruleSets.map(\.id)))
         return Dictionary(shippedRuleContents.compactMap { key, value in ids[key].map { ($0, value) } },
                           uniquingKeysWith: { a, _ in a })
+    }
+
+    /// The URL rule fetch-line history keyed and expressed in the IDs the import gave the seed.
+    func ruleSetFetchLineHistory(in imported: Profile) -> [String: [String]] {
+        guard !shippedRuleFetchLineIDs.isEmpty,
+              sourceRuleSetIDs.count == imported.ruleSets.count,
+              sourceLineIDs.count == imported.lines.count else { return [:] }
+        let rules = Dictionary(uniqueKeysWithValues: zip(sourceRuleSetIDs, imported.ruleSets.map(\.id)))
+        var lines = Dictionary(uniqueKeysWithValues: zip(sourceLineIDs, imported.lines.map(\.id)))
+        lines["direct"] = lines["direct"] ?? "direct"
+        return Dictionary(shippedRuleFetchLineIDs.compactMap { key, versions in
+            rules[key].map { ($0, versions.map { lines[$0] ?? $0 }) }
+        }, uniquingKeysWith: { a, _ in a })
     }
 
     /// The Scenario history keyed and expressed in the IDs the import gave the seed, matched by position.
@@ -501,6 +544,25 @@ struct SeedProfile: Equatable {
             }
             let lines = (object["lines"] as? [[String: Any]]) ?? []
             let lineIDs = lines.compactMap { $0["id"] as? String }
+            var shippedFetchLines: [String: [String]] = [:]
+            if let raw = root["rule_set_fetch_line_history"] {
+                guard let entries = raw as? [String: [Any]] else { throw ProfileLibraryError.invalid("无效的规则获取线路历史") }
+                for (ruleID, rawVersions) in entries {
+                    guard rules.contains(where: { $0["id"] as? String == ruleID && $0["type"] as? String == "url" }) else {
+                        throw ProfileLibraryError.invalid("规则获取线路历史指向不存在的远程规则")
+                    }
+                    shippedFetchLines[ruleID] = try rawVersions.map { item in
+                        guard let rawLineID = item as? String else {
+                            throw ProfileLibraryError.invalid("无效的规则获取线路历史")
+                        }
+                        let lineID = rawLineID.trimmingCharacters(in: .whitespaces)
+                        guard !lineID.isEmpty, lineID == "direct" || lineIDs.contains(lineID) else {
+                            throw ProfileLibraryError.invalid("规则获取线路历史指向不存在的线路")
+                        }
+                        return lineID
+                    }
+                }
+            }
             var routings: [String: [ShippedScenarioRouting]] = [:]
             if let raw = root["scenario_history"] {
                 guard let entries = raw as? [String: [Any]] else { throw ProfileLibraryError.invalid("无效的场景历史") }
@@ -521,6 +583,7 @@ struct SeedProfile: Equatable {
                                revision: root["revision"] as? Int, sourceScenarioIDs: ids, regions: regions,
                                sourceRuleSetIDs: ruleIDs.count == rules.count ? ruleIDs : [],
                                shippedRuleContents: shipped,
+                               shippedRuleFetchLineIDs: shippedFetchLines,
                                sourceLineIDs: lineIDs.count == lines.count ? lineIDs : [],
                                shippedScenarioRoutings: routings)
         }

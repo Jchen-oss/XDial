@@ -11,6 +11,7 @@ import Foundation
 ///   "revision": 1,
 ///   "region_scenarios": { "US": "场景 ID", "*": "其它地区用的场景 ID" },
 ///   "rule_set_history": { "手动规则 ID": [{ "domains": […], "cidrs": […] }] },
+///   "rule_set_fetch_line_history": { "远程规则 ID": ["direct"] },
 ///   "scenario_history": { "场景 ID": [{ "default_line_id": "…", "bindings": [{ "rule_set_id": "…", "line_id": "…" }] }] },
 ///   "profile": { …与「导出配置」里的 profile 相同，不得包含账号密码… }
 /// }
@@ -84,6 +85,27 @@ struct MobileSeed: Equatable, Sendable {
                 }
             }
         }
+        // 预置改过获取线路的远程规则，记着之前各版发过的线路 ID，只用来判断用户有没有改过。
+        var fetchLineHistory: [String: [String]] = [:]
+        if let raw = root["rule_set_fetch_line_history"] {
+            guard let entries = raw as? [String: [Any]] else { throw MobileConfigurationError.unsupportedFormat }
+            let lineIDs = Set(profile.lines.map(\.id))
+            for (ruleID, rawVersions) in entries {
+                guard profile.ruleSets.contains(where: { $0.id == ruleID && $0.type == "url" }) else {
+                    throw MobileConfigurationError.unsupportedFormat
+                }
+                fetchLineHistory[ruleID] = try rawVersions.map { item in
+                    guard let rawLineID = item as? String else {
+                        throw MobileConfigurationError.unsupportedFormat
+                    }
+                    let lineID = rawLineID.trimmingCharacters(in: .whitespaces)
+                    guard !lineID.isEmpty, lineID == "direct" || lineIDs.contains(lineID) else {
+                        throw MobileConfigurationError.unsupportedFormat
+                    }
+                    return lineID
+                }
+            }
+        }
         // 预置改过路由的场景，记着之前各版发过的默认出口和规则绑定，同样只用来判断用户有没有改过。
         var scenarioHistory: [String: [ShippedScenarioRouting]] = [:]
         if let raw = root["scenario_history"] {
@@ -106,6 +128,7 @@ struct MobileSeed: Equatable, Sendable {
         }
         return MobileSeed(
             profileSeed: ProfileSeed(profile: profile, revision: revision.intValue, ruleSetHistory: history,
+                                     ruleSetFetchLineHistory: fetchLineHistory,
                                      scenarioHistory: scenarioHistory),
             regionScenarios: regions
         )

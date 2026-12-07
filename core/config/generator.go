@@ -48,7 +48,10 @@ const (
 	MobileDirectDNSTag = mobileDirectDNSTag
 	// TransparentNativeDNSTag is exported so isolated Direct RuleSet refresh
 	// sessions use the same macOS-native resolver contract as Direct traffic.
-	TransparentNativeDNSTag       = "xdial-native-dns"
+	TransparentNativeDNSTag = "xdial-native-dns"
+	// TransparentEnterpriseDNSTag is exported so AnyConnect RuleSet refresh
+	// sessions resolve through the active AnyConnect DNS transport.
+	TransparentEnterpriseDNSTag   = transparentEnterpriseDNSTag
 	tailnetSingleLabelDomainRegex = `^[^.]+$`
 	minAnyTLSDurationSeconds      = 6
 	maxAnyTLSDurationSeconds      = 3600
@@ -601,6 +604,10 @@ func generateSingBox(
 		routeRules = buildNESystemRouteRules()
 	}
 	ruleSetResources := sbCollectRuleSets(profile, scenario, subTagMap, validTags)
+	neDirectResolverTag := mobileDirectDNSTag
+	if systemDNS != nil {
+		neDirectResolverTag = mobilePublicDNSTag
+	}
 	acceptanceScenarioRules, ordinaryScenarioRules := buildScenarioRouteRules(
 		profile,
 		scenario,
@@ -619,6 +626,14 @@ func generateSingBox(
 			validTags,
 			transparentIngress.username,
 			transparentIngress.addressFamily,
+		)
+	} else if platform == PlatformNE {
+		acceptanceScenarioRules, ordinaryScenarioRules = buildNEScenarioRouteRules(
+			profile,
+			scenario,
+			subTagMap,
+			validTags,
+			neDirectResolverTag,
 		)
 	}
 
@@ -661,6 +676,11 @@ func generateSingBox(
 			subRules, subSets, err = buildTransparentProxySubscriptionRules(&sub, groupTags)
 			if err != nil {
 				return nil, fmt.Errorf("compile subscription %q transparent proxy rules: %w", sub.ID, err)
+			}
+		} else if platform == PlatformNE {
+			subRules, subSets, err = buildNESubscriptionRules(profile, &sub, groupTags, neDirectResolverTag)
+			if err != nil {
+				return nil, fmt.Errorf("compile subscription %q NE rules: %w", sub.ID, err)
 			}
 		}
 		routeRules = append(routeRules, subRules...)
@@ -712,6 +732,18 @@ func generateSingBox(
 			defaultResolve["strategy"] = strategy
 		}
 		routeRules = append(routeRules, defaultResolve)
+	} else if platform == PlatformNE {
+		defaultResolverTag, defaultStrategy := neResolverForOutbound(profile, defaultTag, neDirectResolverTag)
+		if defaultResolverTag != neDirectResolverTag {
+			defaultResolve := map[string]interface{}{
+				"action": "resolve",
+				"server": defaultResolverTag,
+			}
+			if defaultStrategy != "" {
+				defaultResolve["strategy"] = defaultStrategy
+			}
+			routeRules = append(routeRules, defaultResolve)
+		}
 	}
 
 	route := map[string]interface{}{
@@ -789,6 +821,7 @@ func generateSingBox(
 		if dnsErr != nil {
 			return nil, dnsErr
 		}
+		markLineOwnedFlowAddressCorrection(routeRules, dnsConfig)
 	} else {
 		dnsConfig = buildDNS(
 			enterpriseDNS,
@@ -1337,6 +1370,12 @@ func buildDNS(
 	return config
 }
 
+// NEResolverForOutbound returns the NetworkExtension DNS resolver tag and
+// address-family strategy that buildNEDNS assigns to outTag.
+func NEResolverForOutbound(profile *Profile, outTag, directResolverTag string) (resolverTag, strategy string) {
+	return neResolverForOutbound(profile, outTag, directResolverTag)
+}
+
 func neResolverForOutbound(profile *Profile, outTag, directResolverTag string) (resolverTag, strategy string) {
 	if outTag == "direct" || selectedGroupUsesDirect(profile, outTag) {
 		return directResolverTag, ""
@@ -1471,6 +1510,31 @@ func buildNEDNS(
 				}
 				rules = append(rules, rule)
 			}
+		}
+
+		// Register resolvers for active URL rule sets' fetch lines so background
+		// RefreshRuleSet can reuse the running engine without altering user DNS
+		// routing rules.
+		seenRuleSetSource := make(map[string]bool)
+		for index := range scenario.Bindings {
+			ruleSet := profile.FindRuleSet(scenario.Bindings[index].RuleSetID)
+			if ruleSet == nil || !ruleSet.Enabled ||
+				ruleSet.Type != RuleSetTypeURL || seenRuleSetSource[ruleSet.ID] {
+				continue
+			}
+			seenRuleSetSource[ruleSet.ID] = true
+			fetchLineID := ruleSet.EffectiveFetchLineID()
+			var fetchOutTag string
+			if fetchLineID == builtinDirectLineID {
+				fetchOutTag = "direct"
+			} else if line := profile.FindLine(fetchLineID); line != nil && line.Enabled {
+				fetchOutTag = resolveOutboundTag(line)
+			}
+			if fetchOutTag == "" || !validTags[fetchOutTag] {
+				continue
+			}
+			fetchResolverTag, _ := neResolverForOutbound(profile, fetchOutTag, directResolverTag)
+			ensureResolver(fetchResolverTag, fetchOutTag)
 		}
 
 		for _, sub := range profile.Subscriptions {
@@ -2214,6 +2278,91 @@ func transparentProxyResolverTag(ruleSet *RuleSet, outTag string) string {
 		return transparentEnterpriseDNSTag
 	}
 	return desktopProxyDNSTag(outTag)
+}
+
+func buildNEScenarioRouteRules(
+	profile *Profile,
+	scenario *Scenario,
+	subTagMap map[string]string,
+	validTags map[string]bool,
+	directResolverTag string,
+) (acceptanceRules []map[string]interface{}, ordinaryRules []map[string]interface{}) {
+	for index := range scenario.Bindings {
+		binding := &scenario.Bindings[index]
+		ruleSet := profile.FindRuleSet(binding.RuleSetID)
+		if ruleSet == nil || !ruleSet.Enabled {
+			continue
+		}
+		outTag := bindingOutboundTag(profile, binding, subTagMap, validTags)
+		if outTag == "" {
+			continue
+		}
+		routeRule := buildRouteRule(ruleSet, outTag)
+		if routeRule == nil {
+			continue
+		}
+		if isConnectivityAcceptanceRuleSetID(ruleSet.ID) {
+			acceptanceRules = append(acceptanceRules, routeRule)
+			continue
+		}
+		// Line-owned non-Direct rules emit a preceding resolve action so that
+		// flows carrying an app-supplied IPv6 or Underlay-forged IP (e.g. from
+		// HTTPDNS or pre-tunnel cache) with a sniffed TLS/QUIC/HTTP domain are
+		// re-resolved from the matched Line's resolver and address family
+		// before dialing (for AnyConnect: IPv4-only).
+		resolverTag, strategy := neResolverForOutbound(profile, outTag, directResolverTag)
+		if resolverTag != directResolverTag {
+			if resolveRule := buildNEResolveRule(ruleSet, resolverTag, strategy); resolveRule != nil {
+				ordinaryRules = append(ordinaryRules, resolveRule)
+			}
+		}
+		ordinaryRules = append(ordinaryRules, routeRule)
+	}
+	return acceptanceRules, ordinaryRules
+}
+
+func buildNEResolveRule(
+	ruleSet *RuleSet,
+	resolverTag string,
+	strategy string,
+) map[string]interface{} {
+	var rule map[string]interface{}
+	switch ruleSet.Type {
+	case RuleSetTypeNative:
+		if !nativeRuleDomainOnly(ruleSet.NativeRule) {
+			return nil
+		}
+		rule = map[string]interface{}{
+			"rule_set": sbRuleSetTag(ruleSet),
+			"action":   "resolve",
+			"server":   resolverTag,
+		}
+	case RuleSetTypeManual:
+		if len(ruleSet.Domains) == 0 || (ruleSet.Invert && len(ruleSet.CIDRs) > 0) {
+			return nil
+		}
+		rule = map[string]interface{}{
+			"domain_suffix": ruleSet.Domains,
+			"action":        "resolve",
+			"server":        resolverTag,
+		}
+	case RuleSetTypeURL:
+		if ruleSet.RuntimeMatchKind != RuleSetMatchDomain {
+			return nil
+		}
+		rule = map[string]interface{}{
+			"rule_set": sbRuleSetTag(ruleSet),
+			"action":   "resolve",
+			"server":   resolverTag,
+		}
+	default:
+		return nil
+	}
+	applyRuleSetInvert(rule, ruleSet)
+	if strategy != "" {
+		rule["strategy"] = strategy
+	}
+	return rule
 }
 
 func buildScenarioRouteRules(
@@ -3094,6 +3243,38 @@ func buildSubscriptionRules(sub *Subscription, groupTags map[string]string) ([]m
 	rules := make([]map[string]interface{}, 0, len(compiled))
 	for _, rule := range compiled {
 		rules = append(rules, subRouteRule(rule.matchKey, rule.values, rule.outTag))
+	}
+	return rules, sets, nil
+}
+
+func buildNESubscriptionRules(
+	profile *Profile,
+	sub *Subscription,
+	groupTags map[string]string,
+	directResolverTag string,
+) ([]map[string]interface{}, []map[string]interface{}, error) {
+	compiled, sets, err := collectSubscriptionRules(sub, groupTags)
+	if err != nil {
+		return nil, nil, err
+	}
+	var rules []map[string]interface{}
+	for _, rule := range compiled {
+		route := subRouteRule(rule.matchKey, rule.values, rule.outTag)
+		if rule.domain && rule.outTag != rejectTag {
+			resolverTag, strategy := neResolverForOutbound(profile, rule.outTag, directResolverTag)
+			if resolverTag != directResolverTag {
+				resolveRule := map[string]interface{}{
+					rule.matchKey: rule.values,
+					"action":      "resolve",
+					"server":      resolverTag,
+				}
+				if strategy != "" {
+					resolveRule["strategy"] = strategy
+				}
+				rules = append(rules, resolveRule)
+			}
+		}
+		rules = append(rules, route)
 	}
 	return rules, sets, nil
 }

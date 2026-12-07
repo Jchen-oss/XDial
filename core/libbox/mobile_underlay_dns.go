@@ -74,12 +74,14 @@ type underlayLookupResult struct {
 type mobileUnderlayDNSTransport struct {
 	dns.TransportAdapter
 
-	networkManager   adapter.NetworkManager
-	transportManager adapter.DNSTransportManager
-	fallbackTag      string
-	fallback         adapter.DNSTransport
-	lookup           func(ctx context.Context, interfaceIndex int, question mDNS.Question, timeout time.Duration) (underlayLookupResult, error)
-	interfaceIndex   func() int
+	networkManager     adapter.NetworkManager
+	transportManager   adapter.DNSTransportManager
+	fallbackTag        string
+	fallback           adapter.DNSTransport
+	diag               *runtimeDiagnostics
+	lookup             func(ctx context.Context, interfaceIndex int, question mDNS.Question, timeout time.Duration) (underlayLookupResult, error)
+	interfaceIndex     func() int
+	interfaceAddresses func() []netip.Prefix
 }
 
 func registerMobileUnderlayDNSTransport(registry *dns.TransportRegistry) {
@@ -106,6 +108,7 @@ func newMobileUnderlayDNSTransport(
 		networkManager:   service.FromContext[adapter.NetworkManager](ctx),
 		transportManager: service.FromContext[adapter.DNSTransportManager](ctx),
 		fallbackTag:      fallbackTag,
+		diag:             service.FromContext[*runtimeDiagnostics](ctx),
 	}, nil
 }
 
@@ -134,18 +137,22 @@ func (t *mobileUnderlayDNSTransport) Close() error {
 
 func (t *mobileUnderlayDNSTransport) Reset() {}
 
-func (t *mobileUnderlayDNSTransport) currentInterfaceIndex() int {
+func (t *mobileUnderlayDNSTransport) currentInterfaceSnapshot() (int, []netip.Prefix) {
 	if t.interfaceIndex != nil {
-		return t.interfaceIndex()
+		var addresses []netip.Prefix
+		if t.interfaceAddresses != nil {
+			addresses = t.interfaceAddresses()
+		}
+		return t.interfaceIndex(), addresses
 	}
 	if t.networkManager == nil {
-		return 0
+		return 0, nil
 	}
 	iface := t.networkManager.DefaultNetworkInterface()
 	if iface == nil || iface.Index <= 0 {
-		return 0
+		return 0, nil
 	}
-	return iface.Index
+	return iface.Index, iface.Addresses
 }
 
 func (t *mobileUnderlayDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
@@ -174,22 +181,61 @@ func (t *mobileUnderlayDNSTransport) ExchangeAsync(
 
 func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	question := message.Question[0]
-	ifaceIndex := t.currentInterfaceIndex()
+	if t.diag != nil {
+		t.diag.underlayDNSQueries.Add(1)
+	}
+	ifaceIndex, ifaceAddresses := t.currentInterfaceSnapshot()
 	if ifaceIndex <= 0 {
 		// Never fall back to kDNSServiceInterfaceIndexAny (0), which would route
 		// back into the Network Extension's 198.18.0.2 DNS and loop.
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+		}
 		return nil, errMobileUnderlayDNSUnavailable
+	}
+	// Because NEPacketTunnelNetworkSettings always attaches fd00::1 + ::/0 to
+	// capture IPv6 fail-closed, iOS apps emit AAAA queries even when the live
+	// physical Underlay only has IPv4 (or IPv4 + fe80:: / ULA fc00::/7).
+	// - IPv4-only (no global IPv6 and no ULA): answer NODATA immediately instead
+	//   of returning unreachable AAAA records or stalling on a broken IPv6 path.
+	// - IPv4 + ULA (no global IPv6): still consult the underlay resolver so local
+	//   ULA IPv6 destinations stay resolvable, while filtering out unreachable
+	//   public global unicast AAAA answers.
+	// - Dual-stack (e.g. 5G with 2000::/3), IPv6-only, and unknown address sets
+	//   remain untouched.
+	filterGlobalAAAA := false
+	if question.Qclass == mDNS.ClassINET && question.Qtype == mDNS.TypeAAAA {
+		hasIPv4, hasGlobalIPv6, hasULAIPv6 := interfaceAddressFamilyCapability(ifaceAddresses)
+		if hasIPv4 && !hasGlobalIPv6 {
+			if !hasULAIPv6 {
+				if t.diag != nil {
+					t.diag.underlayDNSSuppressedAAAA.Add(1)
+				}
+				return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+			}
+			filterGlobalAAAA = true
+		}
 	}
 	semaphore, timeout := mobileUnderlayQueryBudget(question)
 	select {
 	case semaphore <- struct{}{}:
 		defer func() { <-semaphore }()
 	case <-ctx.Done():
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+			if isDiagnosticTimeoutError(ctx.Err()) {
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
+		}
 		return nil, ctx.Err()
 	}
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			if t.diag != nil {
+				t.diag.underlayDNSErrors.Add(1)
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
 			return nil, ctx.Err()
 		}
 		if remaining < timeout {
@@ -209,19 +255,86 @@ func (t *mobileUnderlayDNSTransport) exchangeScoped(ctx context.Context, message
 		if errors.Is(err, errMobileUnderlayDNSNoData) {
 			return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
 		}
+		if t.diag != nil {
+			t.diag.underlayDNSErrors.Add(1)
+			if isDiagnosticTimeoutError(err) {
+				t.diag.underlayDNSTimeouts.Add(1)
+			}
+		}
 		return nil, err
 	}
 	if len(result.records) > 0 {
+		records := result.records
+		if filterGlobalAAAA {
+			filtered, dropped, remainingAAAA := filterGlobalAAAARecords(records)
+			if dropped {
+				if t.diag != nil {
+					t.diag.underlayDNSSuppressedAAAA.Add(1)
+				}
+				if remainingAAAA == 0 {
+					return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+				}
+				records = filtered
+			}
+		}
 		response := new(mDNS.Msg).SetReply(message)
 		response.RecursionAvailable = true
-		response.Answer = result.records
+		response.Answer = records
 		return response, nil
+	}
+	addresses := result.addresses
+	if filterGlobalAAAA {
+		filtered, dropped := filterGlobalAAAAAddresses(addresses)
+		if dropped {
+			if t.diag != nil {
+				t.diag.underlayDNSSuppressedAAAA.Add(1)
+			}
+			if len(filtered) == 0 {
+				return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+			}
+			addresses = filtered
+		}
 	}
 	ttl := result.ttl
 	if ttl == 0 {
 		ttl = boxC.DefaultDNSTTL
 	}
-	return dns.FixedResponse(message.Id, question, result.addresses, ttl), nil
+	return dns.FixedResponse(message.Id, question, addresses, ttl), nil
+}
+
+func isPublicGlobalIPv6(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsValid() && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate()
+}
+
+func filterGlobalAAAAAddresses(addresses []netip.Addr) ([]netip.Addr, bool) {
+	var filtered []netip.Addr
+	dropped := false
+	for _, addr := range addresses {
+		if isPublicGlobalIPv6(addr) {
+			dropped = true
+			continue
+		}
+		filtered = append(filtered, addr)
+	}
+	return filtered, dropped
+}
+
+func filterGlobalAAAARecords(records []mDNS.RR) ([]mDNS.RR, bool, int) {
+	filtered := make([]mDNS.RR, 0, len(records))
+	dropped := false
+	remainingAAAA := 0
+	for _, rr := range records {
+		if aaaa, ok := rr.(*mDNS.AAAA); ok {
+			if addr, valid := netip.AddrFromSlice(aaaa.AAAA); valid && isPublicGlobalIPv6(addr) {
+				dropped = true
+				continue
+			}
+			remainingAAAA++
+		}
+		filtered = append(filtered, rr)
+	}
+	return filtered, dropped, remainingAAAA
 }
 
 var _ adapter.DNSTransport = (*mobileUnderlayDNSTransport)(nil)
