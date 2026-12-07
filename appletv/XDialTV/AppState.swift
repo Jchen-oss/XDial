@@ -574,10 +574,14 @@ final class AppState: ObservableObject {
     /// 本次启动还没处理过「打开后自动连接」。每次启动只用一次；用户先点了连接或断开就作废，
     /// 之后切换前后台、重新渲染首页都不会再发起连接。
     private var openConnectPending = false
-    /// 新设备第一次从 iCloud 拿到配置，还没按它连接。用户先点了连接或断开就作废。
-    private var cloudSetupConnectPending = false
-    /// Apple TV 拿到第一份 iCloud 配置后直接连接，观众不用再按「连接」。
-    private let connectsAfterFirstCloudConfiguration: Bool
+    private enum CloudSetupConnection {
+        case awaitingConfiguration, pending, finished
+    }
+    @Published private var cloudSetupConnection: CloudSetupConnection
+    @Published var cloudSetupForegroundActive = false
+    var cloudSetupConnectionReady: Bool {
+        cloudSetupConnection == .pending && cloudSetupForegroundActive && dataUseNoticeAccepted
+    }
     #if os(tvOS)
     static let platformConnectsAfterFirstCloudConfiguration = true
     #else
@@ -1261,7 +1265,7 @@ final class AppState: ObservableObject {
         self.tunnelManager = tunnelManager
         self.tailscaleSetupRuntime = tailscaleSetupRuntime
         self.persistence = persistence
-        self.connectsAfterFirstCloudConfiguration = connectsAfterFirstCloudConfiguration
+        self.cloudSetupConnection = connectsAfterFirstCloudConfiguration ? .awaitingConfiguration : .finished
         self.cloudSync = ConfigurationSync(defaults: persistence.defaults)
         self.seed = seed
 
@@ -1436,7 +1440,7 @@ final class AppState: ObservableObject {
 
     func cancelPendingLaunchConnection() {
         openConnectPending = false
-        cloudSetupConnectPending = false
+        if cloudSetupConnection != .finished { cloudSetupConnection = .finished }
     }
 
     /// 打开 XDial 后自动连接一次。首页在 App 回到前台、读完系统里的连接状态并按网络选好场景后调用。
@@ -1501,8 +1505,7 @@ final class AppState: ObservableObject {
 
     func connect(origin: ConnectionTimeline.StartOrigin = .user) {
         if origin != .launch && origin != .updateRecovery {
-            openConnectPending = false
-            cloudSetupConnectPending = false
+            cancelPendingLaunchConnection()
             tunnelManager?.clearPendingAppUpdateRecovery()
         }
         guard dataUseNoticeAccepted else {
@@ -1587,8 +1590,7 @@ final class AppState: ObservableObject {
     // MARK: - Connect
 
     func disconnect() {
-        openConnectPending = false
-        cloudSetupConnectPending = false
+        cancelPendingLaunchConnection()
         tunnelManager?.clearPendingAppUpdateRecovery()
         if !persistenceRequiresRecovery { engine.lastError = nil }
         disconnectRequested = engine.status != "disconnected"
@@ -3539,8 +3541,8 @@ extension AppState {
             throw CloudSyncIssue(engine.lastError ?? "无法保存配置 · Save failed")
         }
         applyCloudPreferences(archive.settings)
-        if firstConfiguration && connectsAfterFirstCloudConfiguration {
-            cloudSetupConnectPending = true
+        if firstConfiguration && cloudSetupConnection == .awaitingConfiguration {
+            cloudSetupConnection = .pending
         }
     }
 
@@ -3548,11 +3550,10 @@ extension AppState {
     /// 失败交给已有的掉线重连规则。
     @discardableResult
     func connectAfterFirstCloudConfiguration() async -> Bool {
-        guard cloudSetupConnectPending else { return false }
+        guard cloudSetupConnectionReady, !Task.isCancelled else { return false }
         await refreshTunnelProfileStatusAndWait()
-        // 等待期间用户可能已经点了连接或断开，那就以用户为准。
-        guard cloudSetupConnectPending, !Task.isCancelled else { return false }
-        cloudSetupConnectPending = false
+        guard cloudSetupConnectionReady, !Task.isCancelled else { return false }
+        cloudSetupConnection = .finished
         guard tunnelManager?.systemOnDemandActive != true,
               AutomaticConnectionPolicy.shouldConnectOnLaunch(
                   enabled: true,

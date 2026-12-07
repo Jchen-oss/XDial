@@ -10,9 +10,6 @@ extension AppState {
         }, apply: { [weak self] archive in
             guard let self else { throw CancellationError() }
             try self.applyCloudConfiguration(archive)
-            #if !os(macOS)
-            Task { await self.connectAfterFirstCloudConfiguration() }
-            #endif
         }, localIsPristine: { [weak self] in
             #if os(macOS)
             false

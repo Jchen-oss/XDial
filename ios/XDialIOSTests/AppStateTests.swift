@@ -347,6 +347,7 @@ private final class RuntimeSpyManager: TunnelManaging {
     private(set) var systemOnDemandSetupSuspensions: [Bool] = []
     var repeatConnectedWhileStopping = false
     var hasPendingAppUpdateRecovery = false
+    var onRefreshProfileStatus: (() -> Void)?
     private(set) var clearPendingAppUpdateRecoveryCount = 0
     private weak var engine: RuntimeSpyEngine?
 
@@ -360,6 +361,7 @@ private final class RuntimeSpyManager: TunnelManaging {
     }
 
     func refreshProfileStatus(completion: @escaping @Sendable (Bool) -> Void) {
+        onRefreshProfileStatus?()
         completion(isProfileInstalled)
     }
 
@@ -3681,12 +3683,14 @@ final class FirstCloudConfigurationTests: XCTestCase {
 
     private func newDevice(
         _ persistence: AppPersistenceContext,
-        connects: Bool = true
+        connects: Bool = true,
+        foregroundActive: Bool = true
     ) -> (AppState, RuntimeSpyEngine, RuntimeSpyManager) {
         let engine = RuntimeSpyEngine()
         let manager = RuntimeSpyManager(engine: engine)
         let app = AppState(engine: engine, tunnelManager: manager, persistence: persistence,
                            connectsAfterFirstCloudConfiguration: connects)
+        app.cloudSetupForegroundActive = foregroundActive
         return (app, engine, manager)
     }
 
@@ -3764,10 +3768,50 @@ final class FirstCloudConfigurationTests: XCTestCase {
         XCTAssertEqual(manager.startCallCount, 0)
     }
 
+    func testWaitsForForegroundWhenCloudConfigurationArrivesInBackground() async throws {
+        let (app, _, manager) = newDevice(makePersistence(), foregroundActive: false)
+        try app.applyCloudConfiguration(cloudCopy())
+        XCTAssertFalse(app.cloudSetupConnectionReady)
+        let inBackground = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(inBackground)
+        XCTAssertEqual(manager.startCallCount, 0)
+
+        app.cloudSetupForegroundActive = true
+        XCTAssertTrue(app.cloudSetupConnectionReady)
+        let inForeground = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertTrue(inForeground)
+        XCTAssertEqual(manager.startCallCount, 1)
+        XCTAssertFalse(app.cloudSetupConnectionReady)
+    }
+
+    func testLeavingForegroundDuringStatusRefreshDoesNotConsumeConnection() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        try app.applyCloudConfiguration(cloudCopy())
+        manager.onRefreshProfileStatus = { app.cloudSetupForegroundActive = false }
+        let interrupted = await app.connectAfterFirstCloudConfiguration()
+        manager.onRefreshProfileStatus = nil
+        XCTAssertFalse(interrupted)
+        XCTAssertEqual(manager.startCallCount, 0)
+
+        app.cloudSetupForegroundActive = true
+        let resumed = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(manager.startCallCount, 1)
+    }
+
     func testUserDisconnectBeforeTheDecisionWins() async throws {
         let (app, _, manager) = newDevice(makePersistence())
         try app.applyCloudConfiguration(cloudCopy())
         app.disconnect()
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+    }
+
+    func testUserDisconnectWhileWaitingForCloudConfigurationWins() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        app.disconnect()
+        try app.applyCloudConfiguration(cloudCopy())
         let started = await app.connectAfterFirstCloudConfiguration()
         XCTAssertFalse(started)
         XCTAssertEqual(manager.startCallCount, 0)
