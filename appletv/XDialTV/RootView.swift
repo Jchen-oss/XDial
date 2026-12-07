@@ -56,6 +56,12 @@ struct RootView: View {
             guard scenePhase == .active else { return }
             _ = await app.connectAfterOpeningIfWanted()
         }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            app.cloudSetupForegroundActive = phase == .active
+        }
+        .task(id: app.cloudSetupConnectionReady) {
+            _ = await app.connectAfterFirstCloudConfiguration()
+        }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
             Task { await app.retryPendingAppUpdateRecoveryIfNeeded() }

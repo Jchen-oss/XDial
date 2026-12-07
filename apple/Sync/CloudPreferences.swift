@@ -10,6 +10,12 @@ extension AppState {
         }, apply: { [weak self] archive in
             guard let self else { throw CancellationError() }
             try self.applyCloudConfiguration(archive)
+        }, localIsPristine: { [weak self] in
+            #if os(macOS)
+            false
+            #else
+            self?.hasNeverSavedConfiguration ?? false
+            #endif
         })
     }
 

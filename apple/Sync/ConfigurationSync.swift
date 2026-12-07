@@ -87,6 +87,7 @@ final class ConfigurationSync: ObservableObject {
     private let defaults: UserDefaults
     private var capture: (() throws -> CloudConfiguration)?
     private var apply: ((CloudConfiguration) throws -> Void)?
+    private var localIsPristine: () -> Bool = { false }
     private var timer: Task<Void, Never>?
     private var accountChanges: Task<Void, Never>?
     private var generation = UUID()
@@ -109,12 +110,37 @@ final class ConfigurationSync: ObservableObject {
         set { defaults.set(newValue, forKey: prefix + "marker") }
     }
 
+    /// `localIsPristine` reports that this device has never saved a configuration of its
+    /// own (only the bundled defaults or company preset). Such a device adopts the cloud
+    /// copy on its first sync and never uploads its defaults.
     func configure(noticeAccepted: Bool, capture: @escaping () throws -> CloudConfiguration,
-                   apply: @escaping (CloudConfiguration) throws -> Void) {
+                   apply: @escaping (CloudConfiguration) throws -> Void,
+                   localIsPristine: @escaping () -> Bool = { false }) {
         self.capture = capture
         self.apply = apply
+        self.localIsPristine = localIsPristine
         self.noticeAccepted = noticeAccepted
         restartSync()
+    }
+
+    struct Comparison: Equatable {
+        var changedHere: Bool
+        var changedThere: Bool
+        /// Nothing in iCloud yet and nothing of this device's own to share.
+        var waitsForCloud: Bool
+    }
+
+    /// Compares this device with the cloud record against the last synced checkpoint.
+    /// A device that has never synced normally counts as changed on both sides and asks
+    /// which copy to keep; a pristine one has no edits to lose, so it takes the cloud copy.
+    static func compare(marker: [String: String], cloudTag: String?, localHash: String,
+                        localIsPristine: Bool) -> Comparison {
+        let firstSyncOfDefaults = marker["tag"] == nil && localIsPristine
+        return Comparison(
+            changedHere: !firstSyncOfDefaults && marker["hash"] != localHash,
+            changedThere: marker["tag"] != cloudTag,
+            waitsForCloud: firstSyncOfDefaults && cloudTag == nil
+        )
     }
 
     func acceptNotice() {
@@ -204,12 +230,19 @@ final class ConfigurationSync: ObservableObject {
             let local = try capture()
             let localHash = try digest(local)
             let tag = record.recordChangeTag
-            let changedHere = marker["hash"] != localHash
-            let changedThere = marker["tag"] != tag
+            let comparison = Self.compare(marker: marker, cloudTag: tag, localHash: localHash,
+                                          localIsPristine: localIsPristine())
+            let changedHere = comparison.changedHere
+            let changedThere = comparison.changedThere
             if tag == nil && marker["tag"] != nil {
                 setEnabled(false)
                 marker = [:]
                 message = "Cloud copy removed · 云端配置已删除，请重新开启同步"
+                return
+            }
+            if comparison.waitsForCloud {
+                // Uploading bundled defaults would make the first real device ask which copy to keep.
+                message = "iCloud 暂无配置 · No configuration in iCloud yet"
                 return
             }
             if conflictTag != tag {

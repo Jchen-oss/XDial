@@ -347,6 +347,7 @@ private final class RuntimeSpyManager: TunnelManaging {
     private(set) var systemOnDemandSetupSuspensions: [Bool] = []
     var repeatConnectedWhileStopping = false
     var hasPendingAppUpdateRecovery = false
+    var onRefreshProfileStatus: (() -> Void)?
     private(set) var clearPendingAppUpdateRecoveryCount = 0
     private weak var engine: RuntimeSpyEngine?
 
@@ -360,6 +361,7 @@ private final class RuntimeSpyManager: TunnelManaging {
     }
 
     func refreshProfileStatus(completion: @escaping @Sendable (Bool) -> Void) {
+        onRefreshProfileStatus?()
         completion(isProfileInstalled)
     }
 
@@ -3654,6 +3656,178 @@ final class ConnectOnOpenTests: XCTestCase {
         let afterForeground = await app.connectAfterOpeningIfWanted()
         XCTAssertFalse(afterForeground)
         XCTAssertEqual(manager.startCallCount, 1)
+    }
+}
+
+/// 新设备首次从 iCloud 拿到配置：不问保留哪份；Apple TV 直接连接。
+@MainActor
+final class FirstCloudConfigurationTests: XCTestCase {
+    private func makePersistence() -> AppPersistenceContext {
+        let context = AppPersistenceContext.testing(identifier: "first-cloud-" + UUID().uuidString)
+        XCTAssertTrue(context.clearForTesting())
+        addTeardownBlock { XCTAssertTrue(context.clearForTesting()) }
+        context.defaults.set(AppState.dataUseNoticeVersion, forKey: context.dataUseNoticeKey)
+        return context
+    }
+
+    private func cloudCopy() -> CloudConfiguration {
+        var profile = Profile.bootstrap()
+        profile.lines[1].vpnServer = "gateway.example.com"
+        profile.lines[1].vpnUsername = "tester"
+        profile.lines[1].vpnPassword = "secret"
+        profile.scenarios = [Scenario(id: "cloud-scenario", name: "Cloud", defaultLineID: "vpn")]
+        profile.activeScenarioID = "cloud-scenario"
+        profile.ensureConnectivityTestConfiguration()
+        return CloudConfiguration(profile: profile.forCloud, settings: ["connectOnOpen": "false"])
+    }
+
+    private func newDevice(
+        _ persistence: AppPersistenceContext,
+        connects: Bool = true,
+        foregroundActive: Bool = true
+    ) -> (AppState, RuntimeSpyEngine, RuntimeSpyManager) {
+        let engine = RuntimeSpyEngine()
+        let manager = RuntimeSpyManager(engine: engine)
+        let app = AppState(engine: engine, tunnelManager: manager, persistence: persistence,
+                           connectsAfterFirstCloudConfiguration: connects)
+        app.cloudSetupForegroundActive = foregroundActive
+        return (app, engine, manager)
+    }
+
+    func testNeverSyncedDefaultsTakeTheCloudCopyWithoutAsking() {
+        let fresh = ConfigurationSync.compare(marker: [:], cloudTag: "t1", localHash: "defaults",
+                                              localIsPristine: true)
+        XCTAssertEqual(fresh, .init(changedHere: false, changedThere: true, waitsForCloud: false))
+
+        // 本机已有自己的配置、从没同步过：仍然让用户选。
+        let edited = ConfigurationSync.compare(marker: [:], cloudTag: "t1", localHash: "mine",
+                                               localIsPristine: false)
+        XCTAssertEqual(edited, .init(changedHere: true, changedThere: true, waitsForCloud: false))
+
+        // iCloud 还没有配置：默认值不上传，等别的设备。
+        let empty = ConfigurationSync.compare(marker: [:], cloudTag: nil, localHash: "defaults",
+                                              localIsPristine: true)
+        XCTAssertTrue(empty.waitsForCloud)
+
+        // 同步过的设备照旧比较检查点。
+        let synced = ConfigurationSync.compare(marker: ["tag": "t1", "hash": "h"], cloudTag: "t2",
+                                               localHash: "h2", localIsPristine: true)
+        XCTAssertEqual(synced, .init(changedHere: true, changedThere: true, waitsForCloud: false))
+    }
+
+    func testFreshInstallIsPristineAndCanBeCaptured() throws {
+        let (app, _, _) = newDevice(makePersistence())
+        XCTAssertTrue(app.hasNeverSavedConfiguration)
+        XCTAssertNoThrow(try app.cloudConfiguration())
+        XCTAssertTrue(app.save())
+        XCTAssertFalse(app.hasNeverSavedConfiguration)
+    }
+
+    func testFreshCompanyPresetInstallIsPristineAndCanBeCaptured() throws {
+        let example = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Examples/Seed.example.json")
+        let seed = try MobileSeed.decode(Data(contentsOf: example))
+        let app = AppState(engine: RuntimeSpyEngine(), persistence: makePersistence(),
+                           seed: seed.profileSeed, connectsAfterFirstCloudConfiguration: true)
+        XCTAssertTrue(app.hasCompanyPreset)
+        XCTAssertTrue(app.hasNeverSavedConfiguration)
+        XCTAssertNoThrow(try app.cloudConfiguration())
+    }
+
+    func testTVConnectsOnceAfterItsFirstCloudConfiguration() async throws {
+        let persistence = makePersistence()
+        let (app, engine, manager) = newDevice(persistence)
+        try app.applyCloudConfiguration(cloudCopy())
+        XCTAssertFalse(app.hasNeverSavedConfiguration)
+        XCTAssertTrue(app.canConnect, app.activeConfigurationIssues.joined(separator: "\n"))
+
+        // 云端「打开即连接」是关的，也不影响这一次。
+        XCTAssertFalse(app.connectOnOpenEnabled)
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertTrue(started)
+        XCTAssertEqual(manager.startCallCount, 1)
+        XCTAssertEqual(manager.lastOrigin, .launch)
+
+        engine.setStatus("disconnected")
+        let again = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(again)
+        // 之后的云端更新不再触发连接。
+        try app.applyCloudConfiguration(cloudCopy())
+        let later = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(later)
+        XCTAssertEqual(manager.startCallCount, 1)
+    }
+
+    func testDeviceWithItsOwnConfigurationDoesNotConnect() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        XCTAssertTrue(app.save())
+        try app.applyCloudConfiguration(cloudCopy())
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+    }
+
+    func testWaitsForForegroundWhenCloudConfigurationArrivesInBackground() async throws {
+        let (app, _, manager) = newDevice(makePersistence(), foregroundActive: false)
+        try app.applyCloudConfiguration(cloudCopy())
+        XCTAssertFalse(app.cloudSetupConnectionReady)
+        let inBackground = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(inBackground)
+        XCTAssertEqual(manager.startCallCount, 0)
+
+        app.cloudSetupForegroundActive = true
+        XCTAssertTrue(app.cloudSetupConnectionReady)
+        let inForeground = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertTrue(inForeground)
+        XCTAssertEqual(manager.startCallCount, 1)
+        XCTAssertFalse(app.cloudSetupConnectionReady)
+    }
+
+    func testLeavingForegroundDuringStatusRefreshDoesNotConsumeConnection() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        try app.applyCloudConfiguration(cloudCopy())
+        manager.onRefreshProfileStatus = { app.cloudSetupForegroundActive = false }
+        let interrupted = await app.connectAfterFirstCloudConfiguration()
+        manager.onRefreshProfileStatus = nil
+        XCTAssertFalse(interrupted)
+        XCTAssertEqual(manager.startCallCount, 0)
+
+        app.cloudSetupForegroundActive = true
+        let resumed = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(manager.startCallCount, 1)
+    }
+
+    func testUserDisconnectBeforeTheDecisionWins() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        try app.applyCloudConfiguration(cloudCopy())
+        app.disconnect()
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+    }
+
+    func testUserDisconnectWhileWaitingForCloudConfigurationWins() async throws {
+        let (app, _, manager) = newDevice(makePersistence())
+        app.disconnect()
+        try app.applyCloudConfiguration(cloudCopy())
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+    }
+
+    func testIPhoneOnlyTakesTheConfiguration() async throws {
+        let (app, _, manager) = newDevice(makePersistence(), connects: false)
+        try app.applyCloudConfiguration(cloudCopy())
+        XCTAssertEqual(app.profile.activeScenarioID, "cloud-scenario")
+        let started = await app.connectAfterFirstCloudConfiguration()
+        XCTAssertFalse(started)
+        XCTAssertEqual(manager.startCallCount, 0)
+    }
+
+    func testPlatformDefault() {
+        XCTAssertFalse(AppState.platformConnectsAfterFirstCloudConfiguration)
     }
 }
 
