@@ -12,8 +12,8 @@ final class ConnectionNoticePresenter: NSObject, UNUserNotificationCenterDelegat
 
 struct ConnectionNoticeSettings: View {
     let chinese: Bool
-    @AppStorage(ConnectionNotice.disconnect.preferenceKey, store: ConnectionNotice.preferences) private var disconnect = false
-    @AppStorage(ConnectionNotice.scenario.preferenceKey, store: ConnectionNotice.preferences) private var scenario = false
+    @AppStorage(ConnectionNotice.disconnectPreferenceKey, store: ConnectionNotice.preferences) private var disconnect = false
+    @AppStorage(ConnectionNotice.scenarioPreferenceKey, store: ConnectionNotice.preferences) private var scenario = false
     #if os(macOS)
     @AppStorage(ConnectionNotice.networkPreferenceKey, store: ConnectionNotice.preferences) private var network = false
     #else
@@ -24,11 +24,18 @@ struct ConnectionNoticeSettings: View {
     @State private var requestFailed = false
 
     var body: some View {
-        Toggle(chinese ? "意外断线时通知" : "Notify on unexpected disconnect", isOn: $disconnect)
+        Toggle(
+            chinese ? "意外断线与重连时通知" : "Notify on unexpected disconnect and reconnect",
+            isOn: Binding(get: { disconnect }, set: { ConnectionNotice.setDisconnectEnabled($0) })
+        )
             .task(id: scenePhase) {
                 denied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
             }
-            .onChange(of: disconnect) { _, enabled in if enabled { requestPermission() } }
+            .onChange(of: disconnect) { _, enabled in
+                if enabled {
+                    requestPermission()
+                }
+            }
         Toggle(chinese ? "场景切换时通知" : "Notify on scenario change", isOn: $scenario)
             .onChange(of: scenario) { _, enabled in if enabled { requestPermission() } }
         #if os(macOS)

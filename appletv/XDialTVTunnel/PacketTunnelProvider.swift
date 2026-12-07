@@ -426,6 +426,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.recordDiagnostic("engine_started")
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: remoteIPv4)
+                        self.postReconnectNoticeIfNeeded(scenarioName: bundle.scenarioName)
                         #endif
                         os_log("startTunnel: engine and tunnel DNS ready",
                                log: self.log, type: .info)
@@ -497,6 +498,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.recordDiagnostic("engine_started")
                         #if os(iOS)
                         self.recordRunningScenario(bundle, remoteAddress: "127.0.0.1")
+                        self.postReconnectNoticeIfNeeded(scenarioName: bundle.scenarioName)
                         #endif
                         os_log("startTunnel: standalone engine ready",
                                log: self.log, type: .info)
@@ -570,15 +572,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 os_log("stopTunnel: reason=%d", log: self?.log ?? .default,
                        type: .info, reason.rawValue)
                 #if os(iOS)
-                if let notice = ConnectionNotice.forTunnelStop(reason, wasRunning: wasRunning,
-                    appRequestedStop: self?.timeline?.appRequestedStop(session: sessionID) == true) {
-                    notice.post { [timeline = self?.timeline] outcome in
+                let appRequestedStop = self?.timeline?.appRequestedStop(session: sessionID) == true
+                if let notice = ConnectionNotice.forTunnelStop(
+                    reason,
+                    wasRunning: wasRunning,
+                    appRequestedStop: appRequestedStop,
+                    reconnecting: Self.hasOnDemandStartEnvelope()
+                ) {
+                    let delay: TimeInterval?
+                    if case let .disconnect(reconnecting) = notice {
+                        ConnectionNotice.markPendingReconnect(sessionID: sessionID)
+                        delay = reconnecting ? nil : ConnectionNotice.foregroundNoticeGracePeriod
+                    } else {
+                        ConnectionNotice.clearPendingReconnect()
+                        delay = nil
+                    }
+                    notice.post(identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID),
+                                delay: delay) { [timeline = self?.timeline] outcome in
                         timeline?.append(session: sessionID, source: .tunnel, stage: "tunnel.disconnect_notice",
                                          result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
                                          detail: outcome.rawValue)
                         stopRecorded.leave()
                     }
                     return
+                }
+                if appRequestedStop || reason == .userInitiated
+                    || reason == .configurationDisabled
+                    || reason == .configurationRemoved
+                    || reason == .providerDisabled {
+                    ConnectionNotice.clearPendingReconnect()
                 }
                 #endif
                 stopRecorded.leave()
@@ -772,6 +794,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             startupStage: diagnosticStage
         ) {
             _ = OnDemandStartEnvelopeStore.clear()
+            #if os(iOS)
+            ConnectionNotice.clearPendingReconnect()
+            #endif
         }
         setLastError(error.localizedDescription)
         recordDiagnostic(diagnosticStage)
@@ -930,7 +955,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         clearRunningScenario()
         // The same secure configuration already started this tunnel successfully.
         // Keep it for the next system reconnect after a transport drop.
-        ConnectionNotice.disconnect.post()
+        let reconnecting = Self.hasOnDemandStartEnvelope()
+        diagnosticLock.lock()
+        let sessionID = timelineSessionID
+        diagnosticLock.unlock()
+        ConnectionNotice.markPendingReconnect(sessionID: sessionID)
+        ConnectionNotice.disconnect(reconnecting: reconnecting).post(
+            identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID),
+            delay: reconnecting ? nil : ConnectionNotice.foregroundNoticeGracePeriod
+        ) { [timeline] outcome in
+            timeline?.append(
+                session: sessionID,
+                source: .tunnel,
+                stage: "tunnel.disconnect_notice",
+                result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
+                detail: outcome.rawValue
+            )
+        }
         #endif
         setLastError(error.localizedDescription)
         recordDiagnostic("runtime_disconnected", detail: "code=\((error as NSError).code) " + ConnectionTimeline.failureKeywords(error.localizedDescription))
@@ -938,6 +979,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         completion?.finish(error)
         cancelTunnelWithError(error)
     }
+
+    #if os(iOS)
+    private static func hasOnDemandStartEnvelope() -> Bool {
+        if case .available = OnDemandStartEnvelopeStore.load() {
+            return true
+        }
+        return false
+    }
+
+    private func postReconnectNoticeIfNeeded(scenarioName: String) {
+        guard ConnectionNotice.consumePendingReconnect() else { return }
+        diagnosticLock.lock()
+        let sessionID = timelineSessionID
+        diagnosticLock.unlock()
+        ConnectionNotice.reconnected.post(scenarioName: scenarioName) { [timeline] outcome in
+            timeline?.append(
+                session: sessionID,
+                source: .tunnel,
+                stage: "tunnel.reconnect_notice",
+                result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
+                detail: outcome.rawValue
+            )
+        }
+    }
+    #endif
 
     // MARK: - handleAppMessage
 

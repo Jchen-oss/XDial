@@ -1069,6 +1069,14 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     private var activeStartAttemptID: String?
     private(set) var activeAcceptancePlan: TunnelAcceptancePlan?
     private var systemOnDemandRequested = false
+    #if os(iOS)
+    private var systemOnDemandPreferencesLoaded = false
+    private var appAutoReconnectEnabled = true
+    private let noticeDefaults: UserDefaults
+    private var providerFailureNotice: ProviderFailureNoticeIncident?
+    private var reconnectScenarioName = ""
+    private var noticeStopRequested = false
+    #endif
     private var systemOnDemandSuspendedForSetup = false
     private var onDemandSaveID: UUID?
     private var pendingOnDemandEnvelope: OnDemandStartEnvelope?
@@ -1115,8 +1123,11 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         recordTimeline("user." + action)
     }
 
-    init(engine: GoEngine? = nil) {
+    init(engine: GoEngine? = nil, noticeDefaults: UserDefaults? = nil) {
         self.engine = engine
+        #if os(iOS)
+        self.noticeDefaults = noticeDefaults ?? ConnectionNotice.preferences
+        #endif
         // 新版本的启动参数只通过 startTunnel(options:) 一次性交付。应用一启动就
         // 清掉旧版留在 App Group 的明文，不能等到用户下次连接才迁移；否则升级后
         // 长期不连接的设备会一直保留旧账号、密码与完整配置。
@@ -1286,10 +1297,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 }
                 self.manager = mine
                 self.isProfileInstalled = (mine != nil)
-                self.systemOnDemandActive = mine?.isOnDemandEnabled == true
-                self.systemOnDemandState = self.systemOnDemandActive
-                    ? .active
-                    : (self.systemOnDemandRequested ? .pending : .disabled)
+                self.applyLoadedSystemOnDemandState(mine?.isOnDemandEnabled == true)
                 self.restoreAcceptancePlanFromSystemProfileIfNeeded(
                     mine?.protocolConfiguration as? NETunnelProviderProtocol
                 )
@@ -1318,6 +1326,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     }
 
     func removeProfile(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        #if os(iOS)
+        discardReconnectNotice()
+        #endif
         onDemandSaveID = nil
         pendingOnDemandEnvelope = nil
         systemOnDemandActive = false
@@ -1353,6 +1364,90 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             }
         }
     }
+
+    func setAppAutoReconnectEnabled(_ enabled: Bool) {
+        #if os(iOS)
+        appAutoReconnectEnabled = enabled
+        if !enabled {
+            cancelReconnectNoticeRecovery()
+        }
+        #endif
+    }
+
+    func applyLoadedSystemOnDemandState(_ enabled: Bool) {
+        systemOnDemandActive = enabled
+        systemOnDemandState = enabled ? .active : (systemOnDemandRequested ? .pending : .disabled)
+        #if os(iOS)
+        systemOnDemandPreferencesLoaded = true
+        if !appAutoReconnectEnabled { cancelReconnectNoticeRecovery() }
+        #endif
+    }
+
+    #if os(iOS)
+    func foregroundReconnectScheduled() {
+        providerFailureNotice?.foregroundWillRetry = true
+        guard let sessionID = ConnectionNotice.pendingReconnectSession(defaults: noticeDefaults) else { return }
+        ConnectionNotice.disconnect(reconnecting: true).post(
+            identifier: ConnectionNotice.tunnelDisconnectIdentifier(sessionID: sessionID)
+        ) { [timeline] outcome in
+            timeline?.append(session: sessionID, source: .app, stage: "app.disconnect_notice",
+                             result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
+                             detail: outcome.rawValue)
+        }
+    }
+
+    func cancelReconnectNoticeRecovery() {
+        guard systemOnDemandPreferencesLoaded, !systemOnDemandActive, onDemandSaveID == nil else { return }
+        providerFailureNotice?.cancelRecovery()
+        ConnectionNotice.clearPendingReconnect(defaults: noticeDefaults)
+    }
+
+    private func discardReconnectNotice() {
+        providerFailureNotice = nil
+        ConnectionNotice.clearPendingReconnect(defaults: noticeDefaults)
+    }
+
+    private func observeProviderFailure(for connection: NEVPNConnection) {
+        guard !noticeStopRequested,
+              let epoch = ConnectionNotice.disconnectPreferenceEpoch(defaults: noticeDefaults) else { return }
+        let incident = ProviderFailureNoticeIncident(preferenceEpoch: epoch, systemWillRetry: systemOnDemandActive)
+        providerFailureNotice = incident
+        let incidentID = incident.id
+        connection.fetchLastDisconnectError { [weak self] error in
+            let failure = error as NSError?
+            let providerFailed = failure?.domain == NEVPNConnectionErrorDomain
+                && failure?.code == NEVPNConnectionError.pluginFailed.rawValue
+            Task { @MainActor in
+                guard let self, self.providerFailureNotice?.id == incidentID else { return }
+                guard providerFailed, ConnectionNotice.disconnectPreferenceEpoch(defaults: self.noticeDefaults) == epoch else {
+                    self.providerFailureNotice = nil
+                    return
+                }
+                self.providerFailureNotice?.confirmFailure().post()
+                self.postProviderRecoveryNoticeIfReady()
+            }
+        }
+    }
+
+    private func postProviderRecoveryNoticeIfReady() {
+        guard let scenarioName = providerFailureNotice?.takeRecoveryNotice() else { return }
+        let epoch = providerFailureNotice?.preferenceEpoch
+        providerFailureNotice = nil
+        guard epoch == ConnectionNotice.disconnectPreferenceEpoch(defaults: noticeDefaults) else { return }
+        ConnectionNotice.reconnected.post(scenarioName: scenarioName)
+    }
+
+    private func recordProviderRecovery() {
+        guard !noticeStopRequested, let incident = providerFailureNotice else { return }
+        var scenarioName = reconnectScenarioName
+        if !incident.foregroundWillRetry,
+           case .available(let envelope) = OnDemandStartEnvelopeStore.load() {
+            scenarioName = envelope.parameters[ScenarioStartParameter.scenarioName] ?? scenarioName
+        }
+        providerFailureNotice?.recordRecovery(scenarioName: scenarioName)
+        postProviderRecoveryNoticeIfReady()
+    }
+    #endif
 
     func setSystemOnDemandEnabled(_ enabled: Bool) {
         systemOnDemandRequested = enabled
@@ -1476,6 +1571,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let keychainStatus = OnDemandStartEnvelopeStore.save(envelope)
         guard keychainStatus == errSecSuccess else {
             systemOnDemandActive = false
+            #if os(iOS)
+            if !appAutoReconnectEnabled { cancelReconnectNoticeRecovery() }
+            #endif
             let message = "无法安全保存系统级按需重连启动包"
             systemOnDemandState = .failed(message)
             engine?.lastError = message
@@ -1504,6 +1602,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                     self.systemOnDemandState = .failed(message)
                     self.engine?.lastError = message
                     _ = OnDemandStartEnvelopeStore.clear()
+                    #if os(iOS)
+                    if !self.appAutoReconnectEnabled { self.cancelReconnectNoticeRecovery() }
+                    #endif
                     self.recordTimeline("on_demand.failed", result: .failed, detail: "preferences=\((error as NSError).code)")
                     appLog("TunnelManager.onDemand: enable failed \(error.localizedDescription)")
                     return
@@ -1527,6 +1628,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         }
         systemOnDemandActive = false
         systemOnDemandState = systemOnDemandRequested ? .pending : .disabled
+        #if os(iOS)
+        if clearEnvelope && !appAutoReconnectEnabled { cancelReconnectNoticeRecovery() }
+        #endif
         guard let manager else {
             completion()
             return
@@ -1674,6 +1778,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         }
         switch connection.status {
         case .connected:
+            #if os(iOS)
+            if previousStatus != .connected { recordProviderRecovery() }
+            #endif
             armSystemOnDemandIfReady()
             if dataPathVerified {
                 engine?.applySystemStatus("connected", connectedAt: connection.connectedDate)
@@ -1708,13 +1815,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             #if os(iOS)
             if connection.status == .disconnected,
                previousStatus == .connected || previousStatus == .reasserting || previousStatus == .disconnecting {
-                // A killed provider cannot run either of its notification paths.
-                // iOS distinguishes this case from a manual stop and provider-reported errors.
-                connection.fetchLastDisconnectError { error in
-                    guard let error = error as NSError?, error.domain == NEVPNConnectionErrorDomain,
-                          error.code == NEVPNConnectionError.pluginFailed.rawValue else { return }
-                    ConnectionNotice.disconnect.post()
-                }
+                observeProviderFailure(for: connection)
             }
             #endif
             dataPathProbeTask?.cancel()
@@ -2631,6 +2732,12 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                       origin: ConnectionTimeline.StartOrigin,
                       completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         let operationID = beginStartOperation(completion: completion)
+        #if os(iOS)
+        if origin != .autoRetry {
+            discardReconnectNotice()
+        }
+        noticeStopRequested = false
+        #endif
         activeStartAllowsSystemOnDemand = allowSystemOnDemand
         let sessionID = UUID().uuidString
         timelineSessionID = sessionID
@@ -2688,6 +2795,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let owner = UncheckedBox(value: self)
         let scenarioID = profile.activeScenarioID
         let scenarioName = profile.scenarios.first { $0.id == scenarioID }?.name ?? ""
+        #if os(iOS)
+        reconnectScenarioName = scenarioName
+        #endif
         let generationStartedAt = ProcessInfo.processInfo.systemUptime
         Self.configGenerationQueue.submit {
             let outcome = Self.generateStartSession(
@@ -3216,6 +3326,10 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     #endif
 
     private func stopAfterSuspendingOnDemand(_ stop: @escaping @MainActor () -> Void) {
+        #if os(iOS)
+        noticeStopRequested = true
+        discardReconnectNotice()
+        #endif
         timeline?.recordAppStopRequest(fallbackSession: timelineSessionID ?? "")
         suspendSystemOnDemand(clearEnvelope: true, completion: stop)
     }

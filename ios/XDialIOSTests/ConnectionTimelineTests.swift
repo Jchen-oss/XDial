@@ -47,13 +47,77 @@ final class ConnectionTimelineTests: XCTestCase {
                                                      appRequestedStop: tunnel.appRequestedStop(session: "manual")))
         tunnel.beginSession("system", markActive: true)
         XCTAssertEqual(ConnectionNotice.forTunnelStop(.configurationDisabled, wasRunning: true,
-                                                     appRequestedStop: tunnel.appRequestedStop(session: "system")),
+                                                     appRequestedStop: tunnel.appRequestedStop(session: "system"),
+                                                     reconnecting: true),
                        .configurationDisabled)
-        XCTAssertEqual(ConnectionNotice.configurationDisabled.preferenceKey, ConnectionNotice.disconnect.preferenceKey)
+        XCTAssertEqual(ConnectionNotice.configurationDisabled.preferenceKey, ConnectionNotice.disconnectPreferenceKey)
+        XCTAssertEqual(ConnectionNotice.reconnected.preferenceKey, ConnectionNotice.disconnectPreferenceKey)
         XCTAssertNil(ConnectionNotice.forTunnelStop(.configurationDisabled, wasRunning: false, appRequestedStop: false))
         XCTAssertNil(ConnectionNotice.forTunnelStop(.userInitiated, wasRunning: true, appRequestedStop: false))
-        XCTAssertEqual(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true, appRequestedStop: false),
-                       .disconnect)
+        XCTAssertNil(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true, appRequestedStop: true,
+                                                     reconnecting: true))
+        XCTAssertEqual(ConnectionNotice.forTunnelStop(.connectionFailed, wasRunning: true,
+                                                      appRequestedStop: false, reconnecting: true),
+                       .disconnect(reconnecting: true))
+        XCTAssertEqual(ConnectionNotice.forTunnelStop(.noNetworkAvailable, wasRunning: true,
+                                                      appRequestedStop: false, reconnecting: false),
+                       .disconnect(reconnecting: false))
+        XCTAssertEqual(ConnectionNotice.disconnect(reconnecting: true).payload(chinese: true),
+                       .init(title: "XDial 意外断线", body: "正在重连…"))
+        XCTAssertEqual(ConnectionNotice.disconnect(reconnecting: false).payload(chinese: false),
+                       .init(title: "XDial disconnected unexpectedly", body: ""))
+        XCTAssertEqual(ConnectionNotice.reconnected.payload(chinese: true, scenarioName: "在国内"),
+                       .init(title: "XDial 已重连", body: "在国内"))
+
+        let suite = "com.xd.xdial.ios.tests.notice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
+        XCTAssertEqual(ConnectionNotice.pendingReconnectSession(defaults: defaults), "failed")
+        XCTAssertTrue(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+
+        ConnectionNotice.markPendingReconnect(sessionID: "failed", defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(false, defaults: defaults)
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        XCTAssertNil(ConnectionNotice.pendingReconnectSession(defaults: defaults))
+    }
+
+    func testProviderFailureConfirmedBeforeForegroundRecovery() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: false)
+        incident.foregroundWillRetry = true
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: true))
+        XCTAssertNil(incident.takeRecoveryNotice())
+        incident.recordRecovery(scenarioName: "Work")
+        XCTAssertEqual(incident.takeRecoveryNotice(), "Work")
+        XCTAssertNil(incident.takeRecoveryNotice())
+    }
+
+    func testForegroundUpdateUsesOnlyItsDisconnectedSessionsNotificationID() {
+        XCTAssertEqual(ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "first"),
+                       "xdial.tunnel.disconnect.first")
+        XCTAssertNotEqual(ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "first"),
+                          ConnectionNotice.tunnelDisconnectIdentifier(sessionID: "second"))
+    }
+
+    func testProviderFailureConfirmedAfterSystemRecovery() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: true)
+        incident.recordRecovery(scenarioName: "Home")
+        XCTAssertNil(incident.takeRecoveryNotice())
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: false))
+        XCTAssertEqual(incident.takeRecoveryNotice(), "Home")
+        XCTAssertNil(incident.takeRecoveryNotice())
+    }
+
+    func testProviderFailureAfterRecoveryCancelledOnlyNotifiesDisconnect() {
+        var incident = ProviderFailureNoticeIncident(preferenceEpoch: "initial", systemWillRetry: true)
+        incident.cancelRecovery()
+        incident.recordRecovery(scenarioName: "Home")
+        XCTAssertEqual(incident.confirmFailure(), .disconnect(reconnecting: false))
+        XCTAssertNil(incident.takeRecoveryNotice())
     }
 
     func testSystemReconnectReassociatesEventsButPendingManualStartKeepsItsID() {

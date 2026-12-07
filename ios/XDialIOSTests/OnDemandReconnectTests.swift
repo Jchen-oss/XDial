@@ -102,6 +102,39 @@ final class OnDemandReconnectTests: XCTestCase {
         XCTAssertNil(persistedConfiguration["password"])
     }
 
+    func testPendingReconnectNoticeSurvivesStartupWithSystemOnDemandActive() throws {
+        let suite = "xdial.tests.reconnect-notice." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "interrupted", defaults: defaults)
+
+        let manager = TunnelManager(noticeDefaults: defaults)
+        manager.setAppAutoReconnectEnabled(false)
+        manager.cancelReconnectNoticeRecovery()
+        XCTAssertEqual(ConnectionNotice.pendingReconnectSession(defaults: defaults), "interrupted")
+
+        manager.applyLoadedSystemOnDemandState(true)
+        manager.setAppAutoReconnectEnabled(false)
+        XCTAssertTrue(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+    }
+
+    func testPendingReconnectNoticeClearsAfterLoadingInactiveOnDemandWithForegroundRetryOff() throws {
+        let suite = "xdial.tests.reconnect-notice." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ConnectionNotice.setDisconnectEnabled(true, defaults: defaults)
+        ConnectionNotice.markPendingReconnect(sessionID: "interrupted", defaults: defaults)
+
+        let manager = TunnelManager(noticeDefaults: defaults)
+        manager.setAppAutoReconnectEnabled(false)
+        XCTAssertEqual(ConnectionNotice.pendingReconnectSession(defaults: defaults), "interrupted")
+
+        manager.applyLoadedSystemOnDemandState(false)
+        XCTAssertFalse(ConnectionNotice.consumePendingReconnect(defaults: defaults))
+    }
+
     func testSecureEnvelopeSurvivesTransientNetworkStartupFailures() {
         XCTAssertTrue(OnDemandStartEnvelopeFailurePolicy.shouldClear(
             startedFromSecureEnvelope: true,
