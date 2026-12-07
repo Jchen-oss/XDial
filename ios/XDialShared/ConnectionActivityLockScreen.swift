@@ -45,9 +45,7 @@ struct XDialActivityLockScreenView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                 }
-                if !state.scenarioName.isEmpty || state.hasSpeed {
-                    secondaryRow
-                }
+                secondaryRow
             }
         }
         // Past this size the banner stops gaining legibility and starts dropping lines.
@@ -81,11 +79,13 @@ struct XDialActivityLockScreenView: View {
             }
         } else if !state.scenarioName.isEmpty {
             scenarioText
-        } else {
+        } else if state.hasSpeed {
             ViewThatFits(in: .horizontal) {
                 speedPair(compact: false)
                 speedPair(compact: true)
             }
+        } else if state.connectedAt != nil {
+            speedPair(compact: true).hidden()
         }
     }
 
@@ -127,9 +127,11 @@ struct XDialSpeedPair: View {
     let upload: Double?
     var tint: Color?
     var compact = false
+    var vertical = false
 
     var body: some View {
-        HStack(spacing: compact ? 8 : 10) {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: compact ? 8 : 10))
+        layout {
             XDialSpeedLabel(symbol: "arrow.down", value: download, tint: tint, compact: compact)
             XDialSpeedLabel(symbol: "arrow.up", value: upload, tint: tint, compact: compact)
         }

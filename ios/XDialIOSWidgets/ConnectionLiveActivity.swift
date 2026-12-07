@@ -1,5 +1,4 @@
 import ActivityKit
-import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -52,34 +51,7 @@ struct ConnectionLiveActivity: Widget {
                         .padding(.trailing, 2)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if state.hasSpeed {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 0) {
-                                XDialSpeedPair(
-                                    download: state.downloadBytesPerSecond,
-                                    upload: state.uploadBytesPerSecond,
-                                    tint: tint,
-                                    compact: false
-                                )
-                                .foregroundStyle(.white.opacity(0.82))
-                                Spacer(minLength: 8)
-                                DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: false)
-                            }
-                            HStack(spacing: 0) {
-                                XDialSpeedPair(
-                                    download: state.downloadBytesPerSecond,
-                                    upload: state.uploadBytesPerSecond,
-                                    tint: tint,
-                                    compact: true
-                                )
-                                .foregroundStyle(.white.opacity(0.82))
-                                Spacer(minLength: 8)
-                                DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: false)
-                            }
-                        }
-                    } else {
-                        DisconnectButton(title: context.attributes.disconnectTitle, fillsWidth: true)
-                    }
+                    XDialActivityExpandedControls(state: state, tint: tint, disconnectTitle: context.attributes.disconnectTitle)
                 }
             } compactLeading: {
                 // 收起时只放网速：左边下载，右边上传，各看各的。哪一侧没有速度可显示就空着不占地方，
@@ -105,31 +77,6 @@ struct ConnectionLiveActivity: Widget {
         case .connected: return Color(red: 0.44, green: 0.80, blue: 0.61)
         case .attention: return Color(red: 0.88, green: 0.70, blue: 0.40)
         }
-    }
-}
-
-private struct DisconnectButton: View {
-    let title: String
-    var fillsWidth = true
-
-    var body: some View {
-        Button(intent: Self.intent) {
-            Label(title, systemImage: "power")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .frame(maxWidth: fillsWidth ? .infinity : nil)
-        }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .controlSize(.small)
-        .tint(.white)
-        .fixedSize(horizontal: !fillsWidth, vertical: false)
-    }
-
-    private static var intent: SetXDialConnectionIntent {
-        let intent = SetXDialConnectionIntent()
-        intent.value = false
-        return intent
     }
 }
 

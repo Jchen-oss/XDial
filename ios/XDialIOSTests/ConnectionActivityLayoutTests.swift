@@ -116,19 +116,55 @@ final class ConnectionActivityLayoutTests: XCTestCase {
     }
 
     func testShowingOrHidingSpeedsDoesNotChangeBannerHeight() throws {
-        for width: CGFloat in [300, 365] {
-            let withSpeed = Case(
-                name: "with-speed", width: width, chinese: true, size: .large, hasDetail: false,
-                state: state(chinese: true, degraded: false, scenario: "在国外", down: 28_000, up: 181_000)
-            )
-            let withoutSpeed = Case(
-                name: "without-speed", width: width, chinese: true, size: .large, hasDetail: false,
-                state: state(chinese: true, degraded: false, scenario: "在国外")
-            )
-            let withHeight = try render(withSpeed).size.height
-            let withoutHeight = try render(withoutSpeed).size.height
-            XCTAssertEqual(withHeight, withoutHeight, accuracy: 2.0, "width \(width) height shifted when speeds toggled")
+        for item in cases where item.name.hasSuffix("-ok-nospeed") {
+            for scenario in [item.state.scenarioName, ""] {
+                try assertStableBannerHeight(item, scenario: scenario)
+            }
         }
+    }
+
+    private func assertStableBannerHeight(_ item: Case, scenario: String) throws {
+        var sample = item.state
+        sample.scenarioName = scenario
+        sample.downloadBytesPerSecond = 28_000
+        sample.uploadBytesPerSecond = 181_000
+        sample.speedSampledAt = Date()
+        let withSpeed = Case(name: item.name, width: item.width, chinese: item.chinese,
+                             size: item.size, hasDetail: false, state: sample)
+        let stale = Case(name: item.name, width: item.width, chinese: item.chinese,
+                         size: item.size, hasDetail: false, state: sample.displayed(isStale: true))
+        let withHeight = try render(withSpeed).size.height
+        let staleHeight = try render(stale).size.height
+        XCTAssertEqual(withHeight, staleHeight, accuracy: 2, "\(item.name), scenario '\(scenario)'")
+    }
+
+    func testExpandedControlsFitNarrowWidths() throws {
+        guard #available(iOS 18.0, *) else { throw XCTSkip("Interactive Live Activities require iOS 18") }
+        for title in ["Disconnect", "断开"] {
+            for size in [DynamicTypeSize.large, .xxLarge, .accessibility3] {
+                for width: CGFloat in [160, 250, 300, 365] {
+                    let measured = try expandedControlsSize(title: title, size: size, width: width)
+                    XCTAssertLessThanOrEqual(measured.width, width, "\(title), \(size), \(width)pt")
+                }
+            }
+        }
+
+        let narrow = try expandedControlsSize(title: "Disconnect", size: .accessibility3, width: 160)
+        let wide = try expandedControlsSize(title: "Disconnect", size: .accessibility3, width: 365)
+        XCTAssertGreaterThan(narrow.height, wide.height)
+    }
+
+    @available(iOS 18.0, *)
+    private func expandedControlsSize(title: String, size: DynamicTypeSize, width: CGFloat) throws -> CGSize {
+        let controls = XDialActivityExpandedControls(
+            state: state(chinese: false, degraded: false, scenario: "", down: 987_600_000, up: 876_500_000),
+            tint: .green,
+            disconnectTitle: title
+        )
+        .environment(\.dynamicTypeSize, size)
+        let renderer = ImageRenderer(content: controls)
+        renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+        return try XCTUnwrap(renderer.uiImage).size
     }
 
     func testSpeedValueAndUnitAreOneUnit() {
