@@ -861,11 +861,28 @@ func addressMatchesFamily(address string, addressFamily string) bool {
 	}
 }
 
+func (l *Libbox) RuleSetRefreshGeneration() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return int64(l.boxGeneration)
+}
+
+func (l *Libbox) RefreshRuleSetForGeneration(refreshJSON string, generation int64) error {
+	if generation == 0 {
+		return fmt.Errorf("rule-set refresh requires a connection generation")
+	}
+	return l.refreshRuleSet(refreshJSON, uint64(generation))
+}
+
 // RefreshRuleSet downloads and atomically replaces one validated cache entry
 // through the exact outbound and DNS transport compiled for this session. The
 // running router keeps using its already-loaded snapshot; the new copy becomes
 // active on the next connection transaction.
 func (l *Libbox) RefreshRuleSet(refreshJSON string) error {
+	return l.refreshRuleSet(refreshJSON, 0)
+}
+
+func (l *Libbox) refreshRuleSet(refreshJSON string, expectedGeneration uint64) error {
 	var refresh transparentProxyRuleSetRefresh
 	if err := stdjson.Unmarshal([]byte(refreshJSON), &refresh); err != nil {
 		return fmt.Errorf("rule-set refresh request is invalid")
@@ -893,6 +910,10 @@ func (l *Libbox) RefreshRuleSet(refreshJSON string) error {
 		l.switchCommitInProgress {
 		l.mu.Unlock()
 		return fmt.Errorf("connection is not running")
+	}
+	if expectedGeneration != 0 && l.boxGeneration != expectedGeneration {
+		l.mu.Unlock()
+		return fmt.Errorf("connection changed before rule-set refresh")
 	}
 	outbound, loaded := l.box.Outbound().Outbound(refresh.OutboundTag)
 	if !loaded {

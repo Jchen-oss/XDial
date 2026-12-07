@@ -699,6 +699,41 @@ func TestPrepareSwitchKeepsTargetUnderlayIsolatedUntilCommit(t *testing.T) {
 	}
 }
 
+func TestRuleSetRefreshRejectsPreviousCommittedGeneration(t *testing.T) {
+	instance := New(nil)
+	instance.platform.setDefaultInterface("test0", 1)
+	if err := instance.StartStandalone(outboundProbeTestConfig); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.Stop() })
+	sourceGeneration := instance.RuleSetRefreshGeneration()
+	if err := prepareSwitchForTest(instance, outboundProbeTestConfig, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := instance.RuleSetRefreshGeneration(); got != sourceGeneration {
+		t.Fatalf("prepared switch changed active generation: got %d, want %d", got, sourceGeneration)
+	}
+	if err := instance.CommitPreparedSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	targetGeneration := instance.RuleSetRefreshGeneration()
+	if targetGeneration == sourceGeneration {
+		t.Fatal("switch commit retained the previous generation")
+	}
+	request := fmt.Sprintf(`{"rule_set_id":"test","url":"https://rules.example/test.srs","local_path":%q,
+		"input_format":"binary","stored_format":"binary","outbound_tag":"missing","resolver_tag":"test-dns"}`,
+		filepath.Join(t.TempDir(), "xdial-rule-sets", "test.srs"))
+	if err := instance.RefreshRuleSetForGeneration(request, sourceGeneration); err == nil || err.Error() != "connection changed before rule-set refresh" {
+		t.Fatalf("refresh for previous generation must fail before looking up the outbound: %v", err)
+	}
+	if err := instance.RefreshRuleSetForGeneration(request, targetGeneration); err == nil || err.Error() != "rule-set refresh outbound is unavailable" {
+		t.Fatalf("refresh for current generation must reach outbound lookup: %v", err)
+	}
+	if err := instance.RetireCommittedSwitch(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSwitchFromStandaloneToNewAnyConnectAndBack(t *testing.T) {
 	const identity = "line-runtime-v1:new-capability"
 	client := &switchTestVPNClient{session: newStartTestSession()}

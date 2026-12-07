@@ -1859,12 +1859,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// 场景切换或断开时会立即取消并失效旧任务，避免旧请求落到新场景线路上。
     private func scheduleRuleSetRefreshes(_ refreshesJSON: String, generation: UInt64) {
         let requests = OnDemandStartEnvelope.decodeRuleSetRefreshRequests(refreshesJSON)
+        guard let expectedEngine = engine(for: generation) else { return }
+        let boxGeneration = expectedEngine.ruleSetRefreshGeneration()
         lifecycleLock.lock()
-        invalidateRuleSetRefreshesLocked()
-        guard !requests.isEmpty,
-              activeGeneration == generation,
+        guard activeGeneration == generation,
               attemptPhase == .running,
-              let expectedEngine = libbox else {
+              libbox === expectedEngine else {
+            lifecycleLock.unlock()
+            return
+        }
+        invalidateRuleSetRefreshesLocked()
+        guard !requests.isEmpty else {
             lifecycleLock.unlock()
             return
         }
@@ -1889,7 +1894,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     break
                 }
                 do {
-                    try expectedEngine.refreshRuleSet(request)
+                    try expectedEngine.refreshRuleSet(forGeneration: request, generation: boxGeneration)
                     succeeded += 1
                 } catch {
                     failed += 1
