@@ -767,7 +767,13 @@ struct HomeView: View {
                 XDialSectionLabel(text: app.tr("上网方式", "Routing"))
                 Spacer()
                 if !app.profile.scenarios.isEmpty {
-                    Toggle(isOn: $autoScenario) {
+                    Toggle(isOn: Binding(
+                        get: { autoScenario },
+                        set: {
+                            autoScenario = $0
+                            app.cloudSync.scheduleSync()
+                        }
+                    )) {
                         Text(app.tr("自动", "Auto"))
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(XDialTheme.inkSecondary)
@@ -879,7 +885,10 @@ struct HomeView: View {
             isSwitching: scenario.id == switchingScenarioID,
             requiresConfirmation: !isIdle, tr: app.tr,
             onManualSelection: {
-                autoScenario = false
+                if autoScenario {
+                    autoScenario = false
+                    app.cloudSync.scheduleSync()
+                }
                 app.updateScenarioAutoPolicy()
             }
         ) {

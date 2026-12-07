@@ -49,7 +49,7 @@ extension AppState {
         guard profileLibrary.profiles.contains(where: { $0.id == id }) else { return }
         profileLibrary.editingProfileID = id
         editorPosition.showProfileSection()
-        persistProfileLibrary()
+        persistProfileLibrary(recordUserModification: false)
     }
 
     func saveEditingProfile() {
@@ -62,11 +62,20 @@ extension AppState {
     func saveEditingVisualOrder() { saveEditingProfile() }
 
     @discardableResult
-    func persistProfileLibrary() -> Bool {
+    func persistProfileLibrary(recordUserModification: Bool = true) -> Bool {
         guard profileLibraryLoaded else { return false }
         do {
             try profileLibraryStore.save(profileLibrary)
             profilePersistenceError = nil
+            let nextDigest = canonicalCloudDigest(for: profileLibrary)
+            if recordUserModification, !isApplyingCloudConfiguration,
+               nextDigest != lastPersistedCanonicalCloudDigest {
+                lastPersistedCanonicalCloudDigest = nextDigest
+                xdialDefaults.set(Date().timeIntervalSince1970, forKey: Self.localProfileModifiedAtKey)
+                cloudSync.scheduleSync()
+            } else if nextDigest != nil {
+                lastPersistedCanonicalCloudDigest = nextDigest
+            }
             return true
         } catch {
             profilePersistenceError = error.localizedDescription
@@ -94,6 +103,7 @@ extension AppState {
             browsedProfileID = loaded.activeProfileID
             profileLibraryLoaded = true
             profilePersistenceError = nil
+            lastPersistedCanonicalCloudDigest = canonicalCloudDigest(for: loaded)
             // Another version may have created the library first; only ours already contains the seed.
             if let seed { applySeedProfile(seed, createdProfileID: seeded == loaded ? loaded.profiles.first?.id : nil) }
         } catch {
@@ -144,7 +154,7 @@ extension AppState {
         }
         if let library = result.library {
             profileLibrary = library
-            guard persistProfileLibrary() else { profileLibrary = original; return }
+            guard persistProfileLibrary(recordUserModification: false) else { profileLibrary = original; return }
             profile = profileLibrary.snapshot()
         }
         guard let applied = result.entry else { return }
@@ -264,34 +274,74 @@ extension AppState {
 }
 
 extension AppState {
-    func cloudConfiguration() throws -> CloudConfiguration {
-        guard profileLibraryLoaded, profilePersistenceError == nil, profile == profileLibrary.snapshot(),
-              profileLibrary == (try profileLibraryStore.load(readOnly: true)) else {
-            throw CloudSyncIssue("请先保存或重新打开配置 · Save or reopen the configuration first")
-        }
-        var portable = profileLibrary
+    static let localProfileModifiedAtKey = "xdial.cloud.v1.localProfileSaveAt"
+
+    var isDefaultOnlyConfiguration: Bool {
+        guard profileLibraryLoaded, profilePersistenceError == nil else { return false }
+        if profile.hasConfiguredAccess { return false }
+        return xdialDefaults.double(forKey: Self.localProfileModifiedAtKey) <= 0
+    }
+
+    var localConfigurationModifiedAt: Date? {
+        let recorded = xdialDefaults.double(forKey: Self.localProfileModifiedAtKey)
+        if recorded > 0 { return Date(timeIntervalSince1970: recorded) }
+        guard !isDefaultOnlyConfiguration else { return nil }
+        return profileLibraryStore.lastModifiedAt
+    }
+
+    private func portableCloudPayload(for library: ProfileLibrary) throws -> (Profile, Data) {
+        var portable = library
         for index in portable.profiles.indices {
             portable.profiles[index].profile = portable.profiles[index].profile.forCloud
             portable.profiles[index].baseline = portable.profiles[index].baseline?.forCloud
         }
         let snapshot = portable.snapshot().forCloud
         portable.mobileSubscriptions = snapshot.subscriptions
-        return CloudConfiguration(profile: snapshot,
-                                  library: try CloudConfiguration.encode(portable), settings: cloudPreferences())
+        return (snapshot, try CloudConfiguration.encode(portable))
+    }
+
+    func canonicalCloudDigest(for library: ProfileLibrary) -> String? {
+        guard let (snapshot, data) = try? portableCloudPayload(for: library) else { return nil }
+        return try? ConfigurationSync.combinedProfileDigest(
+            CloudConfiguration(profile: snapshot, library: data, settings: [:])
+        )
+    }
+
+    func cloudConfiguration() throws -> CloudConfiguration {
+        guard profileLibraryLoaded, profilePersistenceError == nil, profile == profileLibrary.snapshot(),
+              profileLibrary == (try profileLibraryStore.load(readOnly: true)) else {
+            throw CloudSyncIssue(.needsLocalRecovery)
+        }
+        let (snapshot, data) = try portableCloudPayload(for: profileLibrary)
+        return CloudConfiguration(profile: snapshot, library: data, settings: cloudPreferences())
+    }
+
+    func validateCloudConfiguration(_ archive: CloudConfiguration) throws {
+        _ = try profileLibrary.applyingCloudProfile(archive.profile, library: archive.library).validated()
     }
 
     func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
-        guard !isBusy, engine.status == "disconnected" else { throw CloudSyncIssue("断开后将继续同步 · Sync will resume after disconnect") }
+        guard !isBusy, engine.status == "disconnected" else { throw CloudSyncIssue(.deferredUntilDisconnect) }
+        let wasDefaultOnly = isDefaultOnlyConfiguration
+        let previousActiveScenarioID = profileLibrary.activeScenarioID
         var library = try profileLibrary.applyingCloudProfile(archive.profile, library: archive.library)
         for index in library.profiles.indices {
             let previous = profileLibrary.profiles.first { $0.id == library.profiles[index].id }
             library.profiles[index].profile = library.profiles[index].profile.restoringDeviceState(from: previous?.profile)
         }
+        if !wasDefaultOnly,
+           !previousActiveScenarioID.isEmpty,
+           library.scenarios.contains(where: { $0.id == previousActiveScenarioID }) {
+            library.activeScenarioID = previousActiveScenarioID
+        }
         library = try library.validated()
         try profileLibraryStore.save(library)
+        isApplyingCloudConfiguration = true
+        defer { isApplyingCloudConfiguration = false }
         profileLibrary = library
         profile = library.snapshot()
         browsedProfileID = library.activeProfileID
+        lastPersistedCanonicalCloudDigest = canonicalCloudDigest(for: library)
         applyCloudPreferences(archive.settings)
     }
 }

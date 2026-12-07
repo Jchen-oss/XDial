@@ -13,6 +13,9 @@ final class AppState: ObservableObject {
     #endif
 
     let cloudSync = ConfigurationSync(defaults: xdialDefaults)
+    var isApplyingCloudConfiguration = false
+    var lastPersistedCanonicalCloudDigest: String?
+    private var lastCloudSyncEngineStatus = ""
     @Published var profile: Profile
     @Published var profileLibrary = ProfileLibrary() {
         didSet { configurationCatalogCache = nil }
@@ -68,6 +71,7 @@ final class AppState: ObservableObject {
             cancelNetworkEpochQuietWindow()
             refreshRegionSelection()
             if automaticScenario { activateScenarioForCurrentSSIDIfNeeded(forceMatching: true) }
+            if !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
 
@@ -201,6 +205,7 @@ final class AppState: ObservableObject {
     @Published var language: Lang {
         didSet {
             xdialDefaults.set(language.rawValue, forKey: "xdial.language")
+            if oldValue != language, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
     @Published var appearance: AppAppearance {
@@ -210,6 +215,7 @@ final class AppState: ObservableObject {
                 forKey: "xdial.appearance"
             )
             XDialWindowAppearanceController.applyToApplication(appearance)
+            if oldValue != appearance, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
     @Published var showsMenuBarTraffic = true {
@@ -218,12 +224,14 @@ final class AppState: ObservableObject {
                 showsMenuBarTraffic,
                 forKey: "xdial.showsMenuBarTraffic"
             )
+            if oldValue != showsMenuBarTraffic, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
     @Published var launchAtLogin: Bool {
         didSet {
             xdialDefaults.set(launchAtLogin, forKey: "xdial.launchAtLogin")
             updateLaunchAtLogin()
+            if oldValue != launchAtLogin, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
     @Published var autoConnect: Bool {
@@ -232,6 +240,7 @@ final class AppState: ObservableObject {
             if !autoConnect {
                 launchAutoConnectPending = false
             }
+            if oldValue != autoConnect, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
         }
     }
 
@@ -743,6 +752,10 @@ final class AppState: ObservableObject {
         localSOCKSShare.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &engineSubs)
+        localSOCKSShare.onPreferenceChange = { [weak self] in
+            guard let self, !self.isApplyingCloudConfiguration else { return }
+            self.cloudSync.scheduleSync()
+        }
         engine.underlayChangeHandler = {
             [weak self] fingerprint, connectivityRestored in
             self?.handleUnderlayChange(
@@ -784,6 +797,13 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     let status = self.engine.status
                     let report = self.engine.connectionReport
+                    let previousCloudStatus = self.lastCloudSyncEngineStatus
+                    self.lastCloudSyncEngineStatus = status
+                    if !previousCloudStatus.isEmpty,
+                       previousCloudStatus != "disconnected",
+                       status == "disconnected" {
+                        self.cloudSync.scheduleSync(immediate: true, force: true)
+                    }
                     if self.initialStatusSynchronized, self.regionSurveyStatus != status {
                         self.regionSurveyStatus = status
                         self.refreshRegionSelection()
@@ -1294,6 +1314,7 @@ final class AppState: ObservableObject {
         if trigger == "workspace_did_wake" {
             networkEpochPowerGate.noteSystemDidWake()
             scheduleNetworkNotice()
+            cloudSync.scheduleSync()
         }
         wakeStatusSyncGeneration += 1
         let generation = wakeStatusSyncGeneration

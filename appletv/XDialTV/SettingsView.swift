@@ -13,9 +13,17 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section { CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh) }
+            Section {
+                CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh)
+            } header: {
+                Text("iCloud").textCase(nil)
+            }
             languageSection
-            Toggle(app.tr("换网络后自动连回", "Reconnect when the network changes"), isOn: $app.systemOnDemandEnabled)
+            Section {
+                Toggle(app.tr("换网络后自动连回", "Reconnect when the network changes"), isOn: $app.systemOnDemandEnabled)
+            } header: {
+                Text(app.tr("连接", "Connection"))
+            }
             statusSection
             privacySection
             debugSection
@@ -90,18 +98,25 @@ struct SettingsView: View {
 
     // MARK: - 隐藏 debug 入口
 
+    private var versionText: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
     @ViewBuilder
     private var debugSection: some View {
         Section {
             let versionRow = HStack {
                 Text(app.tr("版本", "Version"))
                 Spacer()
-                Text("0.4.1 (tvOS)")
+                Text(versionText)
                     .foregroundStyle(.secondary)
             }
 
             #if DEBUG
             versionRow
+                .focusable()
                 .onLongPressGesture(minimumDuration: 1.0) {
                     smokeResult = app.tr("正在运行手测…", "Running smoke test…")
                     DebugSmokeTest.run { line in
@@ -119,6 +134,7 @@ struct SettingsView: View {
             }
             #else
             versionRow
+                .focusable()
             #endif
         } header: {
             Text(app.tr("关于", "About"))

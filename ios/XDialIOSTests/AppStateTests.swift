@@ -1,3 +1,4 @@
+import CloudKit
 import Combine
 import CoreLocation
 import Security
@@ -3694,33 +3695,290 @@ final class FirstCloudConfigurationTests: XCTestCase {
         return (app, engine, manager)
     }
 
-    func testNeverSyncedDefaultsTakeTheCloudCopyWithoutAsking() {
-        let fresh = ConfigurationSync.compare(marker: [:], cloudTag: "t1", localHash: "defaults",
-                                              localIsPristine: true)
-        XCTAssertEqual(fresh, .init(changedHere: false, changedThere: true, waitsForCloud: false))
+    private func makeLocalSnapshot(
+        _ config: CloudConfiguration,
+        isDefaultOnly: Bool = false,
+        profileUpdatedAt: TimeInterval = 0,
+        settingsUpdatedAt: [String: TimeInterval] = [:]
+    ) throws -> ConfigurationSync.LocalSnapshot {
+        ConfigurationSync.LocalSnapshot(
+            configuration: config,
+            profileHash: try ConfigurationSync.profileDigest(config.profile),
+            libraryHash: try config.library.map(ConfigurationSync.libraryDigest),
+            entityHashes: try ConfigurationSync.entityDigests(for: config.profile),
+            isDefaultOnly: isDefaultOnly,
+            profileUpdatedAt: profileUpdatedAt,
+            settingsUpdatedAt: settingsUpdatedAt
+        )
+    }
 
-        // 本机已有自己的配置、从没同步过：仍然让用户选。
-        let edited = ConfigurationSync.compare(marker: [:], cloudTag: "t1", localHash: "mine",
-                                               localIsPristine: false)
-        XCTAssertEqual(edited, .init(changedHere: true, changedThere: true, waitsForCloud: false))
+    private func makeRemoteSnapshot(
+        tag: String,
+        _ config: CloudConfiguration,
+        recordModifiedAt: TimeInterval = 0
+    ) throws -> ConfigurationSync.RemoteSnapshot {
+        try ConfigurationSync.makeRemoteSnapshot(
+            tag: tag,
+            configuration: config,
+            recordModifiedAt: recordModifiedAt
+        )
+    }
+
+    func testNeverSyncedDefaultsTakeTheCloudCopyWithoutAsking() throws {
+        var defaultProfile = Profile.bootstrap()
+        defaultProfile.ensureConnectivityTestConfiguration()
+        let defaultConfig = CloudConfiguration(profile: defaultProfile.forCloud, settings: ["language": "en"])
+        let remoteConfig = cloudCopy()
+
+        // 新设备遇到云端配置：直接采用云端配置，不询问。
+        let fresh = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(defaultConfig, isDefaultOnly: true),
+            remote: try makeRemoteSnapshot(tag: "t1", remoteConfig, recordModifiedAt: 100)
+        )
+        guard case .applyLocal(let adopted) = fresh.action else {
+            return XCTFail("Expected pristine device to apply cloud copy, got \(fresh.action)")
+        }
+        XCTAssertEqual(adopted.profile.canonicalForCloudSync, remoteConfig.profile.canonicalForCloudSync)
 
         // iCloud 还没有配置：默认值不上传，等别的设备。
-        let empty = ConfigurationSync.compare(marker: [:], cloudTag: nil, localHash: "defaults",
-                                              localIsPristine: true)
-        XCTAssertTrue(empty.waitsForCloud)
+        let empty = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(defaultConfig, isDefaultOnly: true),
+            remote: nil
+        )
+        XCTAssertEqual(empty.action, .waitsForCloud)
 
-        // 同步过的设备照旧比较检查点。
-        let synced = ConfigurationSync.compare(marker: ["tag": "t1", "hash": "h"], cloudTag: "t2",
-                                               localHash: "h2", localIsPristine: true)
-        XCTAssertEqual(synced, .init(changedHere: true, changedThere: true, waitsForCloud: false))
+        // 老设备曾保存过未填凭据的预置（非 pristine），遇到已配置好的云端：自动采用云端。
+        var unconfiguredSaved = Profile.bootstrap()
+        unconfiguredSaved.lines[1].vpnServer = "gateway.example.com"
+        unconfiguredSaved.scenarios = [Scenario(id: "preset-a", name: "Preset A", defaultLineID: "vpn")]
+        unconfiguredSaved.activeScenarioID = "preset-a"
+        let savedUnconfigured = CloudConfiguration(profile: unconfiguredSaved.forCloud, settings: [:])
+        let adoptConfigured = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(savedUnconfigured, isDefaultOnly: false, profileUpdatedAt: 999),
+            remote: try makeRemoteSnapshot(tag: "t1", remoteConfig, recordModifiedAt: 100)
+        )
+        guard case .applyLocal(let appliedFromCloud) = adoptConfigured.action else {
+            return XCTFail("Expected unconfigured saved device to adopt configured cloud, got \(adoptConfigured.action)")
+        }
+        XCTAssertEqual(appliedFromCloud.profile.lines[1].vpnUsername, "tester")
+
+        // 反过来，本机有凭据而云端没有凭据：本机覆盖云端。
+        let uploadConfigured = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(remoteConfig, isDefaultOnly: false, profileUpdatedAt: 100),
+            remote: try makeRemoteSnapshot(tag: "t1", savedUnconfigured, recordModifiedAt: 999)
+        )
+        guard case .uploadCloud(let uploaded) = uploadConfigured.action else {
+            return XCTFail("Expected configured local to replace unconfigured cloud, got \(uploadConfigured.action)")
+        }
+        XCTAssertEqual(uploaded.profile.lines[1].vpnUsername, "tester")
+    }
+
+    func testConcurrentDisjointEditsMergeAutomaticallyAndPreserveBothSides() throws {
+        let base = cloudCopy()
+        let baseState = ConfigurationSync.SyncState(
+            tag: "t1",
+            profileHash: try ConfigurationSync.profileDigest(base.profile),
+            libraryHash: nil,
+            entityHashes: try ConfigurationSync.entityDigests(for: base.profile),
+            syncedSettings: base.settings
+        )
+
+        // 手机改了 VPN 密码与 iOS 专属偏好
+        var mobileProfile = base.profile
+        mobileProfile.lines[1].vpnPassword = "rotated-password"
+        let mobileConfig = CloudConfiguration(
+            profile: mobileProfile.forCloud,
+            settings: ["connectOnOpen": "false", "iosLiveActivity": "true"]
+        )
+
+        // Mac 新增了规则集、把规则绑到场景里，并改了 Mac 专属偏好
+        var macProfile = base.profile
+        let rule = RuleSet(id: "rule-ai", name: "AI", type: "manual", domains: ["example.ai"])
+        macProfile.ruleSets.append(rule)
+        macProfile.scenarios[0].bindings.append(RuleBinding(ruleSetID: "rule-ai", lineID: "vpn"))
+        let macConfig = CloudConfiguration(
+            profile: macProfile.forCloud,
+            library: Data("{\"profiles\":[]}".utf8),
+            settings: ["connectOnOpen": "true", "macSOCKSPort": "1080"],
+            profileUpdatedAt: 200,
+            settingsUpdatedAt: ["connectOnOpen": 200, "macSOCKSPort": 200]
+        )
+
+        let resolution = try ConfigurationSync.resolve(
+            state: baseState,
+            local: try makeLocalSnapshot(
+                mobileConfig,
+                profileUpdatedAt: 150,
+                settingsUpdatedAt: ["connectOnOpen": 100, "iosLiveActivity": 150]
+            ),
+            remote: try makeRemoteSnapshot(tag: "t2", macConfig, recordModifiedAt: 200),
+            validate: { try MobileConfigurationService.validate($0.profile) }
+        )
+
+        guard case .applyAndUpload(let merged) = resolution.action else {
+            return XCTFail("Expected 3-way merge applyAndUpload, got \(resolution.action)")
+        }
+        // 同时保留手机的新密码与 Mac 的新规则/绑定，以及两端各自平台的偏好。
+        XCTAssertEqual(merged.profile.lines.first { $0.id == "vpn" }?.vpnPassword, "rotated-password")
+        XCTAssertTrue(merged.profile.ruleSets.contains { $0.id == "rule-ai" })
+        XCTAssertTrue(merged.profile.scenarios[0].bindings.contains { $0.ruleSetID == "rule-ai" })
+        XCTAssertEqual(merged.library, macConfig.library)
+        XCTAssertEqual(merged.settings["iosLiveActivity"], "true")
+        XCTAssertEqual(merged.settings["macSOCKSPort"], "1080")
+        XCTAssertEqual(merged.settings["connectOnOpen"], "true")
+    }
+
+    func testContradictoryStructuralMergeFallsBackToLatestTimestamp() throws {
+        var baseProfile = cloudCopy().profile
+        var extra = Line(id: "proxy-1", name: "Proxy", type: "trojan")
+        extra.trojanServer = "proxy.example.com"
+        extra.trojanPassword = "secret"
+        baseProfile.lines.append(extra)
+        let rule = RuleSet(id: "rule-1", name: "Rule", type: "manual", domains: ["example.org"])
+        baseProfile.ruleSets.append(rule)
+        let baseState = ConfigurationSync.SyncState(
+            tag: "t1",
+            profileHash: try ConfigurationSync.profileDigest(baseProfile),
+            libraryHash: nil,
+            entityHashes: try ConfigurationSync.entityDigests(for: baseProfile),
+            syncedSettings: [:]
+        )
+
+        // 本机把 rule-1 绑定到 proxy-1（时间 300，更新）
+        var localProfile = baseProfile
+        localProfile.scenarios[0].bindings.append(RuleBinding(ruleSetID: "rule-1", lineID: "proxy-1"))
+
+        // 云端删除了 proxy-1（时间 200，更早）
+        var remoteProfile = baseProfile
+        remoteProfile.lines.removeAll { $0.id == "proxy-1" }
+
+        let resolution = try ConfigurationSync.resolve(
+            state: baseState,
+            local: try makeLocalSnapshot(
+                CloudConfiguration(profile: localProfile.forCloud, settings: [:]),
+                profileUpdatedAt: 300
+            ),
+            remote: try makeRemoteSnapshot(
+                tag: "t2",
+                CloudConfiguration(profile: remoteProfile.forCloud, settings: [:], profileUpdatedAt: 200),
+                recordModifiedAt: 200
+            ),
+            validate: { try MobileConfigurationService.validate($0.profile) }
+        )
+        guard case .uploadCloud(let winner) = resolution.action else {
+            return XCTFail("Expected LWW fallback uploadCloud when merged profile is invalid, got \(resolution.action)")
+        }
+        XCTAssertTrue(winner.profile.lines.contains { $0.id == "proxy-1" })
+        XCTAssertNoThrow(try MobileConfigurationService.validate(winner.profile))
+    }
+
+    func testFirstSyncWithTwoConfiguredDevicesPrefersRealTimestampThenRicherCopy() throws {
+        let bare = cloudCopy()
+        var richProfile = bare.profile
+        var extra = Line(id: "proxy-1", name: "Tokyo", type: "trojan")
+        extra.trojanServer = "tokyo.example.com"
+        extra.trojanPassword = "pw"
+        richProfile.lines.append(extra)
+        let rich = CloudConfiguration(profile: richProfile.forCloud, settings: [:])
+
+        // 有真实修改时间的一方胜过无时间戳的旧版配置
+        let realBeatsLegacy = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(rich, profileUpdatedAt: 500),
+            remote: try makeRemoteSnapshot(tag: "t1", bare, recordModifiedAt: 0)
+        )
+        guard case .uploadCloud(let uploaded) = realBeatsLegacy.action else {
+            return XCTFail("Expected timestamped local to beat legacy remote, got \(realBeatsLegacy.action)")
+        }
+        XCTAssertTrue(uploaded.profile.lines.contains { $0.id == "proxy-1" })
+
+        // 双方都无时间戳时，更丰富的配置胜出
+        let richerWins = try ConfigurationSync.resolve(
+            state: .empty,
+            local: try makeLocalSnapshot(rich, profileUpdatedAt: 0),
+            remote: try makeRemoteSnapshot(tag: "t1", bare, recordModifiedAt: 0)
+        )
+        guard case .uploadCloud = richerWins.action else {
+            return XCTFail("Expected richer legacy config to win, got \(richerWins.action)")
+        }
+    }
+
+    func testActiveScenarioSwitchIsDeviceLocalAndPreservedOnCloudUpdates() throws {
+        let persistence = makePersistence()
+        let (app, _, _) = newDevice(persistence)
+        var initial = cloudCopy()
+        initial.profile.scenarios.append(Scenario(id: "overseas", name: "Overseas", defaultLineID: "direct"))
+        try app.applyCloudConfiguration(initial)
+        XCTAssertEqual(app.profile.activeScenarioID, "cloud-scenario")
+        XCTAssertNil(app.localConfigurationModifiedAt)
+
+        // 本机切换到另一个场景不应改变同步摘要，也不应记录为配置修改
+        let digestBefore = try ConfigurationSync.profileDigest(app.profile)
+        app.profile.activeScenarioID = "overseas"
+        XCTAssertTrue(app.save())
+        XCTAssertEqual(try ConfigurationSync.profileDigest(app.profile), digestBefore)
+        XCTAssertNil(app.localConfigurationModifiedAt)
+
+        // 云端更新密码但仍停留在 cloud-scenario：已配置的本机保留自己的 overseas 场景
+        var updated = initial
+        updated.profile.lines[1].vpnPassword = "new-secret"
+        updated.profile.activeScenarioID = "cloud-scenario"
+        try app.applyCloudConfiguration(updated)
+        XCTAssertEqual(app.profile.lines[1].vpnPassword, "new-secret")
+        XCTAssertEqual(app.profile.activeScenarioID, "overseas")
+
+        // 云端删掉 overseas 后，本机平滑回退到云端有效场景
+        var removed = updated
+        removed.profile.scenarios.removeAll { $0.id == "overseas" }
+        try app.applyCloudConfiguration(removed)
+        XCTAssertEqual(app.profile.activeScenarioID, "cloud-scenario")
     }
 
     func testFreshInstallIsPristineAndCanBeCaptured() throws {
         let (app, _, _) = newDevice(makePersistence())
         XCTAssertTrue(app.hasNeverSavedConfiguration)
+        XCTAssertTrue(app.isDefaultOnlyConfiguration)
         XCTAssertNoThrow(try app.cloudConfiguration())
         XCTAssertTrue(app.save())
         XCTAssertFalse(app.hasNeverSavedConfiguration)
+        // 仅保存默认配置（未填凭据、未改内容）仍视为 default-only，不会阻挡自动采用 iCloud 配置。
+        XCTAssertTrue(app.isDefaultOnlyConfiguration)
+    }
+
+    func testCloudSyncStatusLocalizationSeparatesChineseAndEnglish() {
+        let upToDateZh = ConfigurationSync.Status.upToDate(Date(timeIntervalSince1970: 1_700_000_000))
+            .localizedText(chinese: true)
+        let upToDateEn = ConfigurationSync.Status.upToDate(Date(timeIntervalSince1970: 1_700_000_000))
+            .localizedText(chinese: false)
+        XCTAssertTrue(upToDateZh.hasPrefix("已同步 · "))
+        XCTAssertFalse(upToDateZh.contains("Up to date"))
+        XCTAssertTrue(upToDateEn.hasPrefix("Up to date · "))
+        XCTAssertFalse(upToDateEn.contains("已同步"))
+
+        let notSignedInZh = ConfigurationSync.Status.cloudKitError(.notAuthenticated).localizedText(chinese: true)
+        let notSignedInEn = ConfigurationSync.Status.cloudKitError(.notAuthenticated).localizedText(chinese: false)
+        XCTAssertTrue(notSignedInZh.contains("未登录 iCloud"))
+        XCTAssertFalse(notSignedInZh.contains("Sign in"))
+        XCTAssertTrue(notSignedInEn.contains("Sign in to iCloud"))
+        XCTAssertFalse(notSignedInEn.contains("未登录"))
+
+        let offlineZh = ConfigurationSync.Status.cloudKitError(.networkUnavailable).localizedText(chinese: true)
+        let quotaZh = ConfigurationSync.Status.cloudKitError(.quotaExceeded).localizedText(chinese: true)
+        let busyEn = ConfigurationSync.Status.cloudKitError(.serviceUnavailable).localizedText(chinese: false)
+        XCTAssertTrue(offlineZh.contains("网络不可用"))
+        XCTAssertTrue(quotaZh.contains("储存空间不足"))
+        XCTAssertTrue(busyEn.contains("temporarily busy"))
+
+        let deferredZh = ConfigurationSync.Status.issue(.deferredUntilDisconnect).localizedText(chinese: true)
+        let deferredEn = ConfigurationSync.Status.issue(.deferredUntilDisconnect).localizedText(chinese: false)
+        XCTAssertTrue(deferredZh.contains("断开后"))
+        XCTAssertFalse(deferredZh.contains("disconnect"))
+        XCTAssertTrue(deferredEn.contains("disconnect"))
+        XCTAssertFalse(deferredEn.contains("断开"))
     }
 
     func testFreshCompanyPresetInstallIsPristineAndCanBeCaptured() throws {

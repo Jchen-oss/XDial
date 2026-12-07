@@ -17,6 +17,10 @@ final class ProfileLibraryStore {
     private var needsSchemaBackup = false
     private var fileURL: URL { directory.appendingPathComponent("profiles.enc") }
 
+    var lastModifiedAt: Date? {
+        try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
+    }
+
     init(directory: URL = ConfigurationStorage.directory(),
          keychainService: String = ConfigurationStorage.keychainService,
          legacyKeychainService: String? = nil,

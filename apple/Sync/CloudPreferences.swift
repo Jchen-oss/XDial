@@ -4,18 +4,19 @@ extension AppState {
     func configureCloudSync(noticeAccepted: Bool) {
         cloudSync.configure(noticeAccepted: noticeAccepted, capture: { [weak self] in
             guard let self, self.dataUseNoticeAccepted else {
-                throw CloudSyncIssue("请先确认数据使用说明 · Accept the data use notice first")
+                throw CloudSyncIssue(.needsDataUseNotice)
             }
             return try self.cloudConfiguration()
         }, apply: { [weak self] archive in
             guard let self else { throw CancellationError() }
             try self.applyCloudConfiguration(archive)
-        }, localIsPristine: { [weak self] in
-            #if os(macOS)
-            false
-            #else
-            self?.hasNeverSavedConfiguration ?? false
-            #endif
+        }, validate: { [weak self] archive in
+            guard let self else { throw CancellationError() }
+            try self.validateCloudConfiguration(archive)
+        }, localIsDefaultOnly: { [weak self] in
+            self?.isDefaultOnlyConfiguration ?? false
+        }, localModifiedAt: { [weak self] in
+            self?.localConfigurationModifiedAt
         })
     }
 

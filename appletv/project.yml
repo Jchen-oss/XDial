@@ -13,7 +13,7 @@ settings:
     XDIAL_ICLOUD_ENVIRONMENT: Production
     # tvOS shares the iOS product identity (one App Store record). Override
     # these with `xcodebuild -xcconfig` when another team builds it.
-    MARKETING_VERSION: "0.1.0"
+    MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: 1
     DEVELOPMENT_TEAM: SX9RG894L5
     CODE_SIGN_STYLE: Automatic
