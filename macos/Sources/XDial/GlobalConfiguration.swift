@@ -143,6 +143,14 @@ extension ProfileLibrary {
     }
 
     @MainActor
+    func canonicalCloudDigest() throws -> String {
+        let (snapshot, data) = try portableCloudPayload()
+        return try ConfigurationSync.combinedProfileDigest(
+            CloudConfiguration(profile: snapshot, library: data, settings: [:])
+        )
+    }
+
+    @MainActor
     func isDefaultCloudLibrary(seedLedger: SeedProfileLedger) throws -> Bool {
         guard !snapshot().hasConfiguredAccess,
               let expected = try ProfileLibraryMigration.defaultCloudLibrary(for: self, seedLedger: seedLedger) else { return false }

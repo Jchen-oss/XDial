@@ -144,6 +144,59 @@ final class GlobalConfigurationTests: XCTestCase {
         XCTAssertFalse(try preset.isDefaultCloudLibrary(seedLedger: ledger))
     }
 
+    @MainActor
+    func testRestoringDefaultsRecordsItsOwnSaveTimeWithoutRedatingNonUserWrites() throws {
+        let identifier = "cloud-profile-save-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: identifier))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(identifier)
+        defer {
+            defaults.removePersistentDomain(forName: identifier)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let key = SymmetricKey(size: .bits256)
+        let store = ProfileLibraryStore(directory: directory, keyProvider: { _ in key })
+        let starter = try ProfileLibraryMigration.starterLibrary(id: "starter")
+        try store.save(starter)
+        var customized = starter
+        customized.profiles[0].profile.lines[1].name = "Custom line"
+        let changed = try store.saveTrackingCloudModification(
+            customized, previousDigest: starter.canonicalCloudDigest(), recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 100) }
+        )
+        XCTAssertTrue(changed.userModification)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 100)
+
+        let reset = try store.saveTrackingCloudModification(
+            starter, previousDigest: changed.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 300) }
+        )
+        XCTAssertTrue(reset.userModification)
+        XCTAssertEqual(reset.digest, try starter.canonicalCloudDigest())
+        XCTAssertEqual(try store.load(), starter)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 300)
+
+        let savedAgain = try store.saveTrackingCloudModification(
+            starter, previousDigest: reset.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 350) }
+        )
+        XCTAssertFalse(savedAgain.userModification)
+        let cloudApply = try store.saveTrackingCloudModification(
+            customized, previousDigest: savedAgain.digest, recordUserModification: false, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 400) }
+        )
+        XCTAssertFalse(cloudApply.userModification)
+        XCTAssertEqual(cloudApply.digest, changed.digest)
+
+        var invalid = starter
+        invalid.profiles = []
+        XCTAssertThrowsError(try store.saveTrackingCloudModification(
+            invalid, previousDigest: cloudApply.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 500) }
+        ))
+        XCTAssertEqual(try store.load(), customized)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 300)
+    }
+
     func testMobileSubscriptionSurvivesEncryptedLibraryRoundTrip() throws {
         var library = try legacy([source()]).validated()
         var draft = library.snapshot()

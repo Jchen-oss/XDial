@@ -65,22 +65,22 @@ extension AppState {
     func persistProfileLibrary(recordUserModification: Bool = true) -> Bool {
         guard profileLibraryLoaded else { return false }
         do {
-            try profileLibraryStore.save(profileLibrary)
-            profilePersistenceError = nil
-            let nextDigest = canonicalCloudDigest(for: profileLibrary)
-            if recordUserModification, !isApplyingCloudConfiguration,
-               nextDigest != lastPersistedCanonicalCloudDigest {
-                lastPersistedCanonicalCloudDigest = nextDigest
-                xdialDefaults.set(Date().timeIntervalSince1970, forKey: Self.localProfileModifiedAtKey)
-                cloudSync.scheduleSync()
-            } else if nextDigest != nil {
-                lastPersistedCanonicalCloudDigest = nextDigest
-            }
+            try writeProfileLibrary(profileLibrary, recordUserModification: recordUserModification)
             return true
         } catch {
             profilePersistenceError = error.localizedDescription
             return false
         }
+    }
+
+    private func writeProfileLibrary(_ library: ProfileLibrary, recordUserModification: Bool) throws {
+        let saved = try profileLibraryStore.saveTrackingCloudModification(
+            library, previousDigest: lastPersistedCanonicalCloudDigest,
+            recordUserModification: recordUserModification && !isApplyingCloudConfiguration, defaults: xdialDefaults
+        )
+        lastPersistedCanonicalCloudDigest = saved.digest
+        profilePersistenceError = nil
+        if saved.userModification { cloudSync.scheduleSync() }
     }
 
     func loadProfileLibrary() {
@@ -103,7 +103,7 @@ extension AppState {
             browsedProfileID = loaded.activeProfileID
             profileLibraryLoaded = true
             profilePersistenceError = nil
-            lastPersistedCanonicalCloudDigest = canonicalCloudDigest(for: loaded)
+            lastPersistedCanonicalCloudDigest = try? loaded.canonicalCloudDigest()
             // Another version may have created the library first; only ours already contains the seed.
             if let seed { applySeedProfile(seed, createdProfileID: seeded == loaded ? loaded.profiles.first?.id : nil) }
         } catch {
@@ -121,11 +121,10 @@ extension AppState {
             let fresh = try ProfileLibraryMigration.seedLibrary(seed, id: id) {
                 try ProfileDocumentService.importDocument($0, profileID: $1)
             } ?? ProfileLibraryMigration.starterLibrary()
-            try profileLibraryStore.save(fresh)
+            try writeProfileLibrary(fresh, recordUserModification: true)
             profileLibrary = fresh
             profile = fresh.snapshot()
             browsedProfileID = fresh.activeProfileID
-            profilePersistenceError = nil
             profileOperationError = nil
             regionScenarioTargets = [:]
             if let seed { applySeedProfile(seed, createdProfileID: id) }
@@ -274,25 +273,16 @@ extension AppState {
 }
 
 extension AppState {
-    static let localProfileModifiedAtKey = "xdial.cloud.v1.localProfileSaveAt"
-
     var isDefaultOnlyConfiguration: Bool {
         guard profileLibraryLoaded, profilePersistenceError == nil else { return false }
         return (try? profileLibrary.isDefaultCloudLibrary(seedLedger: SeedProfileLedger.load())) ?? false
     }
 
     var localConfigurationModifiedAt: Date? {
-        let recorded = xdialDefaults.double(forKey: Self.localProfileModifiedAtKey)
+        let recorded = xdialDefaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey)
         if recorded > 0 { return Date(timeIntervalSince1970: recorded) }
         guard !isDefaultOnlyConfiguration else { return nil }
         return profileLibraryStore.lastModifiedAt
-    }
-
-    func canonicalCloudDigest(for library: ProfileLibrary) -> String? {
-        guard let (snapshot, data) = try? library.portableCloudPayload() else { return nil }
-        return try? ConfigurationSync.combinedProfileDigest(
-            CloudConfiguration(profile: snapshot, library: data, settings: [:])
-        )
     }
 
     func cloudConfiguration() throws -> CloudConfiguration {
@@ -323,13 +313,12 @@ extension AppState {
             library.activeScenarioID = previousActiveScenarioID
         }
         library = try library.validated()
-        try profileLibraryStore.save(library)
+        try writeProfileLibrary(library, recordUserModification: false)
         isApplyingCloudConfiguration = true
         defer { isApplyingCloudConfiguration = false }
         profileLibrary = library
         profile = library.snapshot()
         browsedProfileID = library.activeProfileID
-        lastPersistedCanonicalCloudDigest = canonicalCloudDigest(for: library)
         applyCloudPreferences(archive.settings)
     }
 }

@@ -8,6 +8,7 @@ import Security
 /// is authenticated and encrypted. Only a random AES key lives in Keychain.
 /// A locked/missing key or corrupt file is an error, never an empty new library.
 final class ProfileLibraryStore {
+    static let localProfileModifiedAtKey = "xdial.cloud.v1.localProfileSaveAt"
     let directory: URL
     private let keyProvider: ((Bool) throws -> SymmetricKey)?
     private var cachedKey: SymmetricKey?
@@ -58,6 +59,20 @@ final class ProfileLibraryStore {
         if let existing = try load() { return existing }
         try save(library)
         return library
+    }
+
+    @MainActor
+    func saveTrackingCloudModification(
+        _ library: ProfileLibrary, previousDigest: String?, recordUserModification: Bool,
+        defaults: UserDefaults, now: () -> Date = Date.init
+    ) throws -> (digest: String?, userModification: Bool) {
+        try save(library)
+        let digest = try? library.canonicalCloudDigest()
+        let userModification = recordUserModification && digest != nil && digest != previousDigest
+        if userModification {
+            defaults.set(now().timeIntervalSince1970, forKey: Self.localProfileModifiedAtKey)
+        }
+        return (digest, userModification)
     }
 
     func save(_ library: ProfileLibrary) throws {
