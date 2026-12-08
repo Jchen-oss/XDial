@@ -285,6 +285,7 @@ final class ConfigurationSync: ObservableObject {
     private var capture: (() throws -> CloudConfiguration)?
     private var apply: ((CloudConfiguration) throws -> Void)?
     private var validate: ((CloudConfiguration) throws -> Void)?
+    private var prepareMergedUpload: (CloudConfiguration) throws -> CloudConfiguration = { $0 }
     private var localIsDefaultOnly: () -> Bool = { false }
     private var localModifiedAt: () -> Date? = { nil }
     private var timer: Task<Void, Never>?
@@ -360,13 +361,15 @@ final class ConfigurationSync: ObservableObject {
         apply: @escaping (CloudConfiguration) throws -> Void,
         validate: ((CloudConfiguration) throws -> Void)? = nil,
         localIsDefaultOnly: @escaping () -> Bool = { false },
-        localModifiedAt: @escaping () -> Date? = { nil }
+        localModifiedAt: @escaping () -> Date? = { nil },
+        prepareMergedUpload: @escaping (CloudConfiguration) throws -> CloudConfiguration = { $0 }
     ) {
         self.capture = capture
         self.apply = apply
         self.validate = validate
         self.localIsDefaultOnly = localIsDefaultOnly
         self.localModifiedAt = localModifiedAt
+        self.prepareMergedUpload = prepareMergedUpload
         self.noticeAccepted = noticeAccepted
         restartSync()
     }
@@ -639,28 +642,15 @@ final class ConfigurationSync: ObservableObject {
                         continue
                     }
 
-                case .applyAndUpload(var resolved):
-                    try apply(resolved)
-                    let afterApply = try capture()
-                    rememberLocalObservation(afterApply, profileUpdatedAt: resolution.profileUpdatedAt,
-                                             settingsUpdatedAt: resolution.settingsUpdatedAt)
-                    let appliedSnapshot = try makeLocalSnapshot(afterApply)
-                    // Refresh macOS desktop library bytes from the freshly applied local
-                    // library while retaining the remote library on mobile.
-                    if let refreshedLibrary = afterApply.library {
-                        resolved.library = refreshedLibrary
-                    }
+                case .applyAndUpload(let resolved):
+                    guard let tag else { throw CloudSyncIssue(.saveUnconfirmed) }
                     do {
-                        let newTag = try await upload(resolved, to: record, in: database)
-                        guard generation == request else { return }
-                        recordCheckpoint(
-                            owner: owner,
-                            tag: newTag,
-                            localSnapshot: appliedSnapshot,
-                            syncedSettings: resolved.settings,
-                            profileUpdatedAt: resolution.profileUpdatedAt,
-                            settingsUpdatedAt: resolution.settingsUpdatedAt
-                        )
+                        let applied = try await uploadAndApplyMerge(
+                            resolved, basedOn: localSnapshot, owner: owner, readTag: tag, request: request
+                        ) { archive in
+                            try await self.upload(archive, to: record, in: database)
+                        }
+                        guard applied else { return }
                         let syncedAt = Date()
                         lastCompletedSyncAt = syncedAt
                         setStatus(.upToDate(syncedAt))
@@ -681,6 +671,37 @@ final class ConfigurationSync: ObservableObject {
             guard generation == request else { return }
             setStatus(.failure(error.localizedDescription))
         }
+    }
+
+    func uploadAndApplyMerge(
+        _ resolution: CloudConfiguration, basedOn sentLocal: LocalSnapshot, owner: String, readTag: String,
+        request: UUID? = nil, upload: (CloudConfiguration) async throws -> String
+    ) async throws -> Bool {
+        guard let capture, let apply else { return false }
+        let request = request ?? generation
+        let archive = try prepareMergedUpload(resolution)
+        let newTag = try await upload(archive)
+        guard generation == request else { return false }
+
+        storeCheckpoint(owner: owner, tag: readTag, localSnapshot: sentLocal, syncedSettings: sentLocal.configuration.settings)
+        let current = try capture()
+        let currentSnapshot = try makeLocalSnapshot(current)
+        guard currentSnapshot.profileHash == sentLocal.profileHash,
+              currentSnapshot.libraryHash == sentLocal.libraryHash,
+              current.settings == sentLocal.configuration.settings else {
+            setStatus(.idle)
+            scheduleSync()
+            return false
+        }
+
+        try apply(archive)
+        let afterApply = try capture()
+        let profileTime = archive.profileUpdatedAt ?? sentLocal.profileUpdatedAt
+        let settingsTimes = archive.settingsUpdatedAt ?? [:]
+        rememberLocalObservation(afterApply, profileUpdatedAt: profileTime, settingsUpdatedAt: settingsTimes)
+        recordCheckpoint(owner: owner, tag: newTag, localSnapshot: try makeLocalSnapshot(afterApply),
+                         syncedSettings: archive.settings, profileUpdatedAt: profileTime, settingsUpdatedAt: settingsTimes)
+        return true
     }
 
     private func upload(
@@ -774,17 +795,7 @@ final class ConfigurationSync: ObservableObject {
         profileUpdatedAt: TimeInterval,
         settingsUpdatedAt: [String: TimeInterval]
     ) {
-        var nextMarker: [String: String] = [
-            "owner": owner,
-            "tag": tag,
-            "profileHash": localSnapshot.profileHash,
-        ]
-        if let libraryHash = localSnapshot.libraryHash {
-            nextMarker["libraryHash"] = libraryHash
-        }
-        marker = nextMarker
-        syncedEntities = localSnapshot.entityHashes
-        self.syncedSettings = syncedSettings
+        storeCheckpoint(owner: owner, tag: tag, localSnapshot: localSnapshot, syncedSettings: syncedSettings)
         observedProfileHash = try? Self.combinedProfileDigest(localSnapshot.configuration)
         localProfileUpdatedAt = profileUpdatedAt
         let observed = observedSettings ?? [:]
@@ -796,6 +807,20 @@ final class ConfigurationSync: ObservableObject {
             }
         }
         localSettingsUpdatedAt = timestamps
+    }
+
+    private func storeCheckpoint(owner: String, tag: String, localSnapshot: LocalSnapshot, syncedSettings: [String: String]) {
+        var nextMarker: [String: String] = [
+            "owner": owner,
+            "tag": tag,
+            "profileHash": localSnapshot.profileHash,
+        ]
+        if let libraryHash = localSnapshot.libraryHash {
+            nextMarker["libraryHash"] = libraryHash
+        }
+        marker = nextMarker
+        syncedEntities = localSnapshot.entityHashes
+        self.syncedSettings = syncedSettings
     }
 
     func rememberLocalObservation(_ configuration: CloudConfiguration, profileUpdatedAt: TimeInterval,

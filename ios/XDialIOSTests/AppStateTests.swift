@@ -3863,6 +3863,108 @@ final class FirstCloudConfigurationTests: XCTestCase {
         XCTAssertEqual(times, ["appearance": 200, "language": 90])
     }
 
+    func testConflictingMergeUploadDoesNotResurrectACloudLineDeletedBeforeRetry() async throws {
+        enum SaveError: Error { case conflict }
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        let base = cloudCopy()
+        var current = base
+        current.profile.lines[1].vpnPassword = "local edit"
+        sync.configure(noticeAccepted: false, capture: { current }, apply: { current = $0 })
+        let local = try makeLocalSnapshot(current, profileUpdatedAt: 30)
+        let state = try ConfigurationSync.SyncState(tag: "base", profileHash: ConfigurationSync.profileDigest(base.profile),
+                                                     libraryHash: nil, entityHashes: ConfigurationSync.entityDigests(for: base.profile),
+                                                     syncedSettings: base.settings)
+        var remote = base
+        let added = Line(id: "remote-only", name: "Remote-only line", type: "direct")
+        remote.profile.lines.append(added)
+        let first = try ConfigurationSync.resolve(state: state, local: local,
+                                                  remote: makeRemoteSnapshot(tag: "added", remote, recordModifiedAt: 20))
+        guard case .applyAndUpload(let merged) = first.action else { return XCTFail("Expected a mixed merge") }
+        do {
+            _ = try await sync.uploadAndApplyMerge(merged, basedOn: local, owner: "owner", readTag: "added") { archive in
+                XCTAssertTrue(archive.profile.lines.contains(where: { $0.id == added.id }))
+                XCTAssertFalse(current.profile.lines.contains(where: { $0.id == added.id }))
+                throw SaveError.conflict
+            }
+            XCTFail("Expected the upload conflict to reach the retry loop")
+        } catch SaveError.conflict {}
+        XCTAssertEqual(current, local.configuration)
+        XCTAssertNil(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.marker")?["tag"])
+
+        let retry = try ConfigurationSync.resolve(state: state, local: makeLocalSnapshot(current, profileUpdatedAt: 30),
+                                                  remote: makeRemoteSnapshot(tag: "deleted", base, recordModifiedAt: 40))
+        guard case .uploadCloud(let retried) = retry.action else { return XCTFail("Expected only the local edit to upload") }
+        XCTAssertFalse(retried.profile.lines.contains(where: { $0.id == added.id }))
+        XCTAssertEqual(retried.profile.lines[1].vpnPassword, "local edit")
+    }
+
+    func testSuccessfulMergeUploadDoesNotApplyOverAnEditMadeDuringTheWrite() async throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        var current = cloudCopy()
+        let added = Line(id: "locally-added", name: "Local line", type: "direct")
+        current.profile.lines.append(added)
+        current.settings["language"] = "en"
+        var archive = current
+        archive.settings["language"] = "zh"
+        let local = try makeLocalSnapshot(current, profileUpdatedAt: 100)
+        var applied = false
+        sync.configure(noticeAccepted: false, capture: { current }, apply: { _ in applied = true })
+        let completed = try await sync.uploadAndApplyMerge(archive, basedOn: local, owner: "owner", readTag: "before") { _ in
+            current.profile.lines.removeAll { $0.id == added.id }
+            return "written"
+        }
+        XCTAssertFalse(completed)
+        XCTAssertFalse(applied)
+
+        let checkpoint = try XCTUnwrap(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.marker") as? [String: String])
+        XCTAssertEqual(checkpoint["tag"], "before")
+        let state = ConfigurationSync.SyncState(
+            tag: checkpoint["tag"], profileHash: checkpoint["profileHash"], libraryHash: nil,
+            entityHashes: persistence.defaults.dictionary(forKey: "xdial.cloud.v1.syncedEntities") as? [String: String] ?? [:],
+            syncedSettings: persistence.defaults.dictionary(forKey: "xdial.cloud.v1.syncedSettings") as? [String: String] ?? [:]
+        )
+        let retry = try ConfigurationSync.resolve(state: state, local: makeLocalSnapshot(current, profileUpdatedAt: 200),
+                                                  remote: makeRemoteSnapshot(tag: "written", archive, recordModifiedAt: 150))
+        guard case .applyAndUpload(let rebased) = retry.action else { return XCTFail("Expected to merge the intervening edit") }
+        XCTAssertFalse(rebased.profile.lines.contains(where: { $0.id == added.id }))
+        XCTAssertEqual(rebased.settings["language"], "zh")
+    }
+
+    func testDisablingSyncDuringMergeUploadDoesNotApplyOrCheckpointTheUpload() async throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        let current = cloudCopy()
+        let local = try makeLocalSnapshot(current)
+        var applied = false
+        sync.configure(noticeAccepted: false, capture: { current }, apply: { _ in applied = true })
+        let completed = try await sync.uploadAndApplyMerge(current, basedOn: local, owner: "owner", readTag: "before") { _ in
+            sync.setEnabled(false)
+            return "written"
+        }
+        XCTAssertFalse(completed)
+        XCTAssertFalse(applied)
+        XCTAssertNil(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.marker")?["tag"])
+    }
+
+    func testConfirmedMergeAppliesAndMarksTheNewCloudVersion() async throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        var current = cloudCopy()
+        let local = try makeLocalSnapshot(current)
+        var archive = current
+        archive.settings["language"] = "zh"
+        sync.configure(noticeAccepted: false, capture: { current }, apply: { current = $0 })
+        let completed = try await sync.uploadAndApplyMerge(archive, basedOn: local, owner: "owner", readTag: "before") { _ in
+            XCTAssertEqual(current, local.configuration)
+            return "written"
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(current, archive)
+        XCTAssertEqual(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.marker")?["tag"] as? String, "written")
+    }
+
     func testChangingLanguageWhileSyncIsDisabledRecordsThePreferenceAtTheSetter() throws {
         let persistence = makePersistence()
         let (app, _, _) = newDevice(persistence)

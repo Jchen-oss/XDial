@@ -3604,11 +3604,16 @@ extension AppState {
         try MobileConfigurationService.validate(archive.profile)
     }
 
-    func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
+    func prepareMergedCloudUpload(_ archive: CloudConfiguration) throws -> CloudConfiguration {
         guard canMutateConfiguration else {
             throw CloudSyncIssue(.deferredUntilDisconnect)
         }
         try validateCloudConfiguration(archive)
+        return archive
+    }
+
+    func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
+        _ = try prepareMergedCloudUpload(archive)
         let firstConfiguration = hasNeverSavedConfiguration
         let previousActiveScenarioID = profile.activeScenarioID
         var next = archive.profile.restoringDeviceState(from: profile)

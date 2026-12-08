@@ -300,6 +300,25 @@ extension AppState {
 
     func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
         guard !isBusy, engine.status == "disconnected" else { throw CloudSyncIssue(.deferredUntilDisconnect) }
+        let library = try cloudLibraryToApply(archive)
+        try writeProfileLibrary(library, recordUserModification: false)
+        isApplyingCloudConfiguration = true
+        defer { isApplyingCloudConfiguration = false }
+        profileLibrary = library
+        profile = library.snapshot()
+        browsedProfileID = library.activeProfileID
+        applyCloudPreferences(archive.settings)
+    }
+
+    func prepareMergedCloudUpload(_ archive: CloudConfiguration) throws -> CloudConfiguration {
+        guard !isBusy, engine.status == "disconnected" else { throw CloudSyncIssue(.deferredUntilDisconnect) }
+        let (_, data) = try cloudLibraryToApply(archive).portableCloudPayload()
+        var upload = archive
+        upload.library = data
+        return upload
+    }
+
+    private func cloudLibraryToApply(_ archive: CloudConfiguration) throws -> ProfileLibrary {
         let wasDefaultOnly = isDefaultOnlyConfiguration
         let previousActiveScenarioID = profileLibrary.activeScenarioID
         var library = try profileLibrary.applyingCloudProfile(archive.profile, library: archive.library)
@@ -312,13 +331,6 @@ extension AppState {
            library.scenarios.contains(where: { $0.id == previousActiveScenarioID }) {
             library.activeScenarioID = previousActiveScenarioID
         }
-        library = try library.validated()
-        try writeProfileLibrary(library, recordUserModification: false)
-        isApplyingCloudConfiguration = true
-        defer { isApplyingCloudConfiguration = false }
-        profileLibrary = library
-        profile = library.snapshot()
-        browsedProfileID = library.activeProfileID
-        applyCloudPreferences(archive.settings)
+        return try library.validated()
     }
 }

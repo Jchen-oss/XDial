@@ -18,6 +18,9 @@ extension AppState {
             self?.isDefaultOnlyConfiguration ?? false
         }, localModifiedAt: { [weak self] in
             self?.localConfigurationModifiedAt
+        }, prepareMergedUpload: { [weak self] archive in
+            guard let self else { throw CancellationError() }
+            return try self.prepareMergedCloudUpload(archive)
         })
     }
 
