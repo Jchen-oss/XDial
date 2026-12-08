@@ -24,3 +24,14 @@ ALN-AL00 的系统浏览器（com.huawei.hmos.browser）发起 IPv4 HTTP 请求�
 | 停止代理后的新请求 | Direct 新标记仍返回 200。代理目标的新标记未到达回显端点 |
 
 证据为同一 VPN 会话中的局域网出口观测。Direct 目标与手机在同一网段，本轮未记录该请求在核心内部的逐流 Line 标签。临时端口规则曾在配置准备阶段被拒，以上结果均来自改用手动 IP 规则后的会话。设备已覆盖安装回原基线签名包，测试端点已关闭。
+
+## 双线路核心出站日志复测
+
+ALN-AL00 使用同一 dual Scenario。验证包仅在测试期间开启 sing-box 的 info 文件日志。原局域网回显目标在 14:54:36（北京时间）收到带唯一标记的浏览器 GET 并返回 200，日志中没有该目标端口的 Direct 记录。临时增加该目标的 /32 VPN 路由后重测仍得到 200，仍缺少 Direct 标签。局域网结果只证明可达。
+
+恢复原 VPN 路由后，在同一个 VPN 会话中使用华为浏览器分别访问公网 HTTPS 和代理回显目标。核心日志时间为 UTC：
+
+    06:57:33 INFO outbound/direct[direct]: outbound connection to 223.5.5.5:443
+    06:57:37 INFO outbound/shadowsocks[proxy-proxy]: outbound connection to 192.0.2.42:28442
+
+前一请求访问 /resolve?name=example.com，浏览器显示 Status 0 和两个 A 记录。后一请求的唯一标记 /xdial-final-control 在同秒由接收端记录，来源为代理出口且返回 200。测试后断开 VPN、恢复基线验证包并停止临时服务。
