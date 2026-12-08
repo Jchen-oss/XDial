@@ -4,6 +4,8 @@ import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { appendStatus, call, DIRECT_PROFILE, prepareCore, REMOTE_PROFILE, collectNetwork, interfacesJson, parseResult } from '../common/CoreBridge';
 
+import { acknowledge, endRequest, requested } from '../common/VpnRecovery';
+
 const TUN_ADDRESS: string = '198.18.0.1';
 const TUN_PREFIX: number = 15;
 const TUN_DNS: string = '198.18.0.2';
@@ -13,6 +15,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private vpn: vpnExtension.VpnConnection | undefined = undefined;
   private timers: number[] = [];
 
+  private token: string = '';
   private closed: boolean = false;
   private refreshTimer: number = -1;
 
@@ -41,6 +44,11 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   }
 
   onCreate(want: Want): void {
+    this.token = String(want.parameters?.['request'] ?? '');
+    if (!this.token || requested(this.context.filesDir) !== this.token) {
+      vpnExtension.stopVpnExtensionAbility(want).catch((e: Error) => this.log(e.message));
+      return;
+    }
     const mode = want.parameters !== undefined ? String(want.parameters['profile'] ?? 'direct') : 'direct';
     this.log(`onCreate profile=${mode}`);
     this.connect(mode === 'remote' ? REMOTE_PROFILE : DIRECT_PROFILE).catch((e: Error) => {
@@ -88,12 +96,15 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       // Fallback: keep this app's own sockets out of the TUN.
       vpnConfig.blockedApplications = [this.context.applicationInfo.name];
     }
+    if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     const fd = await vpn.create(vpnConfig);
     this.log(`vpn.create fd=${fd}`);
     await call('route_probe', '', '', '', fd);
     const dns = JSON.stringify(collectNetwork().dns);
     const started = parseResult(await call('start', profile, config, dns, fd));
     if (!started.ok) throw new Error(started.message);
+    if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
+    acknowledge(this.context.filesDir, this.token);
     this.log('VPN session started');
     this.watchDns(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
     for (const delay of [3000, 10000, 30000, 60000]) {
@@ -105,6 +116,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     this.closed = true;
+    endRequest(this.context.filesDir, this.token);
     clearTimeout(this.refreshTimer);
     this.log('onDestroy');
     this.timers.forEach((t: number) => clearTimeout(t));
