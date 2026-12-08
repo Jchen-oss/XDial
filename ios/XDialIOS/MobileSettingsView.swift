@@ -24,7 +24,11 @@ struct MobileSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section { CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh) }
+                Section {
+                    CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh)
+                } header: {
+                    Text("iCloud").textCase(nil)
+                }
                 if let line = app.accountLine {
                     Section(app.tr("账号", "Account")) {
                         Button {
@@ -72,7 +76,13 @@ struct MobileSettingsView: View {
                     .accessibilityIdentifier("system-on-demand-reconnect")
                     Toggle(
                         app.tr("在灵动岛和锁屏显示", "Show in Dynamic Island and Lock Screen"),
-                        isOn: $showsLiveActivity
+                        isOn: Binding(
+                            get: { showsLiveActivity },
+                            set: {
+                                showsLiveActivity = $0
+                                app.cloudPreferencesDidChange()
+                            }
+                        )
                     )
                     .onChange(of: showsLiveActivity) { _, _ in
                         location.reconcile()
@@ -113,7 +123,9 @@ struct MobileSettingsView: View {
                 }
 
                 Section(app.tr("通知", "Notifications")) {
-                    ConnectionNoticeSettings(chinese: app.language == .zh)
+                    ConnectionNoticeSettings(chinese: app.language == .zh) {
+                        app.cloudPreferencesDidChange()
+                    }
                 }
 
                 Section {

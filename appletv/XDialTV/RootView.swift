@@ -64,6 +64,7 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
+            app.cloudSync.scheduleSync(immediate: true)
             Task { await app.retryPendingAppUpdateRecoveryIfNeeded() }
         }
         .onChange(of: app.dataUseNoticeAccepted) { _, accepted in

@@ -60,6 +60,143 @@ final class GlobalConfigurationTests: XCTestCase {
         XCTAssertNotEqual(adopted.owner(ofLine: "tail")?.id, owner)
     }
 
+    @MainActor
+    func testConcurrentCloudSubscriptionAdditionsKeepBothSourcesAndOwnership() throws {
+        let base = try legacy([source()]).validated()
+        var local = base
+        var remote = base
+        try local.insert(source("offline-local"))
+        try remote.insert(source("offline-remote"))
+        let merged = try resolveCloudLibraries(base: base, local: local, remote: remote)
+
+        for side in [local, remote] {
+            let id = side.editingProfileID
+            let expected = try XCTUnwrap(side.profiles.first { $0.id == id })
+            let actual = try XCTUnwrap(merged.profiles.first { $0.id == id })
+            XCTAssertEqual(actual.name, expected.name)
+            XCTAssertEqual(actual.source, expected.source)
+            XCTAssertEqual(actual.baseline, expected.baseline)
+            XCTAssertEqual(actual.resourceIDs, expected.resourceIDs)
+            for line in expected.profile.lines where line.id != "direct" {
+                XCTAssertEqual(merged.owner(ofLine: line.id)?.id, id)
+            }
+            for rule in expected.profile.ruleSets {
+                XCTAssertEqual(merged.owner(ofRule: rule.id)?.id, id)
+            }
+            XCTAssertEqual(merged.groupSources.filter { $0.value.profileID == id }, side.groupSources.filter { $0.value.profileID == id })
+            XCTAssertEqual(merged.scenarioSources.filter { $0.value == id }, side.scenarioSources.filter { $0.value == id })
+        }
+    }
+
+    @MainActor
+    func testConcurrentSourceMetadataEditsMergeEvenWhenRoutingIsIdentical() throws {
+        var base = try legacy([source()]).validated()
+        try base.insert(source("second"))
+        var local = base
+        var remote = base
+        local.profiles[0].name = "New local name"
+        remote.profiles[1].source?.url = "https://example.test/updated"
+        let merged = try resolveCloudLibraries(base: base, local: local, remote: remote)
+        XCTAssertEqual(merged.profiles[0].name, "New local name")
+        XCTAssertEqual(merged.profiles[1].source?.url, "https://example.test/updated")
+    }
+
+    @MainActor
+    private func resolveCloudLibraries(base: ProfileLibrary, local: ProfileLibrary, remote: ProfileLibrary) throws -> ProfileLibrary {
+        func archive(_ library: ProfileLibrary, updatedAt: TimeInterval) throws -> CloudConfiguration {
+            CloudConfiguration(profile: library.snapshot().forCloud, library: try CloudConfiguration.encode(library),
+                               settings: [:], profileUpdatedAt: updatedAt)
+        }
+        let baseline = try ConfigurationSync.makeRemoteSnapshot(tag: "base", configuration: archive(base, updatedAt: 10), recordModifiedAt: 10)
+        let localArchive = try ConfigurationSync.makeRemoteSnapshot(tag: "local", configuration: archive(local, updatedAt: 20), recordModifiedAt: 20)
+        let incoming = try ConfigurationSync.makeRemoteSnapshot(tag: "remote", configuration: archive(remote, updatedAt: 30), recordModifiedAt: 30)
+        let result = try ConfigurationSync.resolve(
+            state: .init(tag: baseline.tag, profileHash: baseline.profileHash, libraryHash: baseline.libraryHash,
+                         entityHashes: baseline.entityHashes, syncedSettings: [:]),
+            local: .init(configuration: localArchive.configuration, profileHash: localArchive.profileHash,
+                         libraryHash: localArchive.libraryHash, entityHashes: localArchive.entityHashes,
+                         isDefaultOnly: false, profileUpdatedAt: localArchive.profileUpdatedAt, settingsUpdatedAt: [:]),
+            remote: incoming,
+            validate: { _ = try local.applyingCloudProfile($0.profile, library: $0.library).validated() }
+        )
+        let merged: CloudConfiguration?
+        if case .applyAndUpload(let archive) = result.action { merged = archive } else { merged = nil }
+        let archive = try XCTUnwrap(merged, "Expected merge to apply locally and upload")
+        return try local.applyingCloudProfile(archive.profile, library: archive.library).validated()
+    }
+
+    @MainActor
+    func testOnlyUntouchedStarterAndTrackedPresetAreDefaultCloudLibraries() throws {
+        let starter = try ProfileLibraryMigration.starterLibrary(id: "starter")
+        XCTAssertTrue(try starter.isDefaultCloudLibrary(seedLedger: .init()))
+        var customized = starter
+        customized.scenarios = [Scenario(id: "direct-only", name: "My routing", defaultLineID: "direct")]
+        customized.activeScenarioID = "direct-only"
+        XCTAssertFalse(try customized.isDefaultCloudLibrary(seedLedger: .init()))
+
+        var presetRecord = source("preset")
+        presetRecord.source = nil
+        var preset = try legacy([presetRecord]).validated()
+        let ledger = SeedProfileLedger(entries: ["preset": .init(profileID: "preset", digest: "seed")])
+        XCTAssertFalse(try preset.isDefaultCloudLibrary(seedLedger: .init()))
+        XCTAssertTrue(try preset.isDefaultCloudLibrary(seedLedger: ledger))
+        preset.scenarios[0].name = "Changed by user"
+        XCTAssertFalse(try preset.isDefaultCloudLibrary(seedLedger: ledger))
+    }
+
+    @MainActor
+    func testRestoringDefaultsRecordsItsOwnSaveTimeWithoutRedatingNonUserWrites() throws {
+        let identifier = "cloud-profile-save-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: identifier))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(identifier)
+        defer {
+            defaults.removePersistentDomain(forName: identifier)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let key = SymmetricKey(size: .bits256)
+        let store = ProfileLibraryStore(directory: directory, keyProvider: { _ in key })
+        let starter = try ProfileLibraryMigration.starterLibrary(id: "starter")
+        try store.save(starter)
+        var customized = starter
+        customized.profiles[0].profile.lines[1].name = "Custom line"
+        let changed = try store.saveTrackingCloudModification(
+            customized, previousDigest: starter.canonicalCloudDigest(), recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 100) }
+        )
+        XCTAssertTrue(changed.userModification)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 100)
+
+        let reset = try store.saveTrackingCloudModification(
+            starter, previousDigest: changed.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 300) }
+        )
+        XCTAssertTrue(reset.userModification)
+        XCTAssertEqual(reset.digest, try starter.canonicalCloudDigest())
+        XCTAssertEqual(try store.load(), starter)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 300)
+
+        let savedAgain = try store.saveTrackingCloudModification(
+            starter, previousDigest: reset.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 350) }
+        )
+        XCTAssertFalse(savedAgain.userModification)
+        let cloudApply = try store.saveTrackingCloudModification(
+            customized, previousDigest: savedAgain.digest, recordUserModification: false, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 400) }
+        )
+        XCTAssertFalse(cloudApply.userModification)
+        XCTAssertEqual(cloudApply.digest, changed.digest)
+
+        var invalid = starter
+        invalid.profiles = []
+        XCTAssertThrowsError(try store.saveTrackingCloudModification(
+            invalid, previousDigest: cloudApply.digest, recordUserModification: true, defaults: defaults,
+            now: { Date(timeIntervalSince1970: 500) }
+        ))
+        XCTAssertEqual(try store.load(), customized)
+        XCTAssertEqual(defaults.double(forKey: ProfileLibraryStore.localProfileModifiedAtKey), 300)
+    }
+
     func testMobileSubscriptionSurvivesEncryptedLibraryRoundTrip() throws {
         var library = try legacy([source()]).validated()
         var draft = library.snapshot()

@@ -7,9 +7,12 @@ import SwiftUI
 struct ConnectionView: View {
     @EnvironmentObject private var app: AppState
 
-    /// 焦点锚点：进入主视图时把焦点落在主操作按钮上，符合 tvOS「一眼可操作」预期。
+    /// 焦点锚点：已配置可连接时默认落在主操作按钮；尚未配置时落在「凭据」避免把初始焦点放到禁用按钮上。
     private enum Field: Hashable {
         case primaryAction
+        case scenarios
+        case credentials
+        case settings
     }
     @FocusState private var focus: Field?
 
@@ -24,7 +27,12 @@ struct ConnectionView: View {
         .padding(80)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("XDial")
-        .onAppear { focus = .primaryAction }
+        .onAppear { focus = primaryDisabled ? .credentials : .primaryAction }
+        .onChange(of: app.canConnect) { _, canConnect in
+            if canConnect, focus == nil || focus == .credentials {
+                focus = .primaryAction
+            }
+        }
     }
 
     // MARK: - 状态展示
@@ -51,6 +59,8 @@ struct ConnectionView: View {
             Text(scenarioSubtitle)
                 .font(.title3)
                 .foregroundStyle(.secondary)
+
+            TVCloudSyncBanner(sync: app.cloudSync)
         }
     }
 
@@ -127,12 +137,15 @@ struct ConnectionView: View {
                     title: app.tr("选择场景", "Scenarios")
                 )
             }
+            .focused($focus, equals: .scenarios)
             NavigationLink(value: Route.credentials) {
                 navTile(icon: "key.fill", title: app.tr("凭据", "Credentials"))
             }
+            .focused($focus, equals: .credentials)
             NavigationLink(value: Route.settings) {
                 navTile(icon: "gearshape.fill", title: app.tr("设置", "Settings"))
             }
+            .focused($focus, equals: .settings)
         }
     }
 
@@ -144,5 +157,47 @@ struct ConnectionView: View {
                 .font(.headline)
         }
         .frame(width: 220, height: 140)
+    }
+}
+
+/// 未完成配置时在主屏提示 iCloud 同步进度或阻塞原因，避免新装 Apple TV 用户在首页不知所措。
+private struct TVCloudSyncBanner: View {
+    @EnvironmentObject private var app: AppState
+    @ObservedObject var sync: ConfigurationSync
+
+    var body: some View {
+        if !app.isConnected && !app.isBusy && !app.isConnectionConfigured && app.engine.lastError == nil {
+            if sync.busy {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text(app.tr("正在从 iCloud 同步配置…", "Syncing configuration from iCloud…"))
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            } else if sync.enabled {
+                let hint = syncHintText
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 960)
+                }
+            }
+        }
+    }
+
+    private var syncHintText: String {
+        switch sync.status {
+        case .waitingForCloud:
+            return app.tr(
+                "iCloud 暂无配置，可在其他设备开启同步或进入「凭据」填写",
+                "No configuration in iCloud yet — sync from another device or enter credentials below"
+            )
+        case .upToDate, .idle:
+            return ""
+        default:
+            return sync.status.localizedText(chinese: app.language == .zh)
+        }
     }
 }

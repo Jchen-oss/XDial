@@ -62,6 +62,7 @@ struct GeneralSettingsView: View {
     private var startup: some View {
         VStack(alignment: .leading, spacing: 14) {
             CloudConfigurationSettings(sync: state.cloudSync, chinese: state.language == .zh, showNotice: state.presentDataUseNotice)
+                .toggleStyle(.switch)
             Divider()
             Toggle(state.tr("登录时启动", "Launch at login"), isOn: $state.launchAtLogin)
                 .toggleStyle(.switch)
@@ -75,8 +76,10 @@ struct GeneralSettingsView: View {
                 ))
             }
             Divider()
-            ConnectionNoticeSettings(chinese: state.language == .zh)
-                .toggleStyle(.switch)
+            ConnectionNoticeSettings(chinese: state.language == .zh) {
+                state.cloudPreferencesDidChange()
+            }
+            .toggleStyle(.switch)
             Divider()
             LocalSOCKSShareSettings(share: state.localSOCKSShare)
             Divider()

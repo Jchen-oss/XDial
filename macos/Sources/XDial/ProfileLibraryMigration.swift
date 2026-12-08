@@ -46,8 +46,16 @@ enum ProfileLibraryMigration {
         return try library(with: ProfileRecord(id: id, name: "默认配置", profile: convertProfile(original, id)))
     }
 
-    static func starterLibrary() throws -> ProfileLibrary {
-        try library(with: ProfileRecord(name: "默认配置", profile: .bootstrap()))
+    static func starterLibrary(id: String = UUID().uuidString.lowercased()) throws -> ProfileLibrary {
+        try library(with: ProfileRecord(id: id, name: "默认配置", profile: .bootstrap()))
+    }
+
+    static func defaultCloudLibrary(for existing: ProfileLibrary, seedLedger: SeedProfileLedger) throws -> ProfileLibrary? {
+        guard existing.profiles.count == 1, let record = existing.profiles.first, record.source == nil else { return nil }
+        guard let baseline = record.baseline else { return try starterLibrary(id: record.id) }
+        guard seedLedger.entries[record.name]?.profileID == record.id else { return nil }
+        return try library(with: ProfileRecord(id: record.id, name: record.name, profile: baseline,
+                                               baseline: baseline, resourceIDs: record.resourceIDs))
     }
 
     /// An empty library is created from the seed as is: its Scenarios keep their own names.

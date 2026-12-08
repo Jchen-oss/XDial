@@ -12,6 +12,7 @@ final class ConnectionNoticePresenter: NSObject, UNUserNotificationCenterDelegat
 
 struct ConnectionNoticeSettings: View {
     let chinese: Bool
+    var onChange: (() -> Void)? = nil
     @AppStorage(ConnectionNotice.disconnectPreferenceKey, store: ConnectionNotice.preferences) private var disconnect = false
     @AppStorage(ConnectionNotice.scenarioPreferenceKey, store: ConnectionNotice.preferences) private var scenario = false
     #if os(macOS)
@@ -26,7 +27,10 @@ struct ConnectionNoticeSettings: View {
     var body: some View {
         Toggle(
             chinese ? "意外断线与重连时通知" : "Notify on unexpected disconnect and reconnect",
-            isOn: Binding(get: { disconnect }, set: { ConnectionNotice.setDisconnectEnabled($0) })
+            isOn: Binding(get: { disconnect }, set: {
+                ConnectionNotice.setDisconnectEnabled($0)
+                onChange?()
+            })
         )
             .task(id: scenePhase) {
                 denied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
@@ -36,11 +40,27 @@ struct ConnectionNoticeSettings: View {
                     requestPermission()
                 }
             }
-        Toggle(chinese ? "场景切换时通知" : "Notify on scenario change", isOn: $scenario)
-            .onChange(of: scenario) { _, enabled in if enabled { requestPermission() } }
+        Toggle(
+            chinese ? "场景切换时通知" : "Notify on scenario change",
+            isOn: Binding(get: { scenario }, set: {
+                scenario = $0
+                onChange?()
+            })
+        )
+            .onChange(of: scenario) { _, enabled in
+                if enabled { requestPermission() }
+            }
         #if os(macOS)
-        Toggle(chinese ? "网络变化时通知" : "Notify on network change", isOn: $network)
-            .onChange(of: network) { _, enabled in if enabled { requestPermission() } }
+        Toggle(
+            chinese ? "网络变化时通知" : "Notify on network change",
+            isOn: Binding(get: { network }, set: {
+                network = $0
+                onChange?()
+            })
+        )
+            .onChange(of: network) { _, enabled in
+                if enabled { requestPermission() }
+            }
         #endif
         if disconnect || scenario || network {
             if denied {

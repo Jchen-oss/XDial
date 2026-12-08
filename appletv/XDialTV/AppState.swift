@@ -458,6 +458,8 @@ struct AppPersistenceContext {
     var seedRevisionKey: String { "xdial.preset-scenario-version" }
     /// 「打开 XDial 后自动连接」，默认关闭。
     var connectOnOpenKey: String { "xdial.connect-on-open" }
+    /// 用户上次修改并保存本机配置的 Unix 时间戳；不因云端同步、启动迁移或切场景改写。
+    var profileModifiedAtKey: String { "xdial.cloud.v1.localProfileSaveAt" }
     /// 用户已确认的「数据使用说明」版本。说明内容有实质变化时把 AppState.dataUseNoticeVersion 加一。
     var dataUseNoticeKey: String { "xdial.data-use-notice-version" }
 
@@ -549,6 +551,7 @@ final class AppState: ObservableObject {
                 ConnectionNotice.preferences.set(language.rawValue, forKey: "xdial.language")
             }
             #endif
+            if oldValue != language { cloudPreferencesDidChange() }
         }
     }
 
@@ -560,6 +563,7 @@ final class AppState: ObservableObject {
                 autoReconnectTask?.cancel()
                 autoReconnectTask = nil
             }
+            if oldValue != autoReconnectEnabled { cloudPreferencesDidChange() }
         }
     }
 
@@ -583,8 +587,10 @@ final class AppState: ObservableObject {
         didSet {
             persistence.defaults.set(connectOnOpenEnabled, forKey: persistence.connectOnOpenKey)
             if !connectOnOpenEnabled { openConnectPending = false }
+            if oldValue != connectOnOpenEnabled { cloudPreferencesDidChange() }
         }
     }
+    var isApplyingCloudConfiguration = false
     /// 本次启动还没处理过「打开后自动连接」。每次启动只用一次；用户先点了连接或断开就作废，
     /// 之后切换前后台、重新渲染首页都不会再发起连接。
     private var openConnectPending = false
@@ -605,6 +611,9 @@ final class AppState: ObservableObject {
     @Published var systemOnDemandEnabled: Bool {
         didSet {
             persistence.defaults.set(systemOnDemandEnabled, forKey: persistence.systemOnDemandKey)
+            #if os(iOS)
+            if oldValue != systemOnDemandEnabled { cloudPreferencesDidChange() }
+            #endif
             // 该开关决定系统在主 App 不运行时是否接管连接。切换后可能马上被系统
             // 挂起或终止，必须在调用系统配置前把用户意图同步落盘。
             persistence.defaults.synchronize()
@@ -1392,6 +1401,7 @@ final class AppState: ObservableObject {
         }
 
         guard current == "disconnected" else { return }
+        cloudSync.scheduleSync(immediate: true, force: true)
         tailscaleAuthRefreshGeneration &+= 1
         runtimeTailscaleNeedsLoginIDs = []
         let hadRunningConfiguration = runningProfileSnapshot != nil
@@ -1713,13 +1723,18 @@ final class AppState: ObservableObject {
         return persist(replacingConflictedState: true)
     }
 
-    private func persist(replacingConflictedState: Bool, normalizeForm: Bool = true) -> Bool {
+    private func persist(
+        replacingConflictedState: Bool,
+        normalizeForm: Bool = true,
+        recordUserModification: Bool = true
+    ) -> Bool {
         guard !persistenceRequiresRecovery || replacingConflictedState else {
             engine.lastError = persistenceRecoveryMessage
             profile = lastPersistedProfile
             return false
         }
 
+        let previousCanonical = lastPersistedProfile.canonicalForCloudSync
         profile.ensureConnectivityTestConfiguration()
 
         if normalizeForm {
@@ -1807,6 +1822,11 @@ final class AppState: ObservableObject {
         persistenceRequiresRecovery = false
         lastPersistedProfile = profile
         updatePendingRuntimeChanges()
+        if recordUserModification, !isApplyingCloudConfiguration,
+           profile.canonicalForCloudSync != previousCanonical {
+            persistence.defaults.set(Date().timeIntervalSince1970, forKey: persistence.profileModifiedAtKey)
+            cloudSync.scheduleSync()
+        }
         return true
     }
 
@@ -2010,7 +2030,7 @@ final class AppState: ObservableObject {
                 // 早期 envelope 或中断迁移可能仍把账号/URL 留在 UserDefaults；
                 // revision 已匹配，可以安全地重写为严格脱敏格式，同时把旧版
                 // Tailscale verified 登录事实迁移到专用字段。
-                if !save() {
+                if !persist(replacingConflictedState: false, recordUserModification: false) {
                     // 明文清理失败不能只提示后继续连接，否则敏感字段仍会长期留在
                     // UserDefaults。恢复入口只允许用户显式导入或重置。
                     persistenceRequiresRecovery = true
@@ -2058,7 +2078,7 @@ final class AppState: ObservableObject {
             lastPersistedProfile = loaded
             quarantinedLegacyValues = preexistingQuarantine
             persistenceRequiresRecovery = false
-            let saved = save()
+            let saved = persist(replacingConflictedState: false, recordUserModification: false)
             if saved, let pendingSeed {
                 persistence.defaults.set(pendingSeed.revision, forKey: persistence.seedRevisionKey)
             }
@@ -3557,7 +3577,7 @@ extension AppState {
 extension AppState {
     func cloudConfiguration() throws -> CloudConfiguration {
         guard !persistenceRequiresRecovery, profile == lastPersistedProfile else {
-            throw CloudSyncIssue("请先保存或修复本机配置 · Save or recover local configuration first")
+            throw CloudSyncIssue(.needsLocalRecovery)
         }
         return CloudConfiguration(profile: profile.forCloud, settings: cloudPreferences())
     }
@@ -3567,14 +3587,45 @@ extension AppState {
         !persistenceRequiresRecovery && persistence.defaults.data(forKey: persistence.profileKey) == nil
     }
 
-    func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
-        guard canMutateConfiguration else {
-            throw CloudSyncIssue("断开后将继续同步 · Sync will resume after disconnect")
-        }
+    /// 本机只有默认起步配置或未填写凭据的预置配置（即便切过场景或升级过预置）。
+    var isDefaultOnlyConfiguration: Bool {
+        guard !persistenceRequiresRecovery else { return false }
+        if hasNeverSavedConfiguration { return true }
+        return !profile.hasConfiguredAccess
+            && profile.canonicalForCloudSync == defaultProfile.canonicalForCloudSync
+    }
+
+    var localConfigurationModifiedAt: Date? {
+        let recorded = persistence.defaults.double(forKey: persistence.profileModifiedAtKey)
+        return recorded > 0 ? Date(timeIntervalSince1970: recorded) : nil
+    }
+
+    func validateCloudConfiguration(_ archive: CloudConfiguration) throws {
         try MobileConfigurationService.validate(archive.profile)
+    }
+
+    func prepareMergedCloudUpload(_ archive: CloudConfiguration) throws -> CloudConfiguration {
+        guard canMutateConfiguration else {
+            throw CloudSyncIssue(.deferredUntilDisconnect)
+        }
+        try validateCloudConfiguration(archive)
+        return archive
+    }
+
+    func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
+        _ = try prepareMergedCloudUpload(archive)
         let firstConfiguration = hasNeverSavedConfiguration
-        profile = archive.profile.restoringDeviceState(from: profile)
-        guard persist(replacingConflictedState: false, normalizeForm: false) else {
+        let previousActiveScenarioID = profile.activeScenarioID
+        var next = archive.profile.restoringDeviceState(from: profile)
+        if !firstConfiguration,
+           !previousActiveScenarioID.isEmpty,
+           next.scenarios.contains(where: { $0.id == previousActiveScenarioID }) {
+            next.activeScenarioID = previousActiveScenarioID
+        }
+        isApplyingCloudConfiguration = true
+        defer { isApplyingCloudConfiguration = false }
+        profile = next
+        guard persist(replacingConflictedState: false, normalizeForm: false, recordUserModification: false) else {
             throw CloudSyncIssue(engine.lastError ?? "无法保存配置 · Save failed")
         }
         applyCloudPreferences(archive.settings)

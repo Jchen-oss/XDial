@@ -1,6 +1,88 @@
 import CryptoKit
 import Foundation
 
+extension ConfigurationSync {
+    private struct LibraryEntry<Value: Encodable>: Identifiable {
+        let id: String
+        let value: Value
+    }
+
+    private static func sourceRecords(_ library: ProfileLibrary) -> [ProfileRecord] {
+        library.profiles.map { record in
+            var metadata = record
+            metadata.profile.lines.removeAll { $0.id != "direct" }
+            metadata.profile.ruleSets.removeAll()
+            return metadata
+        }
+    }
+
+    private static func resourceOwners(_ library: ProfileLibrary) -> [String: String] {
+        var owners: [String: String] = [:]
+        for record in library.profiles {
+            for line in record.profile.lines where line.id != "direct" { owners["line:\(line.id)"] = record.id }
+            for rule in record.profile.ruleSets { owners["rule:\(rule.id)"] = record.id }
+        }
+        return owners
+    }
+
+    static func addLibraryDigests(_ library: ProfileLibrary, to hashes: inout [String: String]) throws {
+        for record in sourceRecords(library) { hashes["record:\(record.id)"] = try sha256(record) }
+        for (resource, owner) in resourceOwners(library) { hashes["owner:\(resource)"] = try sha256(owner) }
+        for (group, source) in library.groupSources { hashes["groupSource:\(group)"] = try sha256(source) }
+        for (scene, source) in library.scenarioSources { hashes["scenarioSource:\(scene)"] = try sha256(source) }
+    }
+
+    static func mergeLibraries(_ localData: Data, _ remoteData: Data, draft: Profile,
+                               baseHashes: [String: String], localNewer: Bool) throws -> ProfileLibrary {
+        let local = try JSONDecoder().decode(ProfileLibrary.self, from: localData).validated()
+        let remote = try JSONDecoder().decode(ProfileLibrary.self, from: remoteData).validated()
+        var result = localNewer ? local : remote
+        result.profiles = try mergeCollection(kind: "record", local: sourceRecords(local), remote: sourceRecords(remote),
+                                              baseHashes: baseHashes, localNewer: localNewer, digest: sha256)
+        guard let first = result.profiles.first else { throw ProfileLibraryError.invalid("同步结果缺少配置来源") }
+        let indices = Dictionary(uniqueKeysWithValues: result.profiles.enumerated().map { ($0.element.id, $0.offset) })
+        if indices[result.editingProfileID] == nil { result.editingProfileID = first.id }
+
+        func mergeEntries<Value: Encodable>(_ kind: String, _ local: [String: Value],
+                                             _ remote: [String: Value]) throws -> [String: Value] {
+            func entries(_ values: [String: Value]) -> [LibraryEntry<Value>] {
+                values.keys.sorted().compactMap { key in values[key].map { LibraryEntry(id: key, value: $0) } }
+            }
+            let merged = try mergeCollection(kind: kind, local: entries(local), remote: entries(remote),
+                                             baseHashes: baseHashes, localNewer: localNewer, digest: { try sha256($0.value) })
+            return Dictionary(uniqueKeysWithValues: merged.map { ($0.id, $0.value) })
+        }
+
+        let localOwners = resourceOwners(local)
+        let remoteOwners = resourceOwners(remote)
+        let owners = try mergeEntries("owner", localOwners, remoteOwners)
+        func ownerIndex(_ resource: String) throws -> Int {
+            let priorOwner = localNewer ? (localOwners[resource] ?? remoteOwners[resource])
+                                        : (remoteOwners[resource] ?? localOwners[resource])
+            let owner = owners[resource] ?? priorOwner ?? result.editingProfileID
+            guard let index = indices[owner] else { throw ProfileLibraryError.invalid("同步资源的原有来源已删除") }
+            return index
+        }
+
+        for line in draft.lines where line.id != "direct" && !line.isGroup {
+            let index = try ownerIndex("line:\(line.id)")
+            result.profiles[index].profile.lines.append(line)
+        }
+        for rule in draft.ruleSets {
+            let index = try ownerIndex("rule:\(rule.id)")
+            result.profiles[index].profile.ruleSets.append(rule)
+        }
+        result.groupSources = try mergeEntries("groupSource", local.groupSources, remote.groupSources)
+        result.scenarioSources = try mergeEntries("scenarioSource", local.scenarioSources, remote.scenarioSources)
+        result.applyDraft(draft, editingProfileID: result.editingProfileID)
+        guard result.groupSources.values.allSatisfy({ indices[$0.profileID] != nil }),
+              result.scenarioSources.values.allSatisfy({ indices[$0] != nil }) else {
+            throw ProfileLibraryError.invalid("同步场景或线路组的原有来源已删除")
+        }
+        return try result.validated()
+    }
+}
+
 struct GlobalGroupSource: Codable, Hashable {
     var profileID: String
     var groupID: String
@@ -49,6 +131,34 @@ extension Profile {
 }
 
 extension ProfileLibrary {
+    func portableCloudPayload() throws -> (Profile, Data) {
+        var portable = self
+        for index in portable.profiles.indices {
+            portable.profiles[index].profile = portable.profiles[index].profile.forCloud
+            portable.profiles[index].baseline = portable.profiles[index].baseline?.forCloud
+        }
+        let snapshot = portable.snapshot().forCloud
+        portable.mobileSubscriptions = snapshot.subscriptions
+        return (snapshot, try CloudConfiguration.encode(portable))
+    }
+
+    @MainActor
+    func canonicalCloudDigest() throws -> String {
+        let (snapshot, data) = try portableCloudPayload()
+        return try ConfigurationSync.combinedProfileDigest(
+            CloudConfiguration(profile: snapshot, library: data, settings: [:])
+        )
+    }
+
+    @MainActor
+    func isDefaultCloudLibrary(seedLedger: SeedProfileLedger) throws -> Bool {
+        guard !snapshot().hasConfiguredAccess,
+              let expected = try ProfileLibraryMigration.defaultCloudLibrary(for: self, seedLedger: seedLedger) else { return false }
+        let (_, localData) = try portableCloudPayload()
+        let (_, expectedData) = try expected.portableCloudPayload()
+        return try ConfigurationSync.libraryDigest(localData) == ConfigurationSync.libraryDigest(expectedData)
+    }
+
     /// An editor/runtime value, never a second persisted copy of source resources.
     func snapshot() -> Profile {
         var result = Profile()

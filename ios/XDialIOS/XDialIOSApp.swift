@@ -36,6 +36,7 @@ struct MobileRootView: View {
                 case .active:
                     LocationScenarios.shared.reconcile()
                     MobileAppRuntime.tailscaleSetupBackgroundGuard.becameActive()
+                    app.cloudSync.scheduleSync(immediate: true)
                 case .inactive: MobileAppRuntime.tailscaleSetupBackgroundGuard.becameInactive()
                 @unknown default: break
                 }

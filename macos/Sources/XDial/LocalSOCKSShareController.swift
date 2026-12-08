@@ -48,6 +48,7 @@ final class LocalSOCKSShareController: ObservableObject {
             guard ingressMode != oldValue else { return }
             defaults.set(ingressMode.rawValue, forKey: LocalSOCKSPreferenceKey.ingressMode)
             synchronize(force: false)
+            onPreferenceChange?()
         }
     }
     /// 接管系统时是否附加本机 SOCKS5；仅 SOCKS5 方式下端口总是开启。
@@ -56,12 +57,14 @@ final class LocalSOCKSShareController: ObservableObject {
             guard isEnabled != oldValue else { return }
             defaults.set(isEnabled, forKey: LocalSOCKSPreferenceKey.enabled)
             synchronize(force: false)
+            onPreferenceChange?()
         }
     }
     @Published private(set) var port: Int
     @Published private(set) var phase: Phase = .off
     /// 当前已提交连接的入口；未连接时为 nil。
     @Published private(set) var committedIngress: ConnectionIngress?
+    var onPreferenceChange: (() -> Void)?
 
     private let defaults: UserDefaults
     private let send: Send
@@ -102,6 +105,7 @@ final class LocalSOCKSShareController: ObservableObject {
         port = newPort
         defaults.set(newPort, forKey: LocalSOCKSPreferenceKey.port)
         synchronize(force: false)
+        onPreferenceChange?()
         return true
     }
 
