@@ -14,6 +14,10 @@ macOS 菜单栏网络分流工具；iOS / tvOS 共用 Go 核心。
 - 企业专属的预置 Profile、随包规则和私有签名覆盖配置保存在企业私有仓库，打包时注入，不进本仓库。
   证书私钥、API 密钥、公证凭据和描述文件不进本仓库。提交前跑 `make public-content-gate`。
 
+## HarmonyOS 集成分支
+
+HarmonyOS 开发在 Jchen-oss/XDial 的 harmony 上进行，单向合入 xindong/XDial 的 main。鸿蒙改动提交到该集成分支，不向任一 main 或 kafeifei/XDial 提 PR。仅涉及鸿蒙的改动使用鸿蒙 SDK 和对应设备验收。
+
 ## 分支
 
 | 分支 | 用途 | 规则 |

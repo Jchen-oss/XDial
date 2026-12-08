@@ -3,6 +3,8 @@
 2026-11-17；基线 origin/main ba959c3。首个交付是 Android 可安装、真实系统
 VPN 可连接。AAR、APK 构建成功均不代表全平台完成。
 
+HarmonyOS 手机端的真机基线和交付阶段见[鸿蒙客户端路线图](harmony-client.md)。
+
 ## 能力矩阵（当前实际状态）
 
 | 能力 | macOS | iOS | tvOS | Android | Windows | Linux |
