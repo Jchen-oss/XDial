@@ -35,3 +35,15 @@ ALN-AL00 使用同一 dual Scenario。验证包仅在测试期间开启 sing-box
     06:57:37 INFO outbound/shadowsocks[proxy-proxy]: outbound connection to 192.0.2.42:28442
 
 前一请求访问 /resolve?name=example.com，浏览器显示 Status 0 和两个 A 记录。后一请求的唯一标记 /xdial-final-control 在同秒由接收端记录，来源为代理出口且返回 200。测试后断开 VPN、恢复基线验证包并停止临时服务。
+
+## 出站绑定失败与恢复（ALN-AL00）
+
+临时验证包使用应用实际 filesDir 中的标记控制原生绑定回调。在调用 OH_NetConn_BindSocket 前注入 ENETUNREACH。同一 Wi-Fi、同一 VPN 会话、同一 Shadowsocks 目标，华为浏览器每轮发起带不同路径的新请求。以下为北京时间。
+
+| 时间 | 标记 | 观测 |
+|---|---|---|
+| 15:10:37 | xdial-bind-base-11 | 接收端返回 HTTP 200 |
+| 15:10:40 | xdial-bind-fail-12 | sing-box 对 proxy-proxy 的拨号记录两次 ohos: socket protection denied。浏览器显示网站暂时无法打开，接收端没有该标记 |
+| 15:11:06 | xdial-bind-recover-13 | 移除故障标记后，接收端返回 HTTP 200 |
+
+首次尝试使用硬编码的标记目录，未触发故障。上表取自修正目录后的完整复测。覆盖已注册回调返回错误的 TCP 拨号；回调缺失是独立路径。测试后断开 VPN 并恢复基线包。
