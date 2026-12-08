@@ -771,7 +771,7 @@ struct HomeView: View {
                         get: { autoScenario },
                         set: {
                             autoScenario = $0
-                            app.cloudSync.scheduleSync()
+                            app.cloudPreferencesDidChange()
                         }
                     )) {
                         Text(app.tr("自动", "Auto"))
@@ -887,7 +887,7 @@ struct HomeView: View {
             onManualSelection: {
                 if autoScenario {
                     autoScenario = false
-                    app.cloudSync.scheduleSync()
+                    app.cloudPreferencesDidChange()
                 }
                 app.updateScenarioAutoPolicy()
             }

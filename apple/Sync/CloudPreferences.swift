@@ -2,6 +2,7 @@ import Foundation
 
 extension AppState {
     func configureCloudSync(noticeAccepted: Bool) {
+        cloudSync.observeLocalPreferences(cloudPreferences())
         cloudSync.configure(noticeAccepted: noticeAccepted, capture: { [weak self] in
             guard let self, self.dataUseNoticeAccepted else {
                 throw CloudSyncIssue(.needsDataUseNotice)
@@ -18,6 +19,12 @@ extension AppState {
         }, localModifiedAt: { [weak self] in
             self?.localConfigurationModifiedAt
         })
+    }
+
+    func cloudPreferencesDidChange() {
+        guard !isApplyingCloudConfiguration else { return }
+        cloudSync.observeLocalPreferences(cloudPreferences())
+        cloudSync.scheduleSync()
     }
 
     func cloudPreferences() -> [String: String] {

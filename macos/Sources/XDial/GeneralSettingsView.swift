@@ -77,7 +77,7 @@ struct GeneralSettingsView: View {
             }
             Divider()
             ConnectionNoticeSettings(chinese: state.language == .zh) {
-                state.cloudSync.scheduleSync()
+                state.cloudPreferencesDidChange()
             }
             .toggleStyle(.switch)
             Divider()

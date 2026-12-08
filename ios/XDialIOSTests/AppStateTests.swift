@@ -3811,6 +3811,70 @@ final class FirstCloudConfigurationTests: XCTestCase {
         XCTAssertEqual(persistence.defaults.double(forKey: key), 500)
     }
 
+    func testOfflinePreferenceEditSurvivesRestartWithoutBecomingNewerThanCloud() throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        sync.setEnabled(false)
+        var base = cloudCopy()
+        base.settings = ["appearance": "system", "language": "en"]
+        sync.observeLocalPreferences(base.settings, now: 50)
+
+        var offline = base
+        offline.settings["appearance"] = "light"
+        sync.observeLocalPreferences(offline.settings, now: 100)
+        let restarted = ConfigurationSync(defaults: persistence.defaults)
+        restarted.refreshLocalObservation(for: offline, now: 300)
+        let times = try XCTUnwrap(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.localSettingsUpdatedAt") as? [String: TimeInterval])
+        XCTAssertEqual(times, ["appearance": 100])
+
+        var cloud = base
+        cloud.settings["appearance"] = "dark"
+        let resolution = try ConfigurationSync.resolve(
+            state: .init(tag: "base", profileHash: ConfigurationSync.profileDigest(base.profile), libraryHash: nil,
+                         entityHashes: ConfigurationSync.entityDigests(for: base.profile), syncedSettings: base.settings),
+            local: makeLocalSnapshot(offline, settingsUpdatedAt: times),
+            remote: makeRemoteSnapshot(tag: "remote", cloud, recordModifiedAt: 200)
+        )
+        guard case .applyLocal(let winner) = resolution.action else { return XCTFail("Expected the later cloud preference") }
+        XCTAssertEqual(winner.settings["appearance"], "dark")
+        restarted.rememberLocalObservation(winner, profileUpdatedAt: 0, settingsUpdatedAt: resolution.settingsUpdatedAt)
+        restarted.refreshLocalObservation(for: winner, now: 400)
+        XCTAssertEqual(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.localSettingsUpdatedAt")?["appearance"] as? TimeInterval, 200)
+    }
+
+    func testUploadAcknowledgementDoesNotRedatePreferenceEditedInFlight() throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        var uploaded = cloudCopy()
+        uploaded.settings = ["appearance": "system", "language": "en"]
+        sync.observeLocalPreferences(uploaded.settings, now: 50)
+        uploaded.settings["appearance"] = "light"
+        sync.observeLocalPreferences(uploaded.settings, now: 100)
+        let sent = try makeLocalSnapshot(uploaded, settingsUpdatedAt: ["appearance": 100])
+
+        var current = uploaded
+        current.settings["appearance"] = "dark"
+        sync.observeLocalPreferences(current.settings, now: 200)
+        sync.recordCheckpoint(owner: "owner", tag: "uploaded", localSnapshot: sent, syncedSettings: uploaded.settings,
+                              profileUpdatedAt: 0, settingsUpdatedAt: ["appearance": 100, "language": 90])
+        sync.refreshLocalObservation(for: current, now: 300)
+
+        let times = persistence.defaults.dictionary(forKey: "xdial.cloud.v1.localSettingsUpdatedAt") as? [String: TimeInterval]
+        XCTAssertEqual(times, ["appearance": 200, "language": 90])
+    }
+
+    func testChangingLanguageWhileSyncIsDisabledRecordsThePreferenceAtTheSetter() throws {
+        let persistence = makePersistence()
+        let (app, _, _) = newDevice(persistence)
+        app.cloudSync.setEnabled(false)
+        app.cloudSync.observeLocalPreferences(app.cloudPreferences())
+        let beforeEdit = Date().timeIntervalSince1970
+        app.language = app.language == .en ? .zh : .en
+        let times = try XCTUnwrap(persistence.defaults.dictionary(forKey: "xdial.cloud.v1.localSettingsUpdatedAt") as? [String: TimeInterval])
+        XCTAssertEqual(Set(times.keys), ["language"])
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(times["language"]), beforeEdit)
+    }
+
     func testConcurrentDisjointEditsMergeAutomaticallyAndPreserveBothSides() throws {
         let base = cloudCopy()
         let baseState = ConfigurationSync.SyncState(

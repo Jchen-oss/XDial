@@ -71,7 +71,7 @@ final class AppState: ObservableObject {
             cancelNetworkEpochQuietWindow()
             refreshRegionSelection()
             if automaticScenario { activateScenarioForCurrentSSIDIfNeeded(forceMatching: true) }
-            if !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            cloudPreferencesDidChange()
         }
     }
 
@@ -205,7 +205,7 @@ final class AppState: ObservableObject {
     @Published var language: Lang {
         didSet {
             xdialDefaults.set(language.rawValue, forKey: "xdial.language")
-            if oldValue != language, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != language { cloudPreferencesDidChange() }
         }
     }
     @Published var appearance: AppAppearance {
@@ -215,7 +215,7 @@ final class AppState: ObservableObject {
                 forKey: "xdial.appearance"
             )
             XDialWindowAppearanceController.applyToApplication(appearance)
-            if oldValue != appearance, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != appearance { cloudPreferencesDidChange() }
         }
     }
     @Published var showsMenuBarTraffic = true {
@@ -224,14 +224,14 @@ final class AppState: ObservableObject {
                 showsMenuBarTraffic,
                 forKey: "xdial.showsMenuBarTraffic"
             )
-            if oldValue != showsMenuBarTraffic, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != showsMenuBarTraffic { cloudPreferencesDidChange() }
         }
     }
     @Published var launchAtLogin: Bool {
         didSet {
             xdialDefaults.set(launchAtLogin, forKey: "xdial.launchAtLogin")
             updateLaunchAtLogin()
-            if oldValue != launchAtLogin, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != launchAtLogin { cloudPreferencesDidChange() }
         }
     }
     @Published var autoConnect: Bool {
@@ -240,7 +240,7 @@ final class AppState: ObservableObject {
             if !autoConnect {
                 launchAutoConnectPending = false
             }
-            if oldValue != autoConnect, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != autoConnect { cloudPreferencesDidChange() }
         }
     }
 
@@ -753,8 +753,7 @@ final class AppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &engineSubs)
         localSOCKSShare.onPreferenceChange = { [weak self] in
-            guard let self, !self.isApplyingCloudConfiguration else { return }
-            self.cloudSync.scheduleSync()
+            self?.cloudPreferencesDidChange()
         }
         engine.underlayChangeHandler = {
             [weak self] fingerprint, connectivityRestored in

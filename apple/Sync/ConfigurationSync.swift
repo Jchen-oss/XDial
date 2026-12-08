@@ -602,6 +602,8 @@ final class ConfigurationSync: ObservableObject {
                 case .applyLocal(let resolved):
                     try apply(resolved)
                     let afterApply = try capture()
+                    rememberLocalObservation(afterApply, profileUpdatedAt: resolution.profileUpdatedAt,
+                                             settingsUpdatedAt: resolution.settingsUpdatedAt)
                     let appliedSnapshot = try makeLocalSnapshot(afterApply)
                     recordCheckpoint(
                         owner: owner,
@@ -640,9 +642,9 @@ final class ConfigurationSync: ObservableObject {
                 case .applyAndUpload(var resolved):
                     try apply(resolved)
                     let afterApply = try capture()
-                    let appliedSnapshot = try makeLocalSnapshot(afterApply)
                     rememberLocalObservation(afterApply, profileUpdatedAt: resolution.profileUpdatedAt,
                                              settingsUpdatedAt: resolution.settingsUpdatedAt)
+                    let appliedSnapshot = try makeLocalSnapshot(afterApply)
                     // Refresh macOS desktop library bytes from the freshly applied local
                     // library while retaining the remote library on mobile.
                     if let refreshedLibrary = afterApply.library {
@@ -749,23 +751,22 @@ final class ConfigurationSync: ObservableObject {
             localProfileUpdatedAt = explicitModifiedAt > 0 ? explicitModifiedAt : now
         }
 
-        if let previous = observedSettings {
-            var timestamps = localSettingsUpdatedAt
-            var changed = false
-            for (key, value) in configuration.settings where previous[key] != value {
-                timestamps[key] = now
-                changed = true
-            }
-            if changed {
-                observedSettings = configuration.settings
-                localSettingsUpdatedAt = timestamps
-            }
-        } else {
-            observedSettings = configuration.settings
-        }
+        observeLocalPreferences(configuration.settings, now: now)
     }
 
-    private func recordCheckpoint(
+    func observeLocalPreferences(_ settings: [String: String], now: TimeInterval = Date().timeIntervalSince1970) {
+        if let previous = observedSettings {
+            guard previous != settings else { return }
+            var timestamps = localSettingsUpdatedAt
+            for (key, value) in settings where previous[key] != value {
+                timestamps[key] = now
+            }
+            localSettingsUpdatedAt = timestamps
+        }
+        observedSettings = settings
+    }
+
+    func recordCheckpoint(
         owner: String,
         tag: String,
         localSnapshot: LocalSnapshot,
@@ -784,8 +785,17 @@ final class ConfigurationSync: ObservableObject {
         marker = nextMarker
         syncedEntities = localSnapshot.entityHashes
         self.syncedSettings = syncedSettings
-        rememberLocalObservation(localSnapshot.configuration, profileUpdatedAt: profileUpdatedAt,
-                                 settingsUpdatedAt: settingsUpdatedAt)
+        observedProfileHash = try? Self.combinedProfileDigest(localSnapshot.configuration)
+        localProfileUpdatedAt = profileUpdatedAt
+        let observed = observedSettings ?? [:]
+        var timestamps = localSettingsUpdatedAt
+        for (key, value) in localSnapshot.configuration.settings
+            where observed[key] == value && timestamps[key] == localSnapshot.settingsUpdatedAt[key] {
+            if let confirmedTime = settingsUpdatedAt[key], syncedSettings[key] == value {
+                timestamps[key] = confirmedTime
+            }
+        }
+        localSettingsUpdatedAt = timestamps
     }
 
     func rememberLocalObservation(_ configuration: CloudConfiguration, profileUpdatedAt: TimeInterval,
@@ -794,8 +804,8 @@ final class ConfigurationSync: ObservableObject {
         localProfileUpdatedAt = profileUpdatedAt
         observedSettings = configuration.settings
         var nextLocalSettingsTS = localSettingsUpdatedAt
-        for (key, value) in settingsUpdatedAt {
-            nextLocalSettingsTS[key] = value
+        for key in configuration.settings.keys {
+            if let timestamp = settingsUpdatedAt[key] { nextLocalSettingsTS[key] = timestamp }
         }
         localSettingsUpdatedAt = nextLocalSettingsTS
     }

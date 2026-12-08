@@ -80,7 +80,7 @@ struct MobileSettingsView: View {
                             get: { showsLiveActivity },
                             set: {
                                 showsLiveActivity = $0
-                                app.cloudSync.scheduleSync()
+                                app.cloudPreferencesDidChange()
                             }
                         )
                     )
@@ -124,7 +124,7 @@ struct MobileSettingsView: View {
 
                 Section(app.tr("通知", "Notifications")) {
                     ConnectionNoticeSettings(chinese: app.language == .zh) {
-                        app.cloudSync.scheduleSync()
+                        app.cloudPreferencesDidChange()
                     }
                 }
 

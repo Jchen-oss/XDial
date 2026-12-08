@@ -551,7 +551,7 @@ final class AppState: ObservableObject {
                 ConnectionNotice.preferences.set(language.rawValue, forKey: "xdial.language")
             }
             #endif
-            if oldValue != language, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != language { cloudPreferencesDidChange() }
         }
     }
 
@@ -563,7 +563,7 @@ final class AppState: ObservableObject {
                 autoReconnectTask?.cancel()
                 autoReconnectTask = nil
             }
-            if oldValue != autoReconnectEnabled, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != autoReconnectEnabled { cloudPreferencesDidChange() }
         }
     }
 
@@ -587,10 +587,10 @@ final class AppState: ObservableObject {
         didSet {
             persistence.defaults.set(connectOnOpenEnabled, forKey: persistence.connectOnOpenKey)
             if !connectOnOpenEnabled { openConnectPending = false }
-            if oldValue != connectOnOpenEnabled, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
+            if oldValue != connectOnOpenEnabled { cloudPreferencesDidChange() }
         }
     }
-    private var isApplyingCloudConfiguration = false
+    var isApplyingCloudConfiguration = false
     /// 本次启动还没处理过「打开后自动连接」。每次启动只用一次；用户先点了连接或断开就作废，
     /// 之后切换前后台、重新渲染首页都不会再发起连接。
     private var openConnectPending = false
@@ -611,13 +611,13 @@ final class AppState: ObservableObject {
     @Published var systemOnDemandEnabled: Bool {
         didSet {
             persistence.defaults.set(systemOnDemandEnabled, forKey: persistence.systemOnDemandKey)
+            #if os(iOS)
+            if oldValue != systemOnDemandEnabled { cloudPreferencesDidChange() }
+            #endif
             // 该开关决定系统在主 App 不运行时是否接管连接。切换后可能马上被系统
             // 挂起或终止，必须在调用系统配置前把用户意图同步落盘。
             persistence.defaults.synchronize()
             tunnelManager?.setSystemOnDemandEnabled(systemOnDemandEnabled)
-            #if os(iOS)
-            if oldValue != systemOnDemandEnabled, !isApplyingCloudConfiguration { cloudSync.scheduleSync() }
-            #endif
         }
     }
     @Published private(set) var systemOnDemandState: SystemOnDemandState = .disabled
