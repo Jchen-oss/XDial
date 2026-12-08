@@ -1,0 +1,6 @@
+{
+  "name": "libxdialbridge.so",
+  "types": "./Index.d.ts",
+  "version": "0.0.1",
+  "description": "XDial spike native bridge"
+}

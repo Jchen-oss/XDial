@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.0.1",
+  "description": "XDial spike entry",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libxdialbridge.so": "file:./src/main/cpp/types/libxdialbridge"
+  }
+}
