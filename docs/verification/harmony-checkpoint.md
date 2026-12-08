@@ -66,3 +66,9 @@ ALN-AL00 使用同一 dual Scenario。验证包仅在测试期间开启 sing-box
 | Shadowsocks | 07:29:02，连接 3900951488 记录 outbound/shadowsocks[proxy-proxy]: outbound packet connection to 192.0.2.42:28442 | 代理收到该目标的 UDP 会话。受控 STUN 端点记录事务 476259326755544b6372615a，回送按事务生成的映射端口 38274。浏览器报告同一端口 |
 
 Direct 使用公共服务，核对依据为浏览器配置的目标、同一核心连接编号的协议与出站记录，以及浏览器收到有效响应后生成的 srflx 候选。Shadowsocks 另外核对了服务端事务和响应值。验收结束后断开 VPN、恢复正常签名包，关闭临时端点并移除页面加载用的 USB 转发。
+
+### UDP 双出口后的自动化回归
+
+在干净检出的 a211a53 上使用 Go 1.26.5 执行 `make test`，退出码为 0。gVisor TUN 多目标 UDP、Direct 端点无关映射、IPv4/IPv6、VPN bridge 多目标转发与 socket 保护用例全部通过。
+
+本轮有三项条件跳过。真实订阅和 Surge 导入用例缺少本地样本，非 Darwin 的底层 DNS 回退用例在 macOS 上跳过。上述 UDP 关键用例均实际运行。
