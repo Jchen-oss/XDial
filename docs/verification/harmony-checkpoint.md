@@ -55,3 +55,14 @@ ALN-AL00 使用同一 dual Scenario。验证包仅在测试期间开启 sing-box
 2026-12-08 使用临时 HAP 将原生桥传给 xd_create_bound 的参数改为 nullptr。15:20:17（北京时间）点击连接，VPN 状态记录 socket binding callback not registered，随后记录 onDestroy 和 vpn destroyed。该次启动没有 vpn.create fd 或会话启动记录。
 
 覆盖安装同源正常包后，15:20:36 的连接获得 TUN fd 并启动成功。百度和 example.com 均返回 HTTP 200，断开后应用内核心自检通过。真机保留正常包。
+
+## 普通 UDP 双出口（ALN-AL00，2026-12-08）
+
+华为浏览器在同一 dual Scenario 和 Wi-Fi VPN 会话中顺序发起两个 WebRTC STUN Binding 请求。页面经 USB 加载，两个 STUN 请求均使用 IPv4 UDP。验证包基于 b647a6d，临时启用核心调试日志及双线路 Profile。
+
+| Line | 手机核心日志（UTC） | 浏览器回包证据 |
+|---|---|---|
+| Direct | 07:29:01，连接 1892541910 先记录 sniffed packet protocol: stun，再记录 outbound/direct[direct]: outbound packet connection | 目标为公网 STUN 端点 111.206.174.2:3478。07:29:02 浏览器产生 UDP srflx 候选，映射端口 47504 |
+| Shadowsocks | 07:29:02，连接 3900951488 记录 outbound/shadowsocks[proxy-proxy]: outbound packet connection to 192.0.2.42:28442 | 代理收到该目标的 UDP 会话。受控 STUN 端点记录事务 476259326755544b6372615a，回送按事务生成的映射端口 38274。浏览器报告同一端口 |
+
+Direct 使用公共服务，核对依据为浏览器配置的目标、同一核心连接编号的协议与出站记录，以及浏览器收到有效响应后生成的 srflx 候选。Shadowsocks 另外核对了服务端事务和响应值。验收结束后断开 VPN、恢复正常签名包，关闭临时端点并移除页面加载用的 USB 转发。
