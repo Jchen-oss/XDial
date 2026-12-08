@@ -44,10 +44,10 @@ manifest = out / 'overlay.json'
 data = json.loads(manifest.read_text())
 data['Replace'][str(source)] = str(replacement)
 generator = source.parents[1] / "config/generator.go"
-mtu_field = '"mtu":     9000'
+mtu_field = 'mtu := 9000'
 assert generator.read_text().count(mtu_field) == 1
 adjusted = out / "generator.go"
-adjusted.write_text(generator.read_text().replace(mtu_field, '"mtu":     1500'))
+adjusted.write_text(generator.read_text().replace(mtu_field, 'mtu := 1500'))
 data['Replace'][str(generator)] = str(adjusted)
 manifest.write_text(json.dumps(data))
 PYOVERLAY
