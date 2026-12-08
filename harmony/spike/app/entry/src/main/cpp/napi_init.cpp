@@ -229,6 +229,10 @@ std::string RunCore(const std::string &op, const std::string &a, const std::stri
     if (op == "prepare" && g_core.prepare) { return TakeString(g_core.prepare(a.c_str(), b.c_str(), c.c_str())); }
     if (op == "route_probe") return RouteProbe(n);
     if (op == "ifindex") return std::to_string(if_nametoindex(a.c_str()));
+    if (op == "recovery_attempt") {
+        auto fn = reinterpret_cast<Fn2>(dlsym(g_core.handle, "xd_recovery_attempt"));
+        return fn ? TakeString(fn(a.c_str(), b.c_str())) : "";
+    }
     if (op == "refresh_dns") {
         auto fn = reinterpret_cast<Fn3>(dlsym(g_core.handle, "xd_refresh_dns"));
         return fn ? TakeString(fn(a.c_str(), b.c_str(), c.c_str())) : "missing refresh symbol";

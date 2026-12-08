@@ -1,9 +1,11 @@
 // Spike UI: self-test the core in the app process, start/stop the VPN extension,
 // and fetch a page through the TUN (this UI process is not VPN-protected).
-import { common, Want } from '@kit.AbilityKit';
+import { common } from '@kit.AbilityKit';
 import { vpnExtension, http } from '@kit.NetworkKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { call, clearStatus, prepareCore, readStatus, REMOTE_PROFILE } from '../common/CoreBridge';
+
+import { beginRequest, endRequest, requested, vpnWant } from '../common/VpnRecovery';
 
 @Entry
 @Component
@@ -14,10 +16,6 @@ struct Index {
 
   private log(line: string): void {
     this.lines = this.lines.concat([line]);
-  }
-
-  private vpnWant(profile: string): Want {
-    return { bundleName: this.ctx.applicationInfo.name, abilityName: 'XDialVpnAbility', parameters: { 'profile': profile } };
   }
 
   private async selfTest(): Promise<void> {
@@ -36,19 +34,24 @@ struct Index {
     this.log(`stop: ${await call('stop')}`);
   }
 
-  private async startVpn(profile: string): Promise<void> {
+  private async startVpn(): Promise<void> {
+    if (requested(this.ctx.filesDir)) return;
+    const token = beginRequest(this.ctx.filesDir);
     clearStatus(this.ctx.filesDir);
     try {
-      await vpnExtension.startVpnExtensionAbility(this.vpnWant(profile));
+      await vpnExtension.startVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
       this.log(`VPN 扩展已启动，请查看 VPN 状态确认连接结果`);
     } catch (e) {
+      endRequest(this.ctx.filesDir, token);
       this.log(`startVpnExtensionAbility failed: ${JSON.stringify(e)}`);
     }
   }
 
   private async stopVpn(): Promise<void> {
     try {
-      await vpnExtension.stopVpnExtensionAbility(this.vpnWant('direct'));
+      const token = requested(this.ctx.filesDir);
+      endRequest(this.ctx.filesDir, token);
+      await vpnExtension.stopVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
       this.log('stopVpnExtensionAbility: ok');
     } catch (e) {
       this.log(`stopVpnExtensionAbility failed: ${JSON.stringify(e)}`);
@@ -74,7 +77,7 @@ struct Index {
       Text('XDial 鸿蒙验证').fontSize(22).fontWeight(FontWeight.Bold)
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         Button('① 核心自检').onClick(() => { this.selfTest(); })
-        Button('② 连接 VPN').onClick(() => { this.startVpn('direct'); })
+        Button('② 连接 VPN').onClick(() => { this.startVpn(); })
         Button('③ 网页测试').onClick(() => {
 
           this.fetchPage('https://www.baidu.com/');
