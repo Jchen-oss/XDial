@@ -641,6 +641,8 @@ final class ConfigurationSync: ObservableObject {
                     try apply(resolved)
                     let afterApply = try capture()
                     let appliedSnapshot = try makeLocalSnapshot(afterApply)
+                    rememberLocalObservation(afterApply, profileUpdatedAt: resolution.profileUpdatedAt,
+                                             settingsUpdatedAt: resolution.settingsUpdatedAt)
                     // Refresh macOS desktop library bytes from the freshly applied local
                     // library while retaining the remote library on mobile.
                     if let refreshedLibrary = afterApply.library {
@@ -734,7 +736,7 @@ final class ConfigurationSync: ObservableObject {
         return true
     }
 
-    private func refreshLocalObservation(for configuration: CloudConfiguration, now: TimeInterval) {
+    func refreshLocalObservation(for configuration: CloudConfiguration, now: TimeInterval) {
         let combined = (try? Self.combinedProfileDigest(configuration)) ?? ""
         let explicitModifiedAt = localModifiedAt()?.timeIntervalSince1970 ?? 0
         if observedProfileHash == nil {
@@ -744,7 +746,7 @@ final class ConfigurationSync: ObservableObject {
             }
         } else if observedProfileHash != combined {
             observedProfileHash = combined
-            localProfileUpdatedAt = max(now, explicitModifiedAt)
+            localProfileUpdatedAt = explicitModifiedAt > 0 ? explicitModifiedAt : now
         }
 
         if let previous = observedSettings {
@@ -782,9 +784,15 @@ final class ConfigurationSync: ObservableObject {
         marker = nextMarker
         syncedEntities = localSnapshot.entityHashes
         self.syncedSettings = syncedSettings
-        observedProfileHash = (try? Self.combinedProfileDigest(localSnapshot.configuration)) ?? localSnapshot.profileHash
+        rememberLocalObservation(localSnapshot.configuration, profileUpdatedAt: profileUpdatedAt,
+                                 settingsUpdatedAt: settingsUpdatedAt)
+    }
+
+    func rememberLocalObservation(_ configuration: CloudConfiguration, profileUpdatedAt: TimeInterval,
+                                 settingsUpdatedAt: [String: TimeInterval]) {
+        observedProfileHash = try? Self.combinedProfileDigest(configuration)
         localProfileUpdatedAt = profileUpdatedAt
-        observedSettings = localSnapshot.configuration.settings
+        observedSettings = configuration.settings
         var nextLocalSettingsTS = localSettingsUpdatedAt
         for (key, value) in settingsUpdatedAt {
             nextLocalSettingsTS[key] = value
@@ -795,7 +803,7 @@ final class ConfigurationSync: ObservableObject {
     private func makeLocalSnapshot(_ configuration: CloudConfiguration) throws -> LocalSnapshot {
         let profileHash = try Self.profileDigest(configuration.profile)
         let libraryHash = try configuration.library.map(Self.libraryDigest)
-        let entityHashes = try Self.entityDigests(for: configuration.profile)
+        let entityHashes = try Self.entityDigests(for: configuration)
         return LocalSnapshot(
             configuration: configuration,
             profileHash: profileHash,
@@ -814,7 +822,7 @@ final class ConfigurationSync: ObservableObject {
     ) throws -> RemoteSnapshot {
         let profileHash = try profileDigest(configuration.profile)
         let libraryHash = try configuration.library.map(libraryDigest)
-        let entityHashes = try entityDigests(for: configuration.profile)
+        let entityHashes = try entityDigests(for: configuration)
         let profileTS = configuration.profileUpdatedAt ?? recordModifiedAt
         var settingsTS = configuration.settingsUpdatedAt ?? [:]
         if configuration.settingsUpdatedAt == nil {
@@ -904,7 +912,8 @@ final class ConfigurationSync: ObservableObject {
         var needsLocalProfileApply = false
         var needsCloudProfileUpload = false
 
-        if sameProfile {
+        let concurrentLibraryChanges = localLibraryChanged && remoteLibraryChanged && local.libraryHash != remote.libraryHash
+        if sameProfile && !concurrentLibraryChanges {
             winningProfile = remote.configuration.profile
             winningProfileTS = max(local.profileUpdatedAt, remote.profileUpdatedAt)
             if local.configuration.library != nil && remote.configuration.library == nil {
@@ -946,14 +955,9 @@ final class ConfigurationSync: ObservableObject {
             // First sync (or upgrading from an older checkpoint format without profileHash)
             // where both sides have different profiles.
             let localConfigured = local.configuration.profile.hasConfiguredAccess
-            let remoteConfigured = remote.configuration.profile.hasConfiguredAccess
             let localWins: Bool
             if local.isDefaultOnly && !localConfigured {
                 localWins = false
-            } else if !localConfigured && remoteConfigured {
-                localWins = false
-            } else if localConfigured && !remoteConfigured {
-                localWins = true
             } else if local.profileUpdatedAt > 0 || remote.profileUpdatedAt > 0 {
                 localWins = local.profileUpdatedAt > remote.profileUpdatedAt
             } else {
@@ -993,7 +997,7 @@ final class ConfigurationSync: ObservableObject {
                 baseHashes: state.entityHashes,
                 localNewer: localNewer
             )
-            let mergedCandidate = CloudConfiguration(
+            var mergedCandidate = CloudConfiguration(
                 profile: mergedProfile,
                 library: chosenLibrary,
                 settings: mergedSettings,
@@ -1002,19 +1006,30 @@ final class ConfigurationSync: ObservableObject {
                 sourceDeviceID: sourceDeviceID
             )
             var mergeValid = true
-            if let validate {
-                do { try validate(mergedCandidate) }
-                catch { mergeValid = false }
+            do {
+                #if os(macOS)
+                if concurrentLibraryChanges, let localData = local.configuration.library,
+                   let remoteData = remote.configuration.library {
+                    let library = try mergeLibraries(localData, remoteData, draft: mergedProfile,
+                                                     baseHashes: state.entityHashes, localNewer: localNewer)
+                    mergedCandidate.profile = library.snapshot().forCloud
+                    mergedCandidate.library = try CloudConfiguration.encode(library)
+                }
+                #endif
+                try validate?(mergedCandidate)
+            } catch {
+                mergeValid = false
             }
             if mergeValid {
-                let mergedHash = try profileDigest(mergedProfile)
-                winningProfile = mergedProfile
-                winningLibrary = chosenLibrary
+                let mergedHash = try profileDigest(mergedCandidate.profile)
+                let mergedLibraryHash = try mergedCandidate.library.map(libraryDigest)
+                winningProfile = mergedCandidate.profile
+                winningLibrary = mergedCandidate.library
                 winningProfileTS = max(local.profileUpdatedAt, remote.profileUpdatedAt)
                 needsLocalProfileApply = (mergedHash != local.profileHash)
-                    || (local.configuration.library != nil && chosenLibrary != local.configuration.library)
+                    || (local.configuration.library != nil && mergedLibraryHash != local.libraryHash)
                 needsCloudProfileUpload = (mergedHash != remote.profileHash)
-                    || (chosenLibrary != remote.configuration.library)
+                    || (mergedLibraryHash != remote.libraryHash)
             } else if localNewer {
                 winningProfile = local.configuration.profile
                 winningLibrary = local.configuration.library ?? remote.configuration.library
@@ -1159,7 +1174,7 @@ final class ConfigurationSync: ObservableObject {
         return result
     }
 
-    private static func mergeCollection<T: Identifiable>(
+    static func mergeCollection<T: Identifiable>(
         kind: String,
         local: [T],
         remote: [T],
@@ -1275,7 +1290,18 @@ final class ConfigurationSync: ObservableObject {
         return map
     }
 
-    private static func sha256<T: Encodable>(_ value: T) throws -> String {
+    static func entityDigests(for configuration: CloudConfiguration) throws -> [String: String] {
+        var hashes = try entityDigests(for: configuration.profile)
+        #if os(macOS)
+        if let data = configuration.library,
+           let library = try? JSONDecoder().decode(ProfileLibrary.self, from: data).validated() {
+            try addLibraryDigests(library, to: &hashes)
+        }
+        #endif
+        return hashes
+    }
+
+    static func sha256<T: Encodable>(_ value: T) throws -> String {
         Data(SHA256.hash(data: try CloudConfiguration.encode(value))).base64EncodedString()
     }
 }

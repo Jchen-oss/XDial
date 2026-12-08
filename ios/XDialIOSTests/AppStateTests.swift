@@ -3757,7 +3757,7 @@ final class FirstCloudConfigurationTests: XCTestCase {
         let savedUnconfigured = CloudConfiguration(profile: unconfiguredSaved.forCloud, settings: [:])
         let adoptConfigured = try ConfigurationSync.resolve(
             state: .empty,
-            local: try makeLocalSnapshot(savedUnconfigured, isDefaultOnly: false, profileUpdatedAt: 999),
+            local: try makeLocalSnapshot(savedUnconfigured, isDefaultOnly: true, profileUpdatedAt: 999),
             remote: try makeRemoteSnapshot(tag: "t1", remoteConfig, recordModifiedAt: 100)
         )
         guard case .applyLocal(let appliedFromCloud) = adoptConfigured.action else {
@@ -3765,16 +3765,50 @@ final class FirstCloudConfigurationTests: XCTestCase {
         }
         XCTAssertEqual(appliedFromCloud.profile.lines[1].vpnUsername, "tester")
 
-        // 反过来，本机有凭据而云端没有凭据：本机覆盖云端。
-        let uploadConfigured = try ConfigurationSync.resolve(
+        let customized = try ConfigurationSync.resolve(
             state: .empty,
-            local: try makeLocalSnapshot(remoteConfig, isDefaultOnly: false, profileUpdatedAt: 100),
-            remote: try makeRemoteSnapshot(tag: "t1", savedUnconfigured, recordModifiedAt: 999)
+            local: try makeLocalSnapshot(savedUnconfigured, profileUpdatedAt: 999),
+            remote: try makeRemoteSnapshot(tag: "t1", remoteConfig, recordModifiedAt: 100)
         )
-        guard case .uploadCloud(let uploaded) = uploadConfigured.action else {
-            return XCTFail("Expected configured local to replace unconfigured cloud, got \(uploadConfigured.action)")
+        guard case .uploadCloud(let uploaded) = customized.action else {
+            return XCTFail("Expected newer custom configuration without credentials to be retained")
         }
-        XCTAssertEqual(uploaded.profile.lines[1].vpnUsername, "tester")
+        XCTAssertEqual(uploaded.profile.scenarios, savedUnconfigured.profile.scenarios)
+    }
+
+    func testOfflineProfileObservationUsesSaveTimeAndDoesNotRedateCloudApply() throws {
+        let persistence = makePersistence()
+        let sync = ConfigurationSync(defaults: persistence.defaults)
+        var savedAt: Date?
+        let original = cloudCopy()
+        sync.configure(noticeAccepted: false, capture: { original }, apply: { _ in }, localModifiedAt: { savedAt })
+        sync.refreshLocalObservation(for: original, now: 50)
+
+        var offline = original
+        offline.profile.lines[1].vpnPassword = "offline"
+        savedAt = Date(timeIntervalSince1970: 100)
+        sync.refreshLocalObservation(for: offline, now: 300)
+        let key = "xdial.cloud.v1.localProfileUpdatedAt"
+        XCTAssertEqual(persistence.defaults.double(forKey: key), 100)
+
+        var cloud = original
+        cloud.profile.lines[1].vpnPassword = "cloud"
+        let result = try ConfigurationSync.resolve(
+            state: .init(tag: "base", profileHash: ConfigurationSync.profileDigest(original.profile), libraryHash: nil,
+                         entityHashes: ConfigurationSync.entityDigests(for: original.profile), syncedSettings: original.settings),
+            local: makeLocalSnapshot(offline, profileUpdatedAt: persistence.defaults.double(forKey: key)),
+            remote: makeRemoteSnapshot(tag: "new", cloud, recordModifiedAt: 200)
+        )
+        guard case .applyLocal(let resolved) = result.action else { return XCTFail("Expected newer cloud edit") }
+        XCTAssertEqual(resolved.profile.lines[1].vpnPassword, "cloud")
+
+        sync.rememberLocalObservation(cloud, profileUpdatedAt: result.profileUpdatedAt, settingsUpdatedAt: [:])
+        sync.refreshLocalObservation(for: cloud, now: 400)
+        XCTAssertEqual(persistence.defaults.double(forKey: key), 200)
+
+        savedAt = nil
+        sync.refreshLocalObservation(for: offline, now: 500)
+        XCTAssertEqual(persistence.defaults.double(forKey: key), 500)
     }
 
     func testConcurrentDisjointEditsMergeAutomaticallyAndPreserveBothSides() throws {

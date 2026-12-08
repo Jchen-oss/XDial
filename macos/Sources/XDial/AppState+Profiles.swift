@@ -278,8 +278,7 @@ extension AppState {
 
     var isDefaultOnlyConfiguration: Bool {
         guard profileLibraryLoaded, profilePersistenceError == nil else { return false }
-        if profile.hasConfiguredAccess { return false }
-        return xdialDefaults.double(forKey: Self.localProfileModifiedAtKey) <= 0
+        return (try? profileLibrary.isDefaultCloudLibrary(seedLedger: SeedProfileLedger.load())) ?? false
     }
 
     var localConfigurationModifiedAt: Date? {
@@ -289,19 +288,8 @@ extension AppState {
         return profileLibraryStore.lastModifiedAt
     }
 
-    private func portableCloudPayload(for library: ProfileLibrary) throws -> (Profile, Data) {
-        var portable = library
-        for index in portable.profiles.indices {
-            portable.profiles[index].profile = portable.profiles[index].profile.forCloud
-            portable.profiles[index].baseline = portable.profiles[index].baseline?.forCloud
-        }
-        let snapshot = portable.snapshot().forCloud
-        portable.mobileSubscriptions = snapshot.subscriptions
-        return (snapshot, try CloudConfiguration.encode(portable))
-    }
-
     func canonicalCloudDigest(for library: ProfileLibrary) -> String? {
-        guard let (snapshot, data) = try? portableCloudPayload(for: library) else { return nil }
+        guard let (snapshot, data) = try? library.portableCloudPayload() else { return nil }
         return try? ConfigurationSync.combinedProfileDigest(
             CloudConfiguration(profile: snapshot, library: data, settings: [:])
         )
@@ -312,7 +300,7 @@ extension AppState {
               profileLibrary == (try profileLibraryStore.load(readOnly: true)) else {
             throw CloudSyncIssue(.needsLocalRecovery)
         }
-        let (snapshot, data) = try portableCloudPayload(for: profileLibrary)
+        let (snapshot, data) = try profileLibrary.portableCloudPayload()
         return CloudConfiguration(profile: snapshot, library: data, settings: cloudPreferences())
     }
 

@@ -376,6 +376,7 @@ targets:
       - Sources/XDial/ProfileLibraryMigration.swift
       - Sources/XDial/ProfileVaultProjection.swift
       - Sources/XDial/ProfileLibrary.swift
+      - ../apple/Sync/ConfigurationSync.swift
       - Sources/XDial/ProfileSourceLineRoute.swift
       - Sources/XDial/GlobalConfiguration.swift
       - Sources/XDial/ConfigurationEditorState.swift
