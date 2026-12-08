@@ -47,3 +47,11 @@ ALN-AL00 使用同一 dual Scenario。验证包仅在测试期间开启 sing-box
 | 15:11:06 | xdial-bind-recover-13 | 移除故障标记后，接收端返回 HTTP 200 |
 
 首次尝试使用硬编码的标记目录，未触发故障。上表取自修正目录后的完整复测。覆盖已注册回调返回错误的 TCP 拨号；回调缺失是独立路径。测试后断开 VPN 并恢复基线包。
+
+## 绑定回调注册失败（ALN-AL00）
+
+鸿蒙原生桥在创建 Go 核心时提交本次会话的出站绑定回调。注册错误会通过配置准备结果上报，发生在系统 TUN 创建之前。
+
+2026-12-08 使用临时 HAP 将原生桥传给 xd_create_bound 的参数改为 nullptr。15:20:17（北京时间）点击连接，VPN 状态记录 socket binding callback not registered，随后记录 onDestroy 和 vpn destroyed。该次启动没有 vpn.create fd 或会话启动记录。
+
+覆盖安装同源正常包后，15:20:36 的连接获得 TUN fd 并启动成功。百度和 example.com 均返回 HTTP 200，断开后应用内核心自检通过。真机保留正常包。

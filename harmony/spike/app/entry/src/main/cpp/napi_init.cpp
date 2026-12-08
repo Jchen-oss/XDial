@@ -44,7 +44,9 @@ typedef void (*FnFree)(char *);
 struct Core {
     void *handle = nullptr;
     FnFree free = nullptr;
-    Fn0 create = nullptr, stop = nullptr, diag = nullptr, interfaces = nullptr;
+    using CreateBound = char *(*)(int (*)(int));
+    CreateBound createBound = nullptr;
+    Fn0 stop = nullptr, diag = nullptr, interfaces = nullptr;
     Fn2 setenv = nullptr;
     FnNet setNetwork = nullptr;
     Fn3 prepare = nullptr;
@@ -79,12 +81,13 @@ bool LoadCore() {
     if (g_core.handle) { return true; }
     void *h = dlopen("libxdialcore.so", RTLD_NOW);
     if (!h) {
-        g_core.error = dlerror() ? dlerror() : "dlopen failed";
+        const char *error = dlerror();
+        g_core.error = error ? error : "dlopen failed";
         return false;
     }
     g_core.handle = h;
     g_core.free = reinterpret_cast<FnFree>(dlsym(h, "xd_free"));
-    g_core.create = reinterpret_cast<Fn0>(dlsym(h, "xd_create"));
+    g_core.createBound = reinterpret_cast<Core::CreateBound>(dlsym(h, "xd_create_bound"));
     g_core.stop = reinterpret_cast<Fn0>(dlsym(h, "xd_stop"));
     g_core.diag = reinterpret_cast<Fn0>(dlsym(h, "xd_diagnostics"));
     g_core.interfaces = reinterpret_cast<Fn0>(dlsym(h, "xd_interfaces"));
@@ -156,7 +159,6 @@ std::string Probe(const std::string &ifname) {
     return out;
 }
 
-NetConn_NetHandle underlay{};
 int BindUnderlay(int fd) {
     NetConn_NetHandle current{};
     int rc = OH_NetConn_GetDefaultNet(&current);
@@ -178,7 +180,7 @@ std::string RouteProbe(int tun) {
     int fd = syscall(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return strerror(errno);
     struct Close { int fd; ~Close() { close(fd); } } guard{fd};
-    if (underlay.netId && BindUnderlay(fd)) return "bind failed";
+    if (BindUnderlay(fd)) return "bind failed";
     sockaddr_in dst{}; dst.sin_family = AF_INET; dst.sin_port = htons(49175);
     inet_pton(AF_INET, "192.0.2.19", &dst.sin_addr);
     if (syscall(SYS_connect, fd, &dst, sizeof dst)) return strerror(errno);
@@ -197,7 +199,7 @@ std::string RouteProbe(int tun) {
         if (n < 0) return strerror(errno);
         if (n >= static_cast<ssize_t>(token.size()) && std::equal(token.begin(), token.end(), buf+n-token.size())) { found=true; break; }
     }
-    return "netId=" + std::to_string(underlay.netId) + " source=" + inet_ntoa(src.sin_addr) + " marker_in_tun=" + (found?"yes":"no");
+    return std::string("source=") + inet_ntoa(src.sin_addr) + " marker_in_tun=" + (found?"yes":"no");
 }
 
 std::string RunCore(const std::string &op, const std::string &a, const std::string &b, const std::string &c, int n) {
@@ -217,18 +219,15 @@ std::string RunCore(const std::string &op, const std::string &a, const std::stri
     if (!LoadCore()) { return "{\"ok\":false,\"message\":\"" + JsonEscape(g_core.error) + "\"}"; }
     if (op == "load") { return "{\"ok\":true,\"value\":\"loaded\"}"; }
     if (op == "setenv" && g_core.setenv) { return TakeString(g_core.setenv(a.c_str(), b.c_str())); }
-    if (op == "create" && g_core.create) { return TakeString(g_core.create()); }
+    if (op == "create") {
+        if (!g_core.createBound) {
+            return R"({"ok":false,"message":"ohos: socket binding registration API unavailable"})";
+        }
+        return TakeString(g_core.createBound(BindUnderlay));
+    }
     if (op == "set_network" && g_core.setNetwork) { return TakeString(g_core.setNetwork(a.c_str(), b.c_str(), n)); }
     if (op == "prepare" && g_core.prepare) { return TakeString(g_core.prepare(a.c_str(), b.c_str(), c.c_str())); }
     if (op == "route_probe") return RouteProbe(n);
-    if (op == "bind_underlay") {
-        using SetProtector = void (*)(int (*)(int));
-        auto set = reinterpret_cast<SetProtector>(dlsym(g_core.handle, "xd_set_protect_callback"));
-        if (!set || n <= 0) return "missing underlay";
-        underlay.netId = n;
-        set(BindUnderlay);
-        return std::to_string(n);
-    }
     if (op == "ifindex") return std::to_string(if_nametoindex(a.c_str()));
     if (op == "refresh_dns") {
         auto fn = reinterpret_cast<Fn3>(dlsym(g_core.handle, "xd_refresh_dns"));

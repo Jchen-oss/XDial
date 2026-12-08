@@ -9,10 +9,7 @@ package main
 /*
 #include <stdlib.h>
 typedef int (*xd_protect_fn)(int fd);
-static xd_protect_fn xd_protect_cb = 0;
-static void xd_store_protect(xd_protect_fn fn) { xd_protect_cb = fn; }
-static int xd_has_protect(void) { return xd_protect_cb != 0; }
-static int xd_call_protect(int fd) { return xd_protect_cb ? xd_protect_cb(fd) : 0; }
+static int xd_call_protect(xd_protect_fn fn, int fd) { return fn(fd); }
 */
 import "C"
 
@@ -31,7 +28,7 @@ import (
 
 var (
 	mu       sync.Mutex
-	core     *libbox.Libbox
+	core     *session
 	lastErr  atomic.Value
 	protects atomic.Int64
 	failures atomic.Int64
@@ -44,13 +41,21 @@ func (callback) OnError(code int, message string) {
 	lastErr.Store(map[string]any{"code": code, "message": message})
 }
 
-// protector forwards to a native C callback when one is registered. Without one
-// it reports success: the spike relies on VpnConfig.blockedApplications listing
-// this bundle so that the extension's own sockets never enter the TUN.
-type protector struct{}
+type session struct {
+	*libbox.Libbox
+	protector protector
+}
 
-func (protector) ProtectSocket(fd int) error {
-	if C.xd_has_protect() != 0 && C.xd_call_protect(C.int(fd)) != 0 {
+type protector struct{ bind C.xd_protect_fn }
+
+var errMissingBinding = errors.New("ohos: socket binding callback not registered")
+
+func (p protector) ProtectSocket(fd int) error {
+	if p.bind == nil {
+		failures.Add(1)
+		return errMissingBinding
+	}
+	if C.xd_call_protect(p.bind, C.int(fd)) != 0 {
 		failures.Add(1)
 		return errors.New("ohos: socket protection denied")
 	}
@@ -74,7 +79,7 @@ func startup(r *libbox.StartupResult) *C.char {
 	return cstr(string(b))
 }
 
-func current() (*libbox.Libbox, error) {
+func current() (*session, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if core == nil {
@@ -94,21 +99,30 @@ func xd_setenv(key, value *C.char) *C.char {
 	return result("", os.Setenv(C.GoString(key), C.GoString(value)))
 }
 
-//export xd_set_protect_callback
-func xd_set_protect_callback(fn C.xd_protect_fn) { C.xd_store_protect(fn) }
+//export xd_create_bound
+func xd_create_bound(fn C.xd_protect_fn) *C.char {
+	if fn == nil {
+		return result("", errMissingBinding)
+	}
+	return createCore(protector{bind: fn})
+}
 
+// xd_create is the standalone configuration harness entry point.
+//
 //export xd_create
-func xd_create() *C.char {
+func xd_create() *C.char { return createCore(protector{}) }
+
+func createCore(p protector) *C.char {
 	mu.Lock()
 	defer mu.Unlock()
 	if core != nil {
 		return result("", errors.New("ohos: core already created"))
 	}
 	c := libbox.New(callback{})
-	if err := c.SetSocketProtector(protector{}); err != nil {
+	if err := c.SetSocketProtector(p); err != nil {
 		return result("", err)
 	}
-	core = c
+	core = &session{Libbox: c, protector: p}
 	return result("created", nil)
 }
 
@@ -151,6 +165,9 @@ func xd_start(tunFD C.int, profileJSON, configJSON, systemDNSJSON *C.char) *C.ch
 	c, err := current()
 	if err != nil {
 		return result("", err)
+	}
+	if c.protector.bind == nil {
+		return result("", errMissingBinding)
 	}
 	if err := c.SetStablePacketIngress(true); err != nil {
 		return result("", err)

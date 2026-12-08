@@ -45,6 +45,9 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     this.log(`onCreate profile=${mode}`);
     this.connect(mode === 'remote' ? REMOTE_PROFILE : DIRECT_PROFILE).catch((e: Error) => {
       this.log(`connect failed: ${JSON.stringify(e)} ${e?.message ?? ''}`);
+      if (!this.closed) {
+        vpnExtension.stopVpnExtensionAbility(want).catch((err: Error) => this.log('stop failed: ' + err.message));
+      }
     });
   }
 
@@ -63,8 +66,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     const initial = collectNetwork();
     const prepared = await prepareCore(profile, `${this.context.filesDir}/state`, (l: string) => this.log(l));
     if (!prepared.ok) {
-      this.log('stop: configuration not prepared');
-      return;
+      throw new Error(prepared.message);
     }
     const config = prepared.value;
     const v4 = (address: string): connection.NetAddress => ({ address: address, family: 1 } as connection.NetAddress);
@@ -86,14 +88,13 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       // Fallback: keep this app's own sockets out of the TUN.
       vpnConfig.blockedApplications = [this.context.applicationInfo.name];
     }
-    const underlay = connection.getDefaultNetSync();
     const fd = await vpn.create(vpnConfig);
     this.log(`vpn.create fd=${fd}`);
     await call('route_probe', '', '', '', fd);
-    await call('bind_underlay', '', '', '', underlay.netId);
-    await call('route_probe', '', '', '', fd);
     const dns = JSON.stringify(collectNetwork().dns);
-    this.log(`start: ${await call('start', profile, config, dns, fd)}`);
+    const started = parseResult(await call('start', profile, config, dns, fd));
+    if (!started.ok) throw new Error(started.message);
+    this.log('VPN session started');
     this.watchDns(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
     for (const delay of [3000, 10000, 30000, 60000]) {
       this.timers.push(setTimeout(() => {

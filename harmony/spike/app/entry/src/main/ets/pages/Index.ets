@@ -40,7 +40,7 @@ struct Index {
     clearStatus(this.ctx.filesDir);
     try {
       await vpnExtension.startVpnExtensionAbility(this.vpnWant(profile));
-      this.log(`startVpnExtensionAbility(${profile}): ok`);
+      this.log(`VPN 扩展已启动，请查看 VPN 状态确认连接结果`);
     } catch (e) {
       this.log(`startVpnExtensionAbility failed: ${JSON.stringify(e)}`);
     }

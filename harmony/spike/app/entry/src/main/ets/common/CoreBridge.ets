@@ -141,7 +141,8 @@ export async function prepareCore(profile: string, stateDir: string, log: (line:
     facts.index = 1; // Placeholder; the index source failures are in the log above.
   }
   log(`setenv: ${await call('setenv', 'SSL_CERT_DIR', SYSTEM_CERT_DIR)}`);
-  log(`create: ${await call('create')}`);
+  const created = parseResult(await call('create'));
+  if (!created.ok) return created;
   log(`set_network: ${await call('set_network', interfacesJson(facts), facts.ifname, '', facts.index)}`);
   try {
     if (!fileIo.accessSync(stateDir)) {
