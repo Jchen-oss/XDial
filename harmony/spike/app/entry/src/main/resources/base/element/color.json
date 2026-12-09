@@ -23,6 +23,26 @@
     {
       "name": "success",
       "value": "#2F7D57"
+    },
+    {
+      "name": "ink_secondary",
+      "value": "#5B676D"
+    },
+    {
+      "name": "hairline",
+      "value": "#D3DADD"
+    },
+    {
+      "name": "dial_ink",
+      "value": "#34464F"
+    },
+    {
+      "name": "dial_face",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "surface_muted",
+      "value": "#F3F5F6"
     }
   ]
 }
