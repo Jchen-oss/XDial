@@ -2,10 +2,19 @@ import { common } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { atomicWrite, ProfileView, ScenarioChoice, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
+import { atomicWrite, ProfileView, ScenarioChoice, VPNLine, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { clearStatus } from '../common/CoreBridge';
 
 import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
+
+class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
+class SceneBinding { rule_id: string = ''; line_id: string = ''; partial: number = 0; }
+class SceneDetail extends ScenarioChoice { line_id: string = ''; bindings: SceneBinding[] = []; source_order: boolean = false; }
+class SceneView {
+  lines: ResourceChoice[] = [];
+  rules: ResourceChoice[] = [];
+  scenario: SceneDetail = new SceneDetail();
+}
 
 @Entry
 @Component
@@ -16,6 +25,11 @@ struct Index {
   @State busy: boolean = false;
   @State phase: string = '读取中';
   @State notice: string = '';
+  @State sceneView: SceneView | undefined = undefined;
+  @State accounts: ScenarioChoice[] = [];
+  @State accountID: string = '';
+  @State username: string = '';
+  @State password: string = '';
   @State settings: boolean = false;
   @State connectOnOpen: boolean = false;
   @State diagnostics: boolean = false;
@@ -65,6 +79,8 @@ struct Index {
 
   private async refreshChoices(): Promise<void> {
     const view = JSON.parse(await readProfile(this.ctx.filesDir)) as ProfileView;
+    this.accounts = (view.lines || []).filter((line: VPNLine) => line.enabled && line.type === 'vpn')
+      .map((line: VPNLine): ScenarioChoice => ({ id: line.id, name: line.name } as ScenarioChoice));
     this.choices = view.scenarios;
     this.selected = view.active_scenario_id;
   }
@@ -157,6 +173,80 @@ struct Index {
     finally { this.busy = false; }
   }
 
+  private async saveAccount(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (this.busy || this.commandPending || requested(dir) || !this.username.trim() || !this.password) return;
+    this.busy = true;
+    try {
+      const input = JSON.stringify({ id: this.accountID, username: this.username.trim(), password: this.password });
+      const next = await profileAction('vpn_account', await readProfile(dir), input);
+      await saveProfile(dir + '/profile.sealed', next);
+      this.closeAccount();
+      this.notice = '账号已保存，可以连接 VPN';
+    } catch (e) { this.notice = '账号保存失败'; }
+    finally { this.busy = false; }
+  }
+
+  private closeAccount(): void {
+    this.password = '';
+    this.username = '';
+    this.accountID = '';
+  }
+
+  private async showScene(id: string): Promise<void> {
+    if (!id || this.busy) return;
+    this.busy = true;
+    try {
+      const raw = await readProfile(this.ctx.filesDir);
+      this.sceneView = JSON.parse(await profileAction('scene_view', raw, id)) as SceneView;
+      this.notice = '';
+    } catch (e) { this.notice = '无法读取场景配置'; }
+    finally { this.busy = false; }
+  }
+
+  private async editExit(rule: string, line: string): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
+    const id = this.sceneView.scenario.id;
+    this.busy = true;
+    try {
+      const raw = await readProfile(dir);
+      const cmd = JSON.stringify({ action: rule ? 'bind' : 'default', id: id, rule_id: rule, line_id: line });
+      const next = await profileAction('scene_edit', raw, cmd);
+      const updated = JSON.parse(await profileAction('scene_view', next, id)) as SceneView;
+      if (requested(dir)) throw new Error('session started');
+      await saveProfile(dir + '/profile.sealed', next);
+      this.sceneView = updated;
+      this.notice = '已保存';
+    } catch (e) { this.notice = '未能保存出口设置'; }
+    finally { this.busy = false; }
+  }
+
+  private nameFor(items: ResourceChoice[], id: string): string {
+    const item = items.find((entry: ResourceChoice) => entry.id === id);
+    return (item?.name || id) + (item && !item.enabled ? '（已停用）' : '');
+  }
+
+  @Builder
+  exitRow(title: string, line: string, rule: string) {
+    Row({ space: 8 }) {
+      Text(title).layoutWeight(1)
+      Button(this.nameFor(this.sceneView?.lines || [], line)).type(ButtonType.Capsule)
+        .enabled(!this.busy && !this.commandPending && this.phase === '未连接')
+        .bindMenu((this.sceneView?.lines || []).filter((item: ResourceChoice) => item.enabled)
+          .map((item: ResourceChoice): MenuElement => ({ value: item.name || item.id,
+            action: () => { this.editExit(rule, item.id); } } as MenuElement)))
+    }.width('100%').constraintSize({ minHeight: 54 })
+  }
+
+  onBackPress(): boolean {
+    if (this.accountID) { if (!this.busy) this.closeAccount(); return true; }
+    if (this.busy && this.sceneView) return true;
+    if (this.sceneView) { this.sceneView = undefined; this.notice = ''; return true; }
+    if (this.settings || this.diagnostics) { this.settings = false; this.diagnostics = false; return true; }
+    return false;
+  }
+
   private log(line: string): void { this.notice = line; }
 
   private async toggle(): Promise<void> {
@@ -201,11 +291,39 @@ struct Index {
       Column({ space: 20 }) {
         Row() {
           Text('XDial').fontSize(30).fontWeight(FontWeight.Bold).layoutWeight(1)
-          Button(this.diagnostics || this.settings ? '返回首页' : '设置').type(ButtonType.Capsule)
+          Button(this.accountID || this.sceneView || this.diagnostics || this.settings ? '返回首页' : '设置').type(ButtonType.Capsule)
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
-            .onClick(() => { this.settings = !this.settings && !this.diagnostics; this.diagnostics = false; })
+            .enabled(!this.busy)
+            .onClick(() => { if (!this.onBackPress()) this.settings = true; })
         }.width('100%')
-        if (this.diagnostics) {
+        if (this.accountID) {
+          Column({ space: 14 }) {
+            Text('公司 VPN 账号').fontSize(20).fontWeight(FontWeight.Bold)
+            TextInput({ placeholder: '用户名', text: this.username }).onChange((v: string) => { this.username = v; })
+            TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password)
+              .onChange((v: string) => { this.password = v; })
+            Button('保存账号').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
+              .onClick(() => { this.saveAccount(); })
+            if (this.notice) { Text(this.notice) }
+          }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+        } else if (this.sceneView) {
+          Column({ space: 10 }) {
+            Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
+              .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({ value: this.sceneName(item),
+                action: () => { this.showScene(item.id); } } as MenuElement)))
+            Text('场景出口').fontSize(20).fontWeight(FontWeight.Bold)
+            ForEach([this.sceneView.scenario.line_id], (line: string) => {
+              this.exitRow('默认出口', line, '')
+            }, (line: string) => line)
+            if (this.sceneView.scenario.source_order) { Text('匹配顺序沿用导入配置').fontSize(14) }
+            ForEach(this.sceneView.scenario.bindings, (binding: SceneBinding) => {
+              this.exitRow(this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
+                (binding.partial ? '（部分条件）' : ''), binding.line_id, binding.rule_id)
+            }, (binding: SceneBinding) => JSON.stringify(binding))
+            if (this.notice) { Text(this.notice) }
+          }.alignItems(HorizontalAlign.Start).width('100%').padding(20)
+            .backgroundColor($r('app.color.surface')).borderRadius(22)
+        } else if (this.diagnostics) {
           Column({ space: 12 }) {
             Text('会话诊断').fontSize(22).fontWeight(FontWeight.Bold)
             Text('VPN · ' + this.phase)
@@ -254,6 +372,12 @@ struct Index {
                 .onClick(() => { this.selectScene(item.id); })
             }, (item: ScenarioChoice) => item.id)
           }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+          ForEach(this.accounts, (item: ScenarioChoice) => {
+            Button((item.name || 'VPN') + ' · 账号').width('100%').enabled(!this.busy && this.phase === '未连接')
+              .onClick(() => { this.notice = ''; this.accountID = item.id; })
+          }, (item: ScenarioChoice) => item.id)
+          Button('查看与编辑场景出口').width('100%').enabled(!this.busy && !!this.selected)
+            .onClick(() => { this.showScene(this.selected); })
           Button('导入本地配置').width('100%').height(48).backgroundColor($r('app.color.accent'))
             .fontColor($r('app.color.surface')).enabled(!this.busy && !this.commandPending && this.phase === '未连接')
             .onClick(() => { this.importProfile(); })

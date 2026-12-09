@@ -14,6 +14,35 @@ import (
 func xd_profile(operation, data, argument *C.char) *C.char {
 	raw, arg := C.GoString(data), C.GoString(argument)
 	switch C.GoString(operation) {
+	case "vpn_account":
+		var input struct{ ID, Username, Password string }
+		if json.Unmarshal([]byte(arg), &input) != nil || input.ID == "" || (input.Username == "") != (input.Password == "") {
+			return result("", fmt.Errorf("invalid account"))
+		}
+		var doc struct{ Lines []map[string]json.RawMessage }
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			return result("", err)
+		}
+		for _, line := range doc.Lines {
+			var id, kind string
+			if json.Unmarshal(line["id"], &id) != nil || json.Unmarshal(line["type"], &kind) != nil || id != input.ID || kind != "vpn" {
+				continue
+			}
+			line["vpn_username"], _ = json.Marshal(input.Username)
+			line["vpn_password"], _ = json.Marshal(input.Password)
+			var root map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &root); err != nil {
+				return result("", err)
+			}
+			root["lines"], _ = json.Marshal(doc.Lines)
+			b, err := json.Marshal(root)
+			return result(string(b), err)
+		}
+		return result("", fmt.Errorf("VPN line unavailable"))
+	case "scene_view":
+		return result(libbox.ScenarioEditor(raw, arg))
+	case "scene_edit":
+		return result(libbox.EditScenario(raw, arg))
 	case "export":
 		return result(mobileExport(raw))
 	case "import":
@@ -60,7 +89,7 @@ func xd_profile(operation, data, argument *C.char) *C.char {
 			}
 		}
 		for _, id := range ids {
-			if line := p.FindLine(id); line != nil && line.Enabled && line.Type != config.LineTypeDirect && line.Type != config.LineTypeShadowsocks {
+			if line := p.FindLine(id); line != nil && line.Enabled && line.Type != config.LineTypeDirect && line.Type != config.LineTypeShadowsocks && line.Type != config.LineTypeVPN {
 				return result("", fmt.Errorf("当前鸿蒙版本不支持活动线路类型 %s", line.Type))
 			}
 		}
