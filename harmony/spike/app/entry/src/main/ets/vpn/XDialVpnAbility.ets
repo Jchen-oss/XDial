@@ -1,9 +1,11 @@
 // VPN extension: owns the TUN and the Go core for one session. Writes progress to
-// a status file the UI reads. Spike only: Direct-only or one remote rule set.
+// a status file the UI reads. The extension serializes network and user changes.
 import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
-import { appendStatus, call, DIRECT_PROFILE, prepareCore, REMOTE_PROFILE, collectNetwork, interfacesJson, parseResult } from '../common/CoreBridge';
+import { appendStatus, call, prepareCore, collectNetwork, interfacesJson, parseResult } from '../common/CoreBridge';
 
+import { fileIo } from '@kit.CoreFileKit';
+import { readProfile, profileAction, ProfileView } from '../common/ProfileStore';
 import { acknowledge, endRequest, requested } from '../common/VpnRecovery';
 
 const TUN_ADDRESS: string = '198.18.0.1';
@@ -18,25 +20,64 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private token: string = '';
   private closed: boolean = false;
   private refreshTimer: number = -1;
+  private selectionCommitted: boolean = false;
 
-  private watchDns(profile: string, last: string): void {
+  private watchSession(profile: string, last: string): void {
     if (this.closed) return;
     this.refreshTimer = setTimeout(async () => {
       try {
         const facts = collectNetwork();
         const key = JSON.stringify([facts.ifname, facts.dns.join(',')]);
-        if (facts.ifname && facts.dns.length && !facts.dns.includes(TUN_DNS) && key !== last) {
+        const dir = this.context.filesDir;
+        const candidate = 'candidate-' + this.token;
+        const switching = fileIo.accessSync(dir + '/' + candidate);
+        if (this.selectionCommitted) {
+          this.persistSelection(dir, candidate);
+          return;
+        }
+        if (!switching && key === last) return;
+        try {
+          if (!facts.ifname || !facts.dns.length || facts.dns.includes(TUN_DNS)) throw new Error('底层网络暂不可用');
           facts.index = Number(await call('ifindex', facts.ifname));
-          if (facts.index > 0 && !this.closed) {
-            const snapshot = JSON.stringify({ DNS: facts.dns, Interfaces: interfacesJson(facts), Name: facts.ifname, Index: facts.index });
-            const r = await call('refresh_dns', profile, snapshot, this.context.filesDir + '/state');
-            if (parseResult(r).ok) last = key;
+          if (facts.index <= 0) throw new Error('底层接口不可用');
+          const next = switching ? await readProfile(dir, candidate) : profile;
+          if (this.closed || requested(dir) !== this.token) return;
+          const snapshot = JSON.stringify({ DNS: facts.dns, Interfaces: interfacesJson(facts), Name: facts.ifname, Index: facts.index });
+          const ready = parseResult(await call('prepare_switch', next, snapshot, dir + '/state'));
+          if (!ready.ok) throw new Error('候选配置准备失败');
+          if (this.closed || requested(dir) !== this.token) {
+            await call('finish_switch', 'abort');
+            return;
+          }
+          const committed = parseResult(await call('finish_switch', 'commit'));
+          if (!committed.ok) throw new Error('候选配置提交失败');
+          profile = next;
+          last = key;
+          if (switching && !this.closed && requested(dir) === this.token) {
+            this.selectionCommitted = true;
+            this.persistSelection(dir, candidate);
+          }
+        } catch (e) {
+          if (switching) {
+            this.log('场景切换失败：' + (e as Error).message);
+            if (fileIo.accessSync(dir + '/' + candidate)) fileIo.unlinkSync(dir + '/' + candidate);
           }
         }
       } finally {
-        this.watchDns(profile, last);
+        this.watchSession(profile, last);
       }
     }, 1000);
+  }
+
+  private persistSelection(dir: string, candidate: string): void {
+    try {
+      fileIo.renameSync(dir + '/' + candidate, dir + '/profile.sealed');
+    } catch (e) {
+      // Keep the encrypted candidate and retry without committing the engine twice.
+      return;
+    }
+    this.selectionCommitted = false;
+    this.log('场景切换成功');
   }
 
   private log(line: string): void {
@@ -49,14 +90,18 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       vpnExtension.stopVpnExtensionAbility(want).catch((e: Error) => this.log(e.message));
       return;
     }
-    const mode = want.parameters !== undefined ? String(want.parameters['profile'] ?? 'direct') : 'direct';
-    this.log(`onCreate profile=${mode}`);
-    this.connect(mode === 'remote' ? REMOTE_PROFILE : DIRECT_PROFILE).catch((e: Error) => {
+    this.startSelected().catch((e: Error) => {
       this.log(`connect failed: ${JSON.stringify(e)} ${e?.message ?? ''}`);
       if (!this.closed) {
         vpnExtension.stopVpnExtensionAbility(want).catch((err: Error) => this.log('stop failed: ' + err.message));
       }
     });
+  }
+
+  private async startSelected(): Promise<void> {
+    const raw = await readProfile(this.context.filesDir);
+    const view = JSON.parse(raw) as ProfileView;
+    await this.connect(await profileAction('select', raw, view.active_scenario_id));
   }
 
   private async connect(profile: string): Promise<void> {
@@ -106,7 +151,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     acknowledge(this.context.filesDir, this.token);
     this.log('VPN session started');
-    this.watchDns(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
+    this.watchSession(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
     for (const delay of [3000, 10000, 30000, 60000]) {
       this.timers.push(setTimeout(() => {
         call('diag').then((d: string) => this.log(`diag+${delay / 1000}s: ${d}`));

@@ -2,6 +2,9 @@
 // and fetch a page through the TUN (this UI process is not VPN-protected).
 import { common } from '@kit.AbilityKit';
 import { vpnExtension, http } from '@kit.NetworkKit';
+import { picker, fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { ProfileView, ScenarioChoice, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { LengthMetrics } from '@kit.ArkUI';
 import { call, clearStatus, prepareCore, readStatus, REMOTE_PROFILE } from '../common/CoreBridge';
 
@@ -13,6 +16,72 @@ struct Index {
   @State lines: string[] = [];
   @State vpnStatus: string = '';
   private ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+
+  @State choices: ScenarioChoice[] = [];
+  @State selected: string = '';
+  @State busy: boolean = false;
+
+  aboutToAppear(): void {
+    this.refreshChoices().catch(() => this.log('无法读取已保存的 Profile'));
+  }
+
+  private async refreshChoices(): Promise<void> {
+    const view = JSON.parse(await readProfile(this.ctx.filesDir)) as ProfileView;
+    this.choices = view.scenarios;
+    this.selected = view.active_scenario_id;
+  }
+
+  private async importProfile(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (this.busy) return;
+    if (requested(dir)) { this.log('请先断开 VPN 再导入 Profile'); return; }
+    this.busy = true;
+    try {
+      const files = await new picker.DocumentViewPicker(this.ctx).select({ maxSelectNumber: 1 });
+      if (!files.length) return;
+      const file = fileIo.openSync(files[0], fileIo.OpenMode.READ_ONLY);
+      let content = '';
+      try {
+        const size = fileIo.statSync(file.fd).size;
+        if (!size || size > 4 * 1024 * 1024) throw new Error('请选择 4 MiB 以内的 Profile');
+        const buf = new ArrayBuffer(size);
+        if (fileIo.readSync(file.fd, buf) !== size) throw new Error('读取文件不完整');
+        content = util.TextDecoder.create('utf-8').decodeWithStream(new Uint8Array(buf));
+      } finally { fileIo.closeSync(file); }
+      const profile = await profileAction('import', content, util.generateRandomUUID());
+      await saveProfile(dir + '/profile.sealed', profile);
+      await this.refreshChoices();
+      this.log('已导入 Profile');
+    } catch (e) { this.log('导入失败：' + (e as Error).message); }
+    finally { this.busy = false; }
+  }
+
+  private async selectScene(id: string): Promise<void> {
+    if (this.busy || this.selected === id) return;
+    this.busy = true;
+    const dir = this.ctx.filesDir;
+    try {
+      const token = requested(dir);
+      if (token && !fileIo.accessSync(dir + '/vpn-owner-' + token)) throw new Error('请等待 VPN 启动完成');
+      const profile = await profileAction('select', await readProfile(dir), id);
+      const path = token ? dir + '/candidate-' + token : dir + '/profile.sealed';
+      if (token && fileIo.accessSync(path)) throw new Error('已有切换正在进行');
+      await saveProfile(path, profile);
+      if (token && requested(dir) !== token) {
+        if (fileIo.accessSync(path)) fileIo.unlinkSync(path);
+        throw new Error('连接已结束');
+      }
+      if (token) {
+        this.log('正在切换场景');
+        while (requested(dir) === token && fileIo.accessSync(path)) {
+          await new Promise<void>((done) => { setTimeout(done, 250); });
+        }
+        this.vpnStatus = readStatus(dir);
+      }
+      await this.refreshChoices();
+    } catch (e) { this.log('选择失败：' + (e as Error).message); }
+    finally { this.busy = false; }
+  }
 
   private log(line: string): void {
     this.lines = this.lines.concat([line]);
@@ -35,7 +104,7 @@ struct Index {
   }
 
   private async startVpn(): Promise<void> {
-    if (requested(this.ctx.filesDir)) return;
+    if (this.busy || requested(this.ctx.filesDir)) return;
     const token = beginRequest(this.ctx.filesDir);
     clearStatus(this.ctx.filesDir);
     try {
@@ -75,6 +144,12 @@ struct Index {
   build() {
     Column({ space: 8 }) {
       Text('XDial 鸿蒙验证').fontSize(22).fontWeight(FontWeight.Bold)
+      Button('导入本地 Profile').enabled(!this.busy).onClick(() => { this.importProfile(); })
+      Button('场景 · ' + (this.choices.find((item: ScenarioChoice) => item.id === this.selected)?.name || this.selected))
+        .enabled(!this.busy && this.choices.length > 0)
+        .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({
+          value: item.name || item.id, action: () => { this.selectScene(item.id); }
+        } as MenuElement)))
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         Button('① 核心自检').onClick(() => { this.selfTest(); })
         Button('② 连接 VPN').onClick(() => { this.startVpn(); })

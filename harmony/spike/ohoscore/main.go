@@ -176,8 +176,8 @@ func xd_start(tunFD C.int, profileJSON, configJSON, systemDNSJSON *C.char) *C.ch
 	return startup(c.StartAndroidSessionResult(C.GoString(profileJSON), C.GoString(configJSON), C.GoString(systemDNSJSON)))
 }
 
-//export xd_refresh_dns
-func xd_refresh_dns(profile, snapshot, path *C.char) *C.char {
+//export xd_prepare_switch
+func xd_prepare_switch(profile, snapshot, path *C.char) *C.char {
 	c, err := current()
 	if err != nil {
 		return result("", err)
@@ -195,14 +195,35 @@ func xd_refresh_dns(profile, snapshot, path *C.char) *C.char {
 	if err != nil {
 		return result("", err)
 	}
-	if err = c.PrepareAndroidSwitch(C.GoString(profile), string(dns), C.GoString(path), f.Interfaces, f.Name, f.Index); err != nil {
+	candidate := C.GoString(profile)
+	if err = c.PrepareAndroidSwitch(candidate, string(dns), C.GoString(path), f.Interfaces, f.Name, f.Index); err != nil {
 		return result("", err)
 	}
-	if err = c.CommitPreparedSwitch(); err != nil {
+	ready, err := c.AndroidPreparedSwitchReady(candidate)
+	if err != nil || !ready {
+		c.AbortPreparedSwitch()
+		if err == nil {
+			err = errors.New("candidate is not ready")
+		}
+		return result("", err)
+	}
+	return result("", nil)
+}
+
+//export xd_finish_switch
+func xd_finish_switch(action *C.char) *C.char {
+	c, err := current()
+	if err != nil {
+		return result("", err)
+	}
+	if C.GoString(action) == "abort" {
+		return result("", c.AbortPreparedSwitch())
+	}
+	if err := c.CommitPreparedSwitch(); err != nil {
 		c.AbortPreparedSwitch()
 		return result("", err)
 	}
-	return result(string(dns), c.RetireCommittedSwitch())
+	return result("", c.RetireCommittedSwitch())
 }
 
 //export xd_stop
