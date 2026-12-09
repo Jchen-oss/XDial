@@ -64,8 +64,11 @@ func (e *bridgeDNSExchanger) Exchange(ctx context.Context, message *mDNS.Msg) (*
 		if exchangeErr == nil && !truncated {
 			return response, nil
 		}
-		if exchangeErr == nil {
-			response, exchangeErr = e.exchangeTCP(ctx, server, query, message, timeout)
+		if exchangeErr == nil || isDiagnosticTimeoutError(exchangeErr) && ctx.Err() == nil {
+			sawTimeout = sawTimeout || isDiagnosticTimeoutError(exchangeErr)
+			tcpCtx, cancel := context.WithTimeout(ctx, timeout)
+			response, exchangeErr = e.exchangeTCP(tcpCtx, server, query, message, timeout)
+			cancel()
 			if exchangeErr == nil {
 				return response, nil
 			}

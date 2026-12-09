@@ -20,6 +20,8 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private token: string = '';
   private closed: boolean = false;
   private refreshTimer: number = -1;
+  private tunFd: number = -1;
+  private underlayLost: boolean = false;
   private selectionCommitted: boolean = false;
 
   private watchSession(profile: string, last: string): void {
@@ -35,9 +37,31 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           this.persistSelection(dir, candidate);
           return;
         }
+        if (this.closed || requested(dir) !== this.token) return;
+        if (!facts.ifname || !facts.dns.length || facts.dns.includes(TUN_DNS)) {
+          if (!this.underlayLost) {
+            this.underlayLost = true;
+            this.log('underlay unavailable');
+            await call('stop');
+          }
+          return;
+        }
+        if (this.underlayLost) {
+          try {
+            const ready = await prepareCore(profile, dir + '/state', () => {});
+            if (!ready.ok || this.closed || requested(dir) !== this.token) return;
+            const started = parseResult(await call('start', profile, ready.value, JSON.stringify(facts.dns), this.tunFd));
+            if (!started.ok) return;
+            this.underlayLost = false;
+            last = key;
+            this.log('session restored after underlay loss');
+          } finally {
+            if (this.underlayLost) await call('stop');
+          }
+          return;
+        }
         if (!switching && key === last) return;
         try {
-          if (!facts.ifname || !facts.dns.length || facts.dns.includes(TUN_DNS)) throw new Error('底层网络暂不可用');
           facts.index = Number(await call('ifindex', facts.ifname));
           if (facts.index <= 0) throw new Error('底层接口不可用');
           const next = switching ? await readProfile(dir, candidate) : profile;
@@ -144,6 +168,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     }
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     const fd = await vpn.create(vpnConfig);
+    this.tunFd = fd;
     this.log(`vpn.create fd=${fd}`);
     await call('route_probe', '', '', '', fd);
     const dns = JSON.stringify(collectNetwork().dns);
