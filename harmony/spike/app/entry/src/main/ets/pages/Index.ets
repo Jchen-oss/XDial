@@ -18,6 +18,7 @@ struct Index {
   @State notice: string = '';
   @State diagnostics: boolean = false;
   @State commandPending: boolean = false;
+  private lastDialTap: number = 0;
   private timer: number = -1;
   private generation: number = 0;
   private holes: number[] = [302, 259, 216, 173, 130, 87];
@@ -121,6 +122,11 @@ struct Index {
     const active = requested(dir);
     if (!active && (this.busy || this.phase !== '未连接')) return;
     if (active && this.phase === '未连接') return;
+    // Two taps on the same dial should issue only the first command.
+    const now = Date.now();
+    const elapsed = now - this.lastDialTap;
+    if (elapsed >= 0 && elapsed < 500) return;
+    this.lastDialTap = now;
     this.commandPending = true;
     this.notice = '';
     try {
