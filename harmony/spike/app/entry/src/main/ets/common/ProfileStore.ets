@@ -11,7 +11,7 @@ export class RoutingChoice extends ScenarioChoice {
   default_subscription_id: string = '';
   bindings: ScenarioChoice[] = [];
 }
-export class VPNLine extends ScenarioChoice { type: string = ''; enabled: boolean = false; }
+export class VPNLine extends ScenarioChoice { vpn_username?: string; vpn_password?: string; type: string = ''; enabled: boolean = false; }
 export class ProfileView { lines: VPNLine[] = []; active_scenario_id: string = ''; scenarios: RoutingChoice[] = []; }
 const alias = 'xdial.profile.v1';
 const tag = huks.HuksTag;
