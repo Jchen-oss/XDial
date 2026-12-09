@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { ProfileView, ScenarioChoice, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
+import { atomicWrite, ProfileView, ScenarioChoice, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { clearStatus } from '../common/CoreBridge';
 
 import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
@@ -16,6 +16,8 @@ struct Index {
   @State busy: boolean = false;
   @State phase: string = '读取中';
   @State notice: string = '';
+  @State settings: boolean = false;
+  @State connectOnOpen: boolean = false;
   @State diagnostics: boolean = false;
   @State commandPending: boolean = false;
   private lastDialTap: number = 0;
@@ -24,6 +26,15 @@ struct Index {
   private holes: number[] = [302, 259, 216, 173, 130, 87];
 
   onPageShow(): void {
+    const dir = this.ctx.filesDir;
+    this.connectOnOpen = fileIo.accessSync(dir + '/connect-on-open');
+    if (!AppStorage.get<boolean>('launchPreferenceApplied')) {
+      AppStorage.setOrCreate<boolean>('launchPreferenceApplied', true);
+      if (this.connectOnOpen && !requested(dir)) {
+        this.phase = '未连接';
+        this.toggle();
+      }
+    }
     this.refreshChoices().catch(() => { this.notice = '无法读取已保存的配置'; });
     this.observe(++this.generation);
   }
@@ -80,6 +91,38 @@ struct Index {
       await this.refreshChoices();
       this.log('已导入 Profile');
     } catch (e) { this.log('导入失败，请检查文件格式和场景配置'); }
+    finally { this.busy = false; }
+  }
+
+  private setConnectOnOpen(enabled: boolean): void {
+    const path = this.ctx.filesDir + '/connect-on-open';
+    try {
+      if (enabled) atomicWrite(path, '1');
+      else if (fileIo.accessSync(path)) fileIo.unlinkSync(path);
+      this.connectOnOpen = enabled;
+    } catch (e) { this.notice = '无法保存连接设置'; }
+  }
+
+  private async exportProfile(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const content = await profileAction('export', await readProfile(this.ctx.filesDir), '');
+      const uris = await new picker.DocumentViewPicker(this.ctx).save({ newFileNames: ['XDial.json'] });
+      if (!uris.length) return;
+      const file = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        const bytes = new util.TextEncoder().encodeInto(content);
+        let pos = 0;
+        while (pos < bytes.length) {
+          const count = fileIo.writeSync(file.fd, bytes.slice(pos).buffer);
+          if (count <= 0) throw new Error('write failed');
+          pos += count;
+        }
+        fileIo.fsyncSync(file.fd);
+      } finally { fileIo.closeSync(file); }
+      this.notice = '已导出配置';
+    } catch (e) { this.notice = '导出失败，请检查文件位置'; }
     finally { this.busy = false; }
   }
 
@@ -158,9 +201,9 @@ struct Index {
       Column({ space: 20 }) {
         Row() {
           Text('XDial').fontSize(30).fontWeight(FontWeight.Bold).layoutWeight(1)
-          Button(this.diagnostics ? '返回首页' : '诊断').type(ButtonType.Capsule)
+          Button(this.diagnostics || this.settings ? '返回首页' : '设置').type(ButtonType.Capsule)
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
-            .onClick(() => { this.diagnostics = !this.diagnostics; })
+            .onClick(() => { this.settings = !this.settings && !this.diagnostics; this.diagnostics = false; })
         }.width('100%')
         if (this.diagnostics) {
           Column({ space: 12 }) {
@@ -170,6 +213,19 @@ struct Index {
             Text(this.notice || '暂无操作提示')
           }.alignItems(HorizontalAlign.Start).width('100%').padding(22)
             .backgroundColor($r('app.color.surface')).borderRadius(22)
+        } else if (this.settings) {
+          Column({ space: 14 }) {
+            Row() {
+              Text('打开 XDial 后自动连接').layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.connectOnOpen })
+                .accessibilityText('打开 XDial 后自动连接').onChange((on: boolean) => this.setConnectOnOpen(on))
+            }.width('100%')
+            Button('导入本地配置').width('100%').enabled(!this.busy && this.phase === '未连接')
+              .onClick(() => { this.importProfile(); })
+            Button('导出配置').width('100%').enabled(!this.busy).onClick(() => { this.exportProfile(); })
+            Button('会话诊断').width('100%').onClick(() => { this.diagnostics = true; this.settings = false; })
+            if (this.notice) { Text(this.notice).width('100%') }
+          }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
         } else {
           Column({ space: 14 }) {
             Stack() {

@@ -14,8 +14,10 @@ import (
 func xd_profile(operation, data, argument *C.char) *C.char {
 	raw, arg := C.GoString(data), C.GoString(argument)
 	switch C.GoString(operation) {
+	case "export":
+		return result(mobileExport(raw))
 	case "import":
-		profile, err := config.ImportProfileDocument([]byte(raw), arg)
+		profile, err := importDocument(raw, arg)
 		if err != nil {
 			return result("", err)
 		}
