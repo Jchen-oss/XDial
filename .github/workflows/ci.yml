@@ -10,8 +10,36 @@ permissions:
   actions: read
 
 jobs:
+  # harmony 分支专用：只改鸿蒙界面或文档的 PR 不跑其他端的构建，Go 任务照跑
+  # （覆盖 harmony/spike/ohoscore 和 public-content-gate）。push 和无法判断时全跑。
+  changes:
+    name: Change scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      harmony_ui_only: ${{ steps.scope.outputs.harmony_ui_only }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          only=false
+          if [ -n "$BASE" ] && [ -n "$HEAD" ]; then
+            files=$(git diff --name-only "$BASE"..."$HEAD")
+            other=$(printf '%s\n' "$files" | grep -vE '^(harmony/spike/app/|harmony/[^/]+\.md$|docs/)' | grep -v '^$' || true)
+            if [ -n "$files" ] && [ -z "$other" ]; then only=true; fi
+            printf '%s\n' "$files"
+          fi
+          echo "harmony_ui_only=$only" | tee -a "$GITHUB_OUTPUT"
+
   android:
     name: Android (dual ABI + inspected APK artifacts)
+    needs: changes
+    if: needs.changes.outputs.harmony_ui_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -124,6 +152,8 @@ jobs:
 
   macos:
     name: macOS (swift compile + tests)
+    needs: changes
+    if: needs.changes.outputs.harmony_ui_only != 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -163,6 +193,8 @@ jobs:
 
   apple-store-size:
     name: Store package size (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.harmony_ui_only != 'true'
     # Xcode 26.6 crashes emitting tvOS Swift IR; Xcode 27 matches local archives.
     runs-on: xcode-27
     timeout-minutes: 45
@@ -202,6 +234,8 @@ jobs:
 
   linux-size:
     name: Linux service package size
+    needs: changes
+    if: needs.changes.outputs.harmony_ui_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -221,6 +255,8 @@ jobs:
 
   windows:
     name: Windows (service control plane)
+    needs: changes
+    if: needs.changes.outputs.harmony_ui_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
