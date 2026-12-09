@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { atomicWrite, ProfileView, ScenarioChoice, VPNLine, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
+import { atomicWrite, ProfileView, RoutingChoice, ScenarioChoice, VPNLine, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { clearStatus } from '../common/CoreBridge';
 
 import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
@@ -21,7 +21,8 @@ class SceneView {
 @Component
 struct Index {
   private ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-  @State choices: ScenarioChoice[] = [];
+  @State choices: RoutingChoice[] = [];
+  @State lineLabels: ScenarioChoice[] = [];
   @State selected: string = '';
   @State busy: boolean = false;
   @State phase: string = '读取中';
@@ -46,7 +47,11 @@ struct Index {
   private lastDialTap: number = 0;
   private timer: number = -1;
   private generation: number = 0;
-  private holes: number[] = [302, 259, 216, 173, 130, 87];
+  // Geometry shared with the Apple DialLayout, in its 13.2-unit disc.
+  private holeStep: number = 2 * Math.asin(3.39 / 9.3) * 180 / Math.PI;
+  private lastHole: number = 47.5 + Math.asin((3.39 - 1.1 + 0.6) / 4.65) * 180 / Math.PI;
+  private holes: number[] = [5, 4, 3, 2, 1, 0].map((i: number) => this.lastHole + i * this.holeStep);
+
 
   onPageShow(): void {
     const dir = this.ctx.filesDir;
@@ -90,6 +95,7 @@ struct Index {
     const view = JSON.parse(await readProfile(this.ctx.filesDir)) as ProfileView;
     this.accounts = (view.lines || []).filter((line: VPNLine) => line.enabled && line.type === 'vpn')
       .map((line: VPNLine): ScenarioChoice => ({ id: line.id, name: line.name } as ScenarioChoice));
+    this.lineLabels = (view.lines || []).map((line: VPNLine): ScenarioChoice => ({ id: line.id, name: line.name || line.type } as ScenarioChoice));
     this.choices = view.scenarios;
     this.selected = view.active_scenario_id;
     await this.refreshOfflineRules();
@@ -327,6 +333,23 @@ struct Index {
     return item.id === 's' && !fileIo.accessSync(this.ctx.filesDir + '/profile.sealed') ? '直连' : item.id;
   }
 
+  private sceneGlyph(item: RoutingChoice): string {
+    switch (item.icon) {
+      case 'office': return '▦';
+      case 'travel': return '✈';
+      case 'harbor': case 'hongkong': return '⚓';
+      default: return '◎';
+    }
+  }
+
+  private routingSummary(item: RoutingChoice): string {
+    const line = this.lineLabels.find((entry: ScenarioChoice) => entry.id === item.default_line_id);
+    const target = line?.name || item.default_subscription_id || '';
+    if (!target) return '还没有设置出口';
+    const count = item.bindings?.length || 0;
+    return count ? count.toString() + ' 条分流规则，其余走' + target : '全部流量走' + target;
+  }
+
   private currentSceneName(): string {
     const item = this.choices.find((choice: ScenarioChoice) => choice.id === this.selected);
     return item ? this.sceneName(item) : '';
@@ -334,50 +357,81 @@ struct Index {
 
   @Builder
   dial() {
-            Stack() {
-              ForEach(this.holes, (angle: number) => {
-                Circle({ width: this.dialSize * 0.14, height: this.dialSize * 0.14 }).fill($r('app.color.canvas'))
-                  .translate({ x: this.dialSize * 0.34 * Math.cos(angle * Math.PI / 180), y: this.dialSize * 0.34 * Math.sin(angle * Math.PI / 180) })
-              })
-              Rect({ width: this.dialSize * 0.18, height: this.dialSize * 0.05, radius: 4 }).fill($r('app.color.accent'))
-                .rotate({ angle: 47 }).translate({ x: this.dialSize * 0.24, y: this.dialSize * 0.26 })
-              Text(this.phase === '读取中' ? '…' : '⏻').fontSize(this.dialSize * 0.18).fontWeight(FontWeight.Bold)
-            }.width(this.dialSize).height(this.dialSize).borderRadius(this.dialSize / 2).backgroundColor($r('app.color.surface'))
-              .border({ width: 2, color: this.phase === '已连接' ? $r('app.color.success') : $r('app.color.accent') })
-              .accessibilityText(this.phase === '未连接' ? '连接 VPN' : '断开 VPN')
-              .enabled(!this.commandPending && this.phase !== '读取中' && (!this.busy || this.phase !== '未连接'))
-              .onClick(() => { this.toggle(); })
+    Stack() {
+      ForEach(this.holes, (angle: number) => {
+        Circle({ width: this.dialSize / 6, height: this.dialSize / 6 }).fill($r('app.color.dial_ink'))
+          .translate({ x: this.dialSize * 4.65 / 13.2 * Math.cos(angle * Math.PI / 180),
+            y: this.dialSize * 4.65 / 13.2 * Math.sin(angle * Math.PI / 180) })
+      })
+      Rect({ width: this.dialSize * 2.82 / 13.2, height: this.dialSize / 11, radius: this.dialSize / 22 })
+        .fill($r('app.color.dial_ink')).rotate({ angle: 47.5 })
+        .translate({ x: this.dialSize * 0.248, y: this.dialSize * 0.270 })
+      Text(this.phase === '读取中' ? '…' : '⏻').fontSize(this.dialSize * 0.15).fontWeight(FontWeight.Bold)
+        .fontColor(this.phase === '已连接' ? $r('app.color.success') : $r('app.color.dial_ink'))
+        .width(this.dialSize * 4.8 / 13.2).height(this.dialSize * 4.8 / 13.2).textAlign(TextAlign.Center)
+        .borderRadius(this.dialSize / 2).backgroundColor($r('app.color.surface_muted'))
+    }.width(this.dialSize).height(this.dialSize).borderRadius(this.dialSize / 2).backgroundColor($r('app.color.dial_face'))
+      .border({ width: 2, color: this.phase === '已连接' ? $r('app.color.success') : $r('app.color.hairline') })
+      .accessibilityText(this.phase === '未连接' ? '连接 VPN' : '断开 VPN')
+      .enabled(!this.commandPending && this.phase !== '读取中' && (!this.busy || this.phase !== '未连接'))
+      .onClick(() => { this.toggle(); })
+  }
+
+  @Builder
+  settingsRow(title: string, active: boolean, action: () => void) {
+    Row({ space: 8 }) {
+      Text(title).fontColor($r('app.color.ink')).layoutWeight(1)
+      Text('›').fontSize(20).fontColor($r('app.color.ink_secondary'))
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .backgroundColor($r('app.color.surface')).borderRadius(12).enabled(active).opacity(active ? 1 : 0.5)
+      .accessibilityGroup(true).accessibilityText(title).onClick(action)
   }
 
   @Builder
   settingsContent() {
-          Column({ space: 14 }) {
-            if (!this.wide || this.settingsGroup === '通用') {
-            Row() {
-              Text('打开 XDial 后自动连接').layoutWeight(1)
-              Toggle({ type: ToggleType.Switch, isOn: this.connectOnOpen })
-                .accessibilityText('打开 XDial 后自动连接').onChange((on: boolean) => this.setConnectOnOpen(on))
-            }.width('100%')
-            }
-            if (!this.wide || this.settingsGroup === '配置') {
-            Button('查看与编辑场景出口').width('100%').enabled(!this.busy && !!this.selected)
-              .onClick(() => { this.showScene(this.selected); })
-            Button('导入本地配置').width('100%').enabled(!this.busy && this.phase === '未连接')
-              .onClick(() => { this.importProfile(); })
-            Button('导出配置').width('100%').enabled(!this.busy).onClick(() => { this.exportProfile(); })
-            if (this.offlineRules.length > 0) {
-              Text('离线规则').width('100%').fontSize(18).fontWeight(FontWeight.Bold)
-              ForEach(this.offlineRules, (rule: OfflineRule) => {
-                Button(rule.name + ' · ' + (rule.state === 'valid' ? '已缓存' : (rule.state === 'stale' ? '更新缓存' : '导入文件')))
-                  .width('100%').enabled(!this.busy && this.phase === '未连接').onClick(() => { this.importOfflineRule(rule); })
+    Column({ space: 18 }) {
+      if (!this.wide || this.settingsGroup === '通用') {
+        Column({ space: 8 }) {
+          Text('通用').fontWeight(FontWeight.Bold)
+          Row() {
+            Text('打开 XDial 后自动连接').layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.connectOnOpen }).accessibilityText('打开 XDial 后自动连接')
+              .onChange((on: boolean) => this.setConnectOnOpen(on))
+          }.width('100%').padding(16).backgroundColor($r('app.color.surface')).borderRadius(16)
+        }.alignItems(HorizontalAlign.Start).width('100%')
+      }
+      if (!this.wide || this.settingsGroup === '配置') {
+        Column({ space: 8 }) {
+          Text('配置').fontWeight(FontWeight.Bold)
+          Column() {
+            this.settingsRow('查看与编辑场景出口', !this.busy && !!this.selected, () => { this.showScene(this.selected); })
+            Divider()
+            this.settingsRow('导入本地配置', !this.busy && this.phase === '未连接', () => { this.importProfile(); })
+            Divider()
+            this.settingsRow('导出配置', !this.busy, () => { this.exportProfile(); })
+          }.backgroundColor($r('app.color.surface')).borderRadius(16)
+        }.alignItems(HorizontalAlign.Start).width('100%')
+        if (this.offlineRules.length) {
+          Column({ space: 8 }) {
+            Text('离线规则').fontWeight(FontWeight.Bold)
+            Column() {
+              ForEach(this.offlineRules, (rule: OfflineRule, index: number) => {
+                if (index) { Divider() }
+                this.settingsRow(rule.name + ' · ' + (rule.state === 'valid' ? '已缓存' : (rule.state === 'stale' ? '更新缓存' : '导入文件')),
+                  !this.busy && this.phase === '未连接', () => { this.importOfflineRule(rule); })
               }, (rule: OfflineRule) => rule.cache_key + rule.state)
-            }
-            }
-            if (!this.wide || this.settingsGroup === '诊断') {
-            Button('会话诊断').width('100%').onClick(() => { this.diagnostics = true; })
-            }
-            if (this.notice) { Text(this.notice).width('100%') }
-          }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+            }.backgroundColor($r('app.color.surface')).borderRadius(16)
+          }.alignItems(HorizontalAlign.Start).width('100%')
+        }
+      }
+      if (!this.wide || this.settingsGroup === '诊断') {
+        Column({ space: 8 }) {
+          Text('诊断').fontWeight(FontWeight.Bold)
+          this.settingsRow('会话诊断', true, () => { this.diagnostics = true; })
+        }.alignItems(HorizontalAlign.Start).width('100%')
+      }
+      if (this.notice) { Text(this.notice).width('100%') }
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   build() {
@@ -393,7 +447,7 @@ struct Index {
         }.width('100%')
         if (this.accountID) {
           Column({ space: 14 }) {
-            Text('公司 VPN 账号').fontSize(20).fontWeight(FontWeight.Bold)
+            Text(this.accounts.find((item: ScenarioChoice) => item.id === this.accountID)?.name || 'VPN 账号').fontSize(20).fontWeight(FontWeight.Bold)
             TextInput({ placeholder: '用户名', text: this.username }).onChange((v: string) => { this.username = v; })
             TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password)
               .onChange((v: string) => { this.password = v; })
@@ -406,7 +460,6 @@ struct Index {
             Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
               .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({ value: this.sceneName(item),
                 action: () => { this.showScene(item.id); } } as MenuElement)))
-            Text('场景出口').fontSize(20).fontWeight(FontWeight.Bold)
             ForEach([this.sceneView.scenario.line_id], (line: string) => {
               this.exitRow('默认出口', line, '')
             }, (line: string) => line)
@@ -420,7 +473,6 @@ struct Index {
             .backgroundColor($r('app.color.surface')).borderRadius(22)
         } else if (this.diagnostics) {
           Column({ space: 12 }) {
-            Text('会话诊断').fontSize(22).fontWeight(FontWeight.Bold)
             Text('VPN · ' + this.phase)
             Text('可用场景 · ' + this.choices.length.toString())
             Text(this.notice || '暂无操作提示')
@@ -462,11 +514,18 @@ struct Index {
               Text('上网方式').fontSize(15).fontWeight(FontWeight.Bold)
             }
             if (!this.wide || this.scenesExpanded) {
-              ForEach(this.choices, (item: ScenarioChoice) => {
+              ForEach(this.choices, (item: RoutingChoice) => {
                 Row({ space: 14 }) {
-                  Text(this.sceneName(item)).fontWeight(FontWeight.Medium).layoutWeight(1)
+                  Text(this.sceneGlyph(item)).width(this.wide ? 32 : 44).height(this.wide ? 32 : 44)
+                    .textAlign(TextAlign.Center).fontSize(18).borderRadius(13)
+                    .fontColor(this.selected === item.id ? $r('app.color.surface') : $r('app.color.accent'))
+                    .backgroundColor(this.selected === item.id ? $r('app.color.accent') : $r('app.color.surface_muted'))
+                  Column({ space: 3 }) {
+                    Text(this.sceneName(item)).fontWeight(FontWeight.Bold)
+                    Text(this.routingSummary(item)).fontSize(14).fontColor($r('app.color.ink_secondary'))
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                   Radio({ value: item.id, group: 'scenario' }).checked(this.selected === item.id).hitTestBehavior(HitTestMode.None)
-                }.width('100%').padding(this.wide ? 9 : 16).backgroundColor($r('app.color.surface')).borderRadius(16)
+                }.width('100%').padding(this.wide ? 9 : 16).backgroundColor($r('app.color.surface')).borderRadius(22)
                   .border({ width: this.selected === item.id ? 1.5 : 0, color: $r('app.color.accent') })
                   .enabled(!this.busy && !this.commandPending).onClick(() => { this.selectScene(item.id); })
               }, (item: ScenarioChoice) => item.id)

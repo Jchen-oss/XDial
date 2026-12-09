@@ -5,8 +5,14 @@ import { util } from '@kit.ArkTS';
 import { call, DIRECT_PROFILE, parseResult } from './CoreBridge';
 
 export class ScenarioChoice { id: string = ''; name: string = ''; }
+export class RoutingChoice extends ScenarioChoice {
+  icon: string = '';
+  default_line_id: string = '';
+  default_subscription_id: string = '';
+  bindings: ScenarioChoice[] = [];
+}
 export class VPNLine extends ScenarioChoice { type: string = ''; enabled: boolean = false; }
-export class ProfileView { lines: VPNLine[] = []; active_scenario_id: string = ''; scenarios: ScenarioChoice[] = []; }
+export class ProfileView { lines: VPNLine[] = []; active_scenario_id: string = ''; scenarios: RoutingChoice[] = []; }
 const alias = 'xdial.profile.v1';
 const tag = huks.HuksTag;
 const enc = huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT;
