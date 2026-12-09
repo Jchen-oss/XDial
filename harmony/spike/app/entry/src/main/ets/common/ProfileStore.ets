@@ -9,8 +9,9 @@ export class RoutingChoice extends ScenarioChoice {
   icon: string = '';
   default_line_id: string = '';
   default_subscription_id: string = '';
-  bindings: ScenarioChoice[] = [];
+  bindings: RuleBinding[] = [];
 }
+export class RuleBinding { line_id?: string; }
 export class VPNLine extends ScenarioChoice { vpn_username?: string; vpn_password?: string; type: string = ''; enabled: boolean = false; }
 export class ProfileView { lines: VPNLine[] = []; active_scenario_id: string = ''; scenarios: RoutingChoice[] = []; }
 const alias = 'xdial.profile.v1';
