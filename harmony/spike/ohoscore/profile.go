@@ -3,6 +3,7 @@ package main
 import "C"
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 
@@ -14,6 +15,18 @@ import (
 func xd_profile(operation, data, argument *C.char) *C.char {
 	raw, arg := C.GoString(data), C.GoString(argument)
 	switch C.GoString(operation) {
+	case "offline_rules":
+		return result(libbox.ListOfflineRuleSets(raw, arg))
+	case "offline_import":
+		var input struct{ Base, ID, Key, Data string }
+		if err := json.Unmarshal([]byte(arg), &input); err != nil {
+			return result("", err)
+		}
+		content, err := base64.StdEncoding.DecodeString(input.Data)
+		if err != nil {
+			return result("", err)
+		}
+		return result("", libbox.ImportOfflineRuleSet(raw, input.ID, input.Key, input.Base, content))
 	case "vpn_account":
 		var input struct{ ID, Username, Password string }
 		if json.Unmarshal([]byte(arg), &input) != nil || input.ID == "" || (input.Username == "") != (input.Password == "") {

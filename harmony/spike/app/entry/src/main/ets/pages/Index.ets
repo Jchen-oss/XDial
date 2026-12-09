@@ -8,6 +8,7 @@ import { clearStatus } from '../common/CoreBridge';
 import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
 
 class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
+class OfflineRule extends ScenarioChoice { cache_key: string = ''; state: string = ''; }
 class SceneBinding { rule_id: string = ''; line_id: string = ''; partial: number = 0; }
 class SceneDetail extends ScenarioChoice { line_id: string = ''; bindings: SceneBinding[] = []; source_order: boolean = false; }
 class SceneView {
@@ -26,6 +27,7 @@ struct Index {
   @State phase: string = '读取中';
   @State notice: string = '';
   @State sceneView: SceneView | undefined = undefined;
+  @State offlineRules: OfflineRule[] = [];
   @State accounts: ScenarioChoice[] = [];
   @State accountID: string = '';
   @State username: string = '';
@@ -83,6 +85,37 @@ struct Index {
       .map((line: VPNLine): ScenarioChoice => ({ id: line.id, name: line.name } as ScenarioChoice));
     this.choices = view.scenarios;
     this.selected = view.active_scenario_id;
+    await this.refreshOfflineRules();
+  }
+
+  private async refreshOfflineRules(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    const view = await profileAction('offline_rules', await readProfile(dir), dir + '/state');
+    this.offlineRules = JSON.parse(view) as OfflineRule[];
+  }
+
+  private async importOfflineRule(rule: OfflineRule): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (this.busy || requested(dir)) return;
+    this.busy = true;
+    try {
+      const files = await new picker.DocumentViewPicker(this.ctx).select({ maxSelectNumber: 1 });
+      if (!files.length) return;
+      const file = fileIo.openSync(files[0], fileIo.OpenMode.READ_ONLY);
+      let data = '';
+      try {
+        const size = fileIo.statSync(file.fd).size;
+        if (size < 1 || size > 1024 * 1024) throw new Error('invalid size');
+        const bytes = new ArrayBuffer(size);
+        if (fileIo.readSync(file.fd, bytes) !== size) throw new Error('incomplete read');
+        data = new util.Base64Helper().encodeToStringSync(new Uint8Array(bytes));
+      } finally { fileIo.closeSync(file); }
+      const input = JSON.stringify({ base: dir + '/state', id: rule.id, key: rule.cache_key, data: data });
+      await profileAction('offline_import', await readProfile(dir), input);
+      await this.refreshOfflineRules();
+      this.notice = '已校验并保存离线规则';
+    } catch (e) { this.notice = '规则导入失败，请检查文件格式及大小（上限 1 MiB）'; }
+    finally { this.busy = false; }
   }
 
   private async importProfile(): Promise<void> {
@@ -341,6 +374,13 @@ struct Index {
             Button('导入本地配置').width('100%').enabled(!this.busy && this.phase === '未连接')
               .onClick(() => { this.importProfile(); })
             Button('导出配置').width('100%').enabled(!this.busy).onClick(() => { this.exportProfile(); })
+            if (this.offlineRules.length > 0) {
+              Text('离线规则').width('100%').fontSize(18).fontWeight(FontWeight.Bold)
+              ForEach(this.offlineRules, (rule: OfflineRule) => {
+                Button(rule.name + ' · ' + (rule.state === 'valid' ? '已缓存' : (rule.state === 'stale' ? '更新缓存' : '导入文件')))
+                  .width('100%').enabled(!this.busy && this.phase === '未连接').onClick(() => { this.importOfflineRule(rule); })
+              }, (rule: OfflineRule) => rule.cache_key + rule.state)
+            }
             Button('会话诊断').width('100%').onClick(() => { this.diagnostics = true; this.settings = false; })
             if (this.notice) { Text(this.notice).width('100%') }
           }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
