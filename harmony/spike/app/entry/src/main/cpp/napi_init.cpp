@@ -2,6 +2,7 @@
 // Every call runs on a worker thread and resolves a Promise<string>.
 #include <dirent.h>
 #include <stdio.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <net/if.h>
@@ -204,6 +205,9 @@ std::string RouteProbe(int tun) {
 }
 
 std::string RunCore(const std::string &op, const std::string &a, const std::string &b, const std::string &c, int n) {
+    if (op == "session_alive") {
+        return n > 0 && (kill(n, 0) == 0 || errno == EPERM) && if_nametoindex("vpn-tun") != 0 ? "yes" : "no";
+    }
     if (op == "stack") {
         // Bypasses g_mu so it works while another call is stuck inside Go.
         typedef char *(*FnS)();
@@ -294,7 +298,7 @@ napi_value Call(napi_env env, napi_callback_info info) {
         [](napi_env, void *data) {
             auto *w = static_cast<Work *>(data);
             w->result = RunCore(w->op, w->a, w->b, w->c, w->n);
-            OH_LOG_INFO(LOG_APP, "op=%{public}s", w->op.c_str());
+            if (w->op != "session_alive") OH_LOG_INFO(LOG_APP, "op=%{public}s", w->op.c_str());
         },
         [](napi_env env, napi_status, void *data) {
             auto *w = static_cast<Work *>(data);

@@ -1,28 +1,54 @@
-// Spike UI: self-test the core in the app process, start/stop the VPN extension,
-// and fetch a page through the TUN (this UI process is not VPN-protected).
 import { common } from '@kit.AbilityKit';
-import { vpnExtension, http } from '@kit.NetworkKit';
+import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { ProfileView, ScenarioChoice, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
-import { LengthMetrics } from '@kit.ArkUI';
-import { call, clearStatus, prepareCore, readStatus, REMOTE_PROFILE } from '../common/CoreBridge';
+import { clearStatus } from '../common/CoreBridge';
 
-import { beginRequest, endRequest, requested, vpnWant } from '../common/VpnRecovery';
+import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
 
 @Entry
 @Component
 struct Index {
-  @State lines: string[] = [];
-  @State vpnStatus: string = '';
   private ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-
   @State choices: ScenarioChoice[] = [];
   @State selected: string = '';
   @State busy: boolean = false;
+  @State phase: string = '读取中';
+  @State notice: string = '';
+  @State diagnostics: boolean = false;
+  @State commandPending: boolean = false;
+  private timer: number = -1;
+  private generation: number = 0;
+  private holes: number[] = [302, 259, 216, 173, 130, 87];
 
-  aboutToAppear(): void {
-    this.refreshChoices().catch(() => this.log('无法读取已保存的 Profile'));
+  onPageShow(): void {
+    this.refreshChoices().catch(() => { this.notice = '无法读取已保存的配置'; });
+    this.observe(++this.generation);
+  }
+
+  onPageHide(): void {
+    this.generation++;
+    clearTimeout(this.timer);
+  }
+
+  private async observe(generation: number): Promise<void> {
+    const dir = this.ctx.filesDir;
+    const token = requested(dir);
+    try {
+      const phase = await sessionState(dir, token);
+      if (generation !== this.generation || requested(dir) !== token || this.commandPending) return;
+      if (phase === '未连接' && this.phase === '正在连接') this.notice = '连接未建立，请检查配置和 VPN 授权';
+      this.phase = phase;
+      if (phase === '已连接') {
+        const scene = dir + '/vpn-scene-' + token;
+        if (fileIo.accessSync(scene)) this.selected = fileIo.readTextSync(scene);
+      }
+    } catch (e) {
+      if (generation === this.generation) this.phase = '读取中';
+    } finally {
+      if (generation === this.generation) this.timer = setTimeout(() => this.observe(generation), 750);
+    }
   }
 
   private async refreshChoices(): Promise<void> {
@@ -52,7 +78,7 @@ struct Index {
       await saveProfile(dir + '/profile.sealed', profile);
       await this.refreshChoices();
       this.log('已导入 Profile');
-    } catch (e) { this.log('导入失败：' + (e as Error).message); }
+    } catch (e) { this.log('导入失败，请检查文件格式和场景配置'); }
     finally { this.busy = false; }
   }
 
@@ -76,99 +102,102 @@ struct Index {
         while (requested(dir) === token && fileIo.accessSync(path)) {
           await new Promise<void>((done) => { setTimeout(done, 250); });
         }
-        this.vpnStatus = readStatus(dir);
+        this.notice = '';
       }
       await this.refreshChoices();
-    } catch (e) { this.log('选择失败：' + (e as Error).message); }
+      if (this.selected !== id) this.notice = '切换失败，已保留原场景';
+    } catch (e) {
+      const reason = (e as Error).message;
+      this.notice = /^当前鸿蒙版本不支持活动线路类型 [a-z0-9_-]+$/.test(reason) ? reason : '场景暂不可用，请检查配置或连接状态';
+    }
     finally { this.busy = false; }
   }
 
-  private log(line: string): void {
-    this.lines = this.lines.concat([line]);
-  }
+  private log(line: string): void { this.notice = line; }
 
-  private async selfTest(): Promise<void> {
-    this.lines = [];
+  private async toggle(): Promise<void> {
+    if (this.commandPending || this.phase === '读取中') return;
+    const dir = this.ctx.filesDir;
+    const active = requested(dir);
+    if (!active && (this.busy || this.phase !== '未连接')) return;
+    if (active && this.phase === '未连接') return;
+    this.commandPending = true;
+    this.notice = '';
     try {
-      await this.selfTestSteps();
-    } catch (e) {
-      this.log(`self-test threw: ${JSON.stringify(e)} ${(e as Error)?.message ?? ''}`);
-    }
+      if (active) {
+        this.phase = '正在断开';
+        await stopRequest(dir, this.ctx.applicationInfo.name, active);
+      } else {
+        const token = beginRequest(dir);
+        this.phase = '正在连接';
+        try {
+          clearStatus(dir);
+          await vpnExtension.startVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
+        } catch (e) {
+          endRequest(dir, token);
+          throw e as Error;
+        }
+      }
+    } catch (e) { this.notice = active ? '无法断开 VPN，请重试' : '连接失败，请检查系统 VPN 授权'; }
+    finally { this.commandPending = false; }
   }
 
-  private async selfTestSteps(): Promise<void> {
-    const r = await prepareCore(REMOTE_PROFILE, `${this.ctx.filesDir}/ui-state`, (l: string) => this.log(l));
-    this.log(`self-test ${r.ok ? 'PASSED' : 'FAILED'}`);
-    this.log(`diag: ${await call('diag')}`);
-    this.log(`stop: ${await call('stop')}`);
-  }
-
-  private async startVpn(): Promise<void> {
-    if (this.busy || requested(this.ctx.filesDir)) return;
-    const token = beginRequest(this.ctx.filesDir);
-    clearStatus(this.ctx.filesDir);
-    try {
-      await vpnExtension.startVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
-      this.log(`VPN 扩展已启动，请查看 VPN 状态确认连接结果`);
-    } catch (e) {
-      endRequest(this.ctx.filesDir, token);
-      this.log(`startVpnExtensionAbility failed: ${JSON.stringify(e)}`);
-    }
-  }
-
-  private async stopVpn(): Promise<void> {
-    try {
-      const token = requested(this.ctx.filesDir);
-      endRequest(this.ctx.filesDir, token);
-      await vpnExtension.stopVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
-      this.log('stopVpnExtensionAbility: ok');
-    } catch (e) {
-      this.log(`stopVpnExtensionAbility failed: ${JSON.stringify(e)}`);
-    }
-  }
-
-  private async fetchPage(url: string): Promise<void> {
-    const req = http.createHttp();
-    const t0 = Date.now();
-    try {
-      const resp = await req.request(url + '?xdial=' + t0.toString(), { usingCache: false, method: http.RequestMethod.GET, connectTimeout: 8000, readTimeout: 8000 });
-      const body = typeof resp.result === 'string' ? resp.result : '';
-      this.log(`GET ${url} -> ${resp.responseCode} bytes=${body.length} ${Date.now() - t0}ms`);
-    } catch (e) {
-      this.log(`GET ${url} failed: ${JSON.stringify(e)}`);
-    } finally {
-      req.destroy();
-    }
+  private sceneName(item: ScenarioChoice): string {
+    if (item.name) return item.name;
+    return item.id === 's' && !fileIo.accessSync(this.ctx.filesDir + '/profile.sealed') ? '直连' : item.id;
   }
 
   build() {
-    Column({ space: 8 }) {
-      Text('XDial 鸿蒙验证').fontSize(22).fontWeight(FontWeight.Bold)
-      Button('导入本地 Profile').enabled(!this.busy).onClick(() => { this.importProfile(); })
-      Button('场景 · ' + (this.choices.find((item: ScenarioChoice) => item.id === this.selected)?.name || this.selected))
-        .enabled(!this.busy && this.choices.length > 0)
-        .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({
-          value: item.name || item.id, action: () => { this.selectScene(item.id); }
-        } as MenuElement)))
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-        Button('① 核心自检').onClick(() => { this.selfTest(); })
-        Button('② 连接 VPN').onClick(() => { this.startVpn(); })
-        Button('③ 网页测试').onClick(() => {
-
-          this.fetchPage('https://www.baidu.com/');
-          this.fetchPage('https://example.com/');
-        })
-        Button('DNS 复测').onClick(() => { call('timing').then((r: string) => this.log(r)); })
-        Button('④ VPN 状态').onClick(() => { this.vpnStatus = readStatus(this.ctx.filesDir); })
-        Button('⑤ 断开').onClick(() => { this.stopVpn(); })
-        Button('⑥ 堆栈').onClick(() => { call('stack').then((r: string) => this.log(`stack: ${r}`)); })
-      }
-      Scroll() {
-        Column({ space: 4 }) {
-          ForEach(this.lines, (l: string) => { Text(l).fontSize(11).width('100%') })
-          Text(this.vpnStatus).fontSize(11).width('100%')
+    Scroll() {
+      Column({ space: 20 }) {
+        Row() {
+          Text('XDial').fontSize(30).fontWeight(FontWeight.Bold).layoutWeight(1)
+          Button(this.diagnostics ? '返回首页' : '诊断').type(ButtonType.Capsule)
+            .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
+            .onClick(() => { this.diagnostics = !this.diagnostics; })
+        }.width('100%')
+        if (this.diagnostics) {
+          Column({ space: 12 }) {
+            Text('会话诊断').fontSize(22).fontWeight(FontWeight.Bold)
+            Text('VPN · ' + this.phase)
+            Text('可用场景 · ' + this.choices.length.toString())
+            Text(this.notice || '暂无操作提示')
+          }.alignItems(HorizontalAlign.Start).width('100%').padding(22)
+            .backgroundColor($r('app.color.surface')).borderRadius(22)
+        } else {
+          Column({ space: 14 }) {
+            Stack() {
+              ForEach(this.holes, (angle: number) => {
+                Circle({ width: 23, height: 23 }).fill($r('app.color.canvas'))
+                  .translate({ x: 60 * Math.cos(angle * Math.PI / 180), y: 60 * Math.sin(angle * Math.PI / 180) })
+              })
+              Rect({ width: 32, height: 9, radius: 4 }).fill($r('app.color.accent'))
+                .rotate({ angle: 47 }).translate({ x: 42, y: 45 })
+              Text(this.phase === '读取中' ? '…' : (this.phase === '未连接' ? '连接' : '断开')).fontSize(18).fontWeight(FontWeight.Bold)
+            }.width(176).height(176).borderRadius(88).backgroundColor($r('app.color.surface'))
+              .border({ width: 2, color: this.phase === '已连接' ? $r('app.color.success') : $r('app.color.accent') })
+              .accessibilityText(this.phase === '未连接' ? '连接 VPN' : '断开 VPN')
+              .enabled(!this.commandPending && this.phase !== '读取中' && (!this.busy || this.phase !== '未连接'))
+              .onClick(() => { this.toggle(); })
+            Text(this.phase).fontSize(24).fontWeight(FontWeight.Bold)
+          }.padding({ top: 16, bottom: 10 }).width('100%')
+          Column() {
+            Text('场景').width('100%').fontSize(18).fontWeight(FontWeight.Bold).padding({ bottom: 10 })
+            ForEach(this.choices, (item: ScenarioChoice) => {
+              Row() {
+                Text(this.sceneName(item)).layoutWeight(1)
+                Radio({ value: item.id, group: 'scenario' }).checked(this.selected === item.id)
+                  .hitTestBehavior(HitTestMode.None)
+              }.width('100%').constraintSize({ minHeight: 48 }).enabled(!this.busy && !this.commandPending)
+                .onClick(() => { this.selectScene(item.id); })
+            }, (item: ScenarioChoice) => item.id)
+          }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+          Button('导入本地配置').width('100%').height(48).backgroundColor($r('app.color.accent'))
+            .fontColor($r('app.color.surface')).enabled(!this.busy && !this.commandPending && this.phase === '未连接')
+            .onClick(() => { this.importProfile(); })
+          if (this.notice) { Text(this.notice).width('100%').fontSize(14) }
         }
-      }.layoutWeight(1).width('100%').align(Alignment.Top)
-    }.padding(16).width('100%').height('100%')
+      }.width('100%').constraintSize({ maxWidth: 560 }).padding(22)
+    }.width('100%').height('100%').align(Alignment.Top).backgroundColor($r('app.color.canvas'))
   }
 }

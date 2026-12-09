@@ -1,6 +1,6 @@
 { "string": [
-  { "name": "module_desc", "value": "XDial HarmonyOS spike" },
-  { "name": "ability_desc", "value": "XDial spike" },
-  { "name": "ability_label", "value": "XDial 验证" },
+  { "name": "module_desc", "value": "XDial" },
+  { "name": "ability_desc", "value": "XDial" },
+  { "name": "ability_label", "value": "XDial" },
   { "name": "vpn_desc", "value": "XDial VPN" }
 ] }

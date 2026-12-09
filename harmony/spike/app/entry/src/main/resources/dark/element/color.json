@@ -1,0 +1,24 @@
+{
+  "color": [
+    {
+      "name": "canvas",
+      "value": "#15181A"
+    },
+    {
+      "name": "surface",
+      "value": "#23272A"
+    },
+    {
+      "name": "ink",
+      "value": "#EDF0F1"
+    },
+    {
+      "name": "accent",
+      "value": "#A2B3BC"
+    },
+    {
+      "name": "success",
+      "value": "#6FCB9B"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ import { Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { process, util } from '@kit.ArkTS';
+import { atomicWrite } from './ProfileStore';
 import { appendStatus, call, collectNetwork } from './CoreBridge';
 
 function intentPath(dir: string): string { return dir + '/vpn-request'; }
@@ -16,6 +17,23 @@ function write(path: string, value: string): void {
   try { fileIo.writeSync(file.fd, value); } finally { fileIo.closeSync(file); }
 }
 
+// Shared by the page and recovery watcher in the host process.
+let stoppingToken = '';
+export async function stopRequest(dir: string, bundle: string, token: string): Promise<void> {
+  stoppingToken = token;
+  try {
+    await vpnExtension.stopVpnExtensionAbility(vpnWant(bundle, token));
+    endRequest(dir, token);
+  } finally { stoppingToken = ''; }
+}
+
+export function publishScenario(dir: string, token: string, scenario: string): void {
+  if (requested(dir) !== token) return;
+  try { atomicWrite(dir + '/vpn-scene-' + token, scenario); } catch (e) {
+    appendStatus(dir, '[vpn] unable to publish active scenario');
+  }
+}
+
 export function beginRequest(dir: string): string {
   const token = util.generateRandomUUID();
   write(intentPath(dir), token);
@@ -25,6 +43,8 @@ export function beginRequest(dir: string): string {
 export function endRequest(dir: string, token: string): void {
   if (!token) return;
   if (requested(dir) === token) fileIo.unlinkSync(intentPath(dir));
+  const scene = dir + '/vpn-scene-' + token;
+  if (fileIo.accessSync(scene)) fileIo.unlinkSync(scene);
   const candidate = dir + '/candidate-' + token;
   if (fileIo.accessSync(candidate)) fileIo.unlinkSync(candidate);
   const owner = ownerPath(dir, token);
@@ -33,6 +53,14 @@ export function endRequest(dir: string, token: string): void {
 
 export function acknowledge(dir: string, token: string): void {
   if (requested(dir) === token) write(ownerPath(dir, token), process.pid.toString());
+}
+
+// Only a running core acknowledges ownership after the system TUN starts.
+export async function sessionState(dir: string, token: string): Promise<string> {
+  if (!token) return '未连接';
+  let pid = 0;
+  try { pid = Number(fileIo.readTextSync(ownerPath(dir, token))); } catch (e) { return '正在连接'; }
+  return await call('session_alive', '', '', '', pid) === 'yes' ? '已连接' : '正在恢复';
 }
 
 export function vpnWant(bundle: string, token: string): Want {
@@ -48,11 +76,11 @@ export function watchRecovery(dir: string, bundle: string): () => void {
     let delay = 1000;
     try {
       const token = requested(dir);
-      if (token && fileIo.accessSync(ownerPath(dir, token))) {
+      if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token))) {
         const facts = collectNetwork();
         const network = facts.ifname && facts.dns.length ? JSON.stringify([facts.ifname, facts.dns]) : '';
         const deadPid = await call('recovery_attempt', ownerPath(dir, token), network);
-        if (/^[0-9]+$/.test(deadPid) && !closed && requested(dir) === token) {
+        if (/^[0-9]+$/.test(deadPid) && !closed && stoppingToken !== token && requested(dir) === token) {
           appendStatus(dir, '[host] restarting VPN after exit of pid=' + deadPid);
           await vpnExtension.startVpnExtensionAbility(vpnWant(bundle, token));
           delay = 5000;

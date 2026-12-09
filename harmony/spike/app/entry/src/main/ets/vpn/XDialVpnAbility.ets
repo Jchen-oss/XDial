@@ -6,7 +6,7 @@ import { appendStatus, call, prepareCore, collectNetwork, interfacesJson, parseR
 
 import { fileIo } from '@kit.CoreFileKit';
 import { readProfile, profileAction, ProfileView } from '../common/ProfileStore';
-import { acknowledge, endRequest, requested } from '../common/VpnRecovery';
+import { acknowledge, endRequest, publishScenario, requested } from '../common/VpnRecovery';
 
 const TUN_ADDRESS: string = '198.18.0.1';
 const TUN_PREFIX: number = 15;
@@ -51,6 +51,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           }
           const committed = parseResult(await call('finish_switch', 'commit'));
           if (!committed.ok) throw new Error('候选配置提交失败');
+          if (switching) publishScenario(dir, this.token, (JSON.parse(next) as ProfileView).active_scenario_id);
           profile = next;
           last = key;
           if (switching && !this.closed && requested(dir) === this.token) {
@@ -149,6 +150,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     const started = parseResult(await call('start', profile, config, dns, fd));
     if (!started.ok) throw new Error(started.message);
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
+    publishScenario(this.context.filesDir, this.token, (JSON.parse(profile) as ProfileView).active_scenario_id);
     acknowledge(this.context.filesDir, this.token);
     this.log('VPN session started');
     this.watchSession(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
