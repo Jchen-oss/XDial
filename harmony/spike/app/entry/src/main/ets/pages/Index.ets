@@ -28,6 +28,8 @@ struct Index {
   @State busy: boolean = false;
   @State phase: string = '读取中';
   @State notice: string = '';
+  @State nameAction: string = '';
+  @State draftName: string = '';
   @State sceneView: SceneView | undefined = undefined;
   @State offlineRules: OfflineRule[] = [];
   @State accounts: ScenarioChoice[] = [];
@@ -275,27 +277,34 @@ struct Index {
     try {
       const raw = await readProfile(this.ctx.filesDir);
       this.sceneView = JSON.parse(await profileAction('scene_view', raw, id)) as SceneView;
+      this.nameAction = '';
+      this.draftName = '';
       this.notice = '';
     } catch (e) { this.notice = '无法读取场景配置'; }
     finally { this.busy = false; }
   }
 
-  private async editExit(rule: string, line: string): Promise<void> {
+  private async editScene(action: string, rule: string = '', line: string = '', name: string = ''): Promise<void> {
     const dir = this.ctx.filesDir;
     if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
     const id = this.sceneView.scenario.id;
     this.busy = true;
     try {
       const raw = await readProfile(dir);
-      const cmd = JSON.stringify({ action: rule ? 'bind' : 'default', id: id, rule_id: rule, line_id: line });
+      const cmd = JSON.stringify({ action: action, id: id, rule_id: rule, line_id: line, name: name });
       const next = await profileAction('scene_edit', raw, cmd);
-      const updated = JSON.parse(await profileAction('scene_view', next, id)) as SceneView;
+      const view = JSON.parse(next) as ProfileView;
+      const target = action === 'create' ? view.scenarios[view.scenarios.length - 1].id :
+        (action === 'delete' ? view.active_scenario_id : id);
+      const updated = JSON.parse(await profileAction('scene_view', next, target)) as SceneView;
       if (requested(dir)) throw new Error('session started');
       await saveProfile(dir + '/profile.sealed', next);
       this.sceneView = updated;
+      this.nameAction = '';
+      this.draftName = '';
       await this.refreshChoices();
       this.notice = '已保存';
-    } catch (e) { this.notice = '未能保存出口设置'; }
+    } catch (e) { this.notice = action === 'delete' ? '无法删除当前场景或仍有自动选择条件的场景' : '未能保存场景，请检查名称和出口'; }
     finally { this.busy = false; }
   }
 
@@ -312,7 +321,7 @@ struct Index {
         .enabled(!this.busy && !this.commandPending && this.phase === '未连接')
         .bindMenu((this.sceneView?.lines || []).filter((item: ResourceChoice) => item.enabled)
           .map((item: ResourceChoice): MenuElement => ({ value: item.name || item.id,
-            action: () => { this.editExit(rule, item.id); } } as MenuElement)))
+            action: () => { this.editScene(rule ? 'bind' : 'default', rule, item.id); } } as MenuElement)))
     }.width('100%').constraintSize({ minHeight: 54 })
   }
 
@@ -492,6 +501,23 @@ struct Index {
         Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
           .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({ value: this.sceneName(item),
             action: () => { this.showScene(item.id); } } as MenuElement)))
+        if (this.phase === '未连接') {
+          if (this.nameAction) {
+            TextInput({ placeholder: '场景名称', text: this.draftName }).maxLength(80)
+              .onChange((name: string) => { this.draftName = name; })
+            Row({ space: 8 }) {
+              Button('取消').enabled(!this.busy).onClick(() => { this.nameAction = ''; this.draftName = ''; })
+              Button(this.nameAction === 'create' ? '创建场景' : '保存名称').enabled(!this.busy && !!this.draftName.trim())
+                .onClick(() => { this.editScene(this.nameAction, '', this.nameAction === 'create' ? 'direct' : '', this.draftName); })
+            }
+            if (this.nameAction === 'create') { Text('新场景默认直连，可在创建后修改出口。').fontSize(14) }
+          } else {
+            Row({ space: 8 }) {
+              Button('新建场景').onClick(() => { this.draftName = ''; this.nameAction = 'create'; })
+              Button('修改名称').onClick(() => { this.draftName = this.sceneView?.scenario.name || ''; this.nameAction = 'rename'; })
+            }.enabled(!this.busy)
+          }
+        }
         this.exitRow('默认出口', this.sceneView.scenario.line_id, '')
         Divider()
         Text('规则集出口').fontWeight(FontWeight.Bold)
@@ -501,6 +527,14 @@ struct Index {
           this.exitRow(this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
             (binding.partial ? '（部分条件）' : ''), binding.line_id, binding.rule_id)
         }, (binding: SceneBinding) => JSON.stringify(binding))
+        if (this.phase === '未连接' && !this.nameAction) {
+          Button('删除此场景').enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
+            .onClick(() => {
+              this.getUIContext().showAlertDialog({ title: '删除此场景？', message: '保留该场景引用的线路和规则。',
+                primaryButton: { value: '取消', action: () => {} },
+                secondaryButton: { value: '删除', action: () => { this.editScene('delete'); } } });
+            })
+        }
         if (this.phase !== '未连接') { Text('断开连接后才能修改出口。').fontSize(14) }
         if (this.notice) { Text(this.notice) }
       }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
