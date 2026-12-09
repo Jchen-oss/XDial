@@ -2,6 +2,12 @@
 
 首版面向 HarmonyOS 手机内部测试。用户可以导入已有 Profile、手动选择 Scenario，让其他应用按规则使用 Direct 和一种普通代理 Line，并在 Wi-Fi 与蜂窝之间切换。工作分为六个开发阶段，在 Jchen-oss/XDial 的 harmony 分支开发，单向同步 xindong/XDial 的 main。HarmonyOS 相关工作不向 xindong/XDial 的 main 或上游仓库 kafeifei/XDial 提 PR。
 
+## 集成分支与界面验收
+
+鸿蒙专用修复提交至 Jchen-oss/XDial 的 harmony 分支。企业 DNS 断网恢复及回归覆盖范围见[分支变更记录](../../harmony/CHANGELOG.md)。
+
+手机逐页对照 iOS，宽屏逐页对照 macOS。手机首页采用标题与设置、拨盘与状态、上网方式、账号的单列顺序。宽屏首页参照菜单栏面板的紧凑布局，状态和当前场景在左，拨盘在右；宽屏设置参照 Mac 的侧栏与详情布局。验收需覆盖首页、设置、场景编辑、账号和诊断，并分别核对连接、断开、切换中和失败状态。参考实现见 [iOS 首页](../../ios/XDialIOS/HomeView.swift)、[macOS 面板](../../macos/Sources/XDial/MainPopover.swift)和[共享首页组件](../../apple/Home)。
+
 ## 已有基线（2026-12-08）
 
 | 环境 | 已取得的证据 | 下一项验收 |
