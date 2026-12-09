@@ -186,6 +186,23 @@ struct Index {
     finally { this.busy = false; }
   }
 
+  private chooseScene(item: RoutingChoice): void {
+    if (this.busy || this.commandPending || this.selected === item.id) return;
+    const token = requested(this.ctx.filesDir);
+    if (!token) {
+      this.selectScene(item.id);
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '切换到「' + this.sceneName(item) + '」？',
+      message: '新场景准备好后接手，正在进行的下载或通话可能会短暂中断。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '切换', action: () => {
+        if (!this.commandPending && requested(this.ctx.filesDir) === token) this.selectScene(item.id);
+      } }
+    });
+  }
+
   private async selectScene(id: string): Promise<void> {
     if (this.busy || this.selected === id) return;
     this.busy = true;
@@ -404,6 +421,14 @@ struct Index {
   @Builder
   settingsContent() {
     Column({ space: 18 }) {
+      if (!this.wide && this.accounts.length) {
+        Column({ space: 8 }) {
+          Text('账号').fontWeight(FontWeight.Bold)
+          ForEach(this.accounts, (item: ScenarioChoice) => {
+            this.settingsRow(item.name || 'VPN 账号', !this.busy && !this.commandPending, () => { this.openAccount(item.id); })
+          }, (item: ScenarioChoice) => item.id)
+        }.alignItems(HorizontalAlign.Start).width('100%')
+      }
       if (!this.wide || this.settingsGroup === '通用') {
         Column({ space: 8 }) {
           Text('通用').fontWeight(FontWeight.Bold)
@@ -482,7 +507,6 @@ struct Index {
     } else if (this.diagnostics) {
       Column({ space: 16 }) {
         Text(this.diagnosticReport()).fontFamily('monospace').copyOption(CopyOptions.InApp)
-        Button('分享诊断').onClick(() => { this.shareDiagnostics(); })
         if (this.notice) { Text(this.notice) }
       }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
     } else { this.settingsContent() }
@@ -493,13 +517,18 @@ struct Index {
       Column({ space: 20 }) {
         Row() {
           if (this.accountID || this.settings) {
+            if (!this.accountID || !this.wide) {
             Button(this.accountID ? '取消' : '返回').type(ButtonType.Normal).borderRadius(16)
               .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
               .enabled(!this.busy).onClick(() => { this.onBackPress(); })
+            }
             Text(this.accountID ? '账号' : this.sceneView ? '场景出口' : this.diagnostics ? '诊断信息' : '设置')
               .fontSize(this.wide ? 22 : 18).fontWeight(FontWeight.Bold).layoutWeight(1)
               .textAlign(this.wide ? TextAlign.Start : TextAlign.Center)
-            if (!this.wide) { Blank().width(72) }
+            if (this.diagnostics && !this.accountID) {
+              Button('分享诊断').backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+                .onClick(() => { this.shareDiagnostics(); })
+            } else if (!this.wide) { Blank().width(72) }
           } else {
             Text('XDial').fontSize(22).fontWeight(FontWeight.Bold).layoutWeight(1)
             Button('⚙').type(ButtonType.Circle).width(44).height(44).accessibilityText('设置')
@@ -517,8 +546,14 @@ struct Index {
             TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).enabled(this.phase === '未连接' && !this.busy)
               .onChange((v: string) => { this.password = v; })
             Text('账号和密码仅保存在此设备上。').fontSize(13).fontColor($r('app.color.ink_secondary'))
-            Button('保存账号').width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
-              .onClick(() => { this.saveAccount(); })
+            Row({ space: 12 }) {
+              if (this.wide) {
+                Blank()
+                Button('取消').enabled(!this.busy).onClick(() => { this.closeAccount(); })
+              }
+              Button('保存账号').width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
+                .onClick(() => { this.saveAccount(); })
+            }.width('100%')
             if (this.notice) { Text(this.notice) }
           }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
         } else if (this.settings) {
@@ -570,7 +605,7 @@ struct Index {
                   Radio({ value: item.id, group: 'scenario' }).checked(this.selected === item.id).hitTestBehavior(HitTestMode.None)
                 }.width('100%').padding(this.wide ? 9 : 16).backgroundColor($r('app.color.surface')).borderRadius(22)
                   .border({ width: this.selected === item.id ? 1.5 : 0, color: $r('app.color.accent') })
-                  .enabled(!this.busy && !this.commandPending).onClick(() => { this.selectScene(item.id); })
+                  .enabled(!this.busy && !this.commandPending).onClick(() => { this.chooseScene(item); })
               }, (item: ScenarioChoice) => item.id)
             }
           }.width('100%').alignItems(HorizontalAlign.Start)
