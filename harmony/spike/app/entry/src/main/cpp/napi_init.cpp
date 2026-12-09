@@ -35,6 +35,7 @@ namespace {
 
 typedef char *(*Fn0)();
 
+typedef char *(*Fn1)(const char *);
 typedef char *(*Fn2)(const char *, const char *);
 typedef char *(*Fn3)(const char *, const char *, const char *);
 typedef char *(*FnNet)(const char *, const char *, int);
@@ -233,8 +234,16 @@ std::string RunCore(const std::string &op, const std::string &a, const std::stri
         auto fn = reinterpret_cast<Fn2>(dlsym(g_core.handle, "xd_recovery_attempt"));
         return fn ? TakeString(fn(a.c_str(), b.c_str())) : "";
     }
-    if (op == "refresh_dns") {
-        auto fn = reinterpret_cast<Fn3>(dlsym(g_core.handle, "xd_refresh_dns"));
+    if (op == "profile") {
+        auto fn = reinterpret_cast<Fn3>(dlsym(g_core.handle, "xd_profile"));
+        return fn ? TakeString(fn(a.c_str(), b.c_str(), c.c_str())) : "missing profile symbol";
+    }
+    if (op == "finish_switch") {
+        auto fn = reinterpret_cast<Fn1>(dlsym(g_core.handle, "xd_finish_switch"));
+        return fn ? TakeString(fn(a.c_str())) : "missing finish switch symbol";
+    }
+    if (op == "prepare_switch") {
+        auto fn = reinterpret_cast<Fn3>(dlsym(g_core.handle, "xd_prepare_switch"));
         return fn ? TakeString(fn(a.c_str(), b.c_str(), c.c_str())) : "missing refresh symbol";
     }
     if (op == "timing") {
@@ -285,7 +294,7 @@ napi_value Call(napi_env env, napi_callback_info info) {
         [](napi_env, void *data) {
             auto *w = static_cast<Work *>(data);
             w->result = RunCore(w->op, w->a, w->b, w->c, w->n);
-            OH_LOG_INFO(LOG_APP, "op=%{public}s result=%{public}.900s", w->op.c_str(), w->result.c_str());
+            OH_LOG_INFO(LOG_APP, "op=%{public}s", w->op.c_str());
         },
         [](napi_env env, napi_status, void *data) {
             auto *w = static_cast<Work *>(data);

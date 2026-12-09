@@ -25,6 +25,8 @@ export function beginRequest(dir: string): string {
 export function endRequest(dir: string, token: string): void {
   if (!token) return;
   if (requested(dir) === token) fileIo.unlinkSync(intentPath(dir));
+  const candidate = dir + '/candidate-' + token;
+  if (fileIo.accessSync(candidate)) fileIo.unlinkSync(candidate);
   const owner = ownerPath(dir, token);
   if (fileIo.accessSync(owner)) fileIo.unlinkSync(owner);
 }
