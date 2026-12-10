@@ -19,6 +19,12 @@ const RESET_PREFIXES: string[] = ['profile.sealed.', 'candidate-', 'vpn-scene-',
 class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
 // Username is empty until both credentials are saved, matching the Apple "未登录" state.
 class AccountChoice extends ScenarioChoice { user: string = ''; }
+// @Builder parameters passed by value do not refresh on state changes (for example the
+// language), so these builders take one object literal, which ArkTS passes by reference.
+class RowArgs { title: string = ''; active: boolean = true; action: () => void = () => {}; }
+class ToggleArgs { title: string = ''; on: boolean = false; change: (on: boolean) => void = () => {}; }
+class NoteArgs { text: string = ''; }
+class ExitArgs { title: string = ''; line: string = ''; rule: string = ''; }
 class OfflineRule extends ScenarioChoice { cache_key: string = ''; state: string = ''; }
 class SceneBinding { rule_id: string = ''; line_id: string = ''; partial: number = 0; }
 class SceneDetail extends ScenarioChoice { line_id: string = ''; bindings: SceneBinding[] = []; source_order: boolean = false; }
@@ -460,14 +466,14 @@ struct Index {
   }
 
   @Builder
-  exitRow(title: string, line: string, rule: string) {
+  exitRow(args: ExitArgs) {
     Row({ space: 8 }) {
-      Text(title).layoutWeight(1)
-      Button(this.nameFor(this.sceneView?.lines || [], line)).type(ButtonType.Capsule)
+      Text(args.title).layoutWeight(1)
+      Button(this.nameFor(this.sceneView?.lines || [], args.line)).type(ButtonType.Capsule)
         .enabled(!this.busy && !this.commandPending && this.phase === '未连接')
         .bindMenu((this.sceneView?.lines || []).filter((item: ResourceChoice) => item.enabled)
           .map((item: ResourceChoice): MenuElement => ({ value: item.name || item.id,
-            action: () => { this.editScene(rule ? 'bind' : 'default', rule, item.id); } } as MenuElement)))
+            action: () => { this.editScene(args.rule ? 'bind' : 'default', args.rule, item.id); } } as MenuElement)))
     }.width('100%').constraintSize({ minHeight: 54 })
   }
 
@@ -621,13 +627,13 @@ struct Index {
   }
 
   @Builder
-  settingsRow(title: string, active: boolean, action: () => void) {
+  settingsRow(args: RowArgs) {
     Row({ space: 8 }) {
-      Text(title).fontColor($r('app.color.ink')).layoutWeight(1)
+      Text(args.title).fontColor($r('app.color.ink')).layoutWeight(1)
       Text('›').fontSize(20).fontColor($r('app.color.ink_secondary'))
     }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .backgroundColor($r('app.color.surface')).borderRadius(12).enabled(active).opacity(active ? 1 : 0.5)
-      .accessibilityGroup(true).accessibilityText(title).onClick(action)
+      .backgroundColor($r('app.color.surface')).borderRadius(12).enabled(args.active).opacity(args.active ? 1 : 0.5)
+      .accessibilityGroup(true).accessibilityText(args.title).onClick(args.action)
   }
 
   // Phone sections follow iOS; the wide sidebar keeps the macOS group names.
@@ -638,24 +644,25 @@ struct Index {
   }
 
   @Builder
-  footnote(text: string) {
-    Text(text).fontSize(13).fontColor($r('app.color.ink_secondary')).padding({ left: 4, right: 4 })
+  footnote(args: NoteArgs) {
+    Text(args.text).fontSize(13).fontColor($r('app.color.ink_secondary')).padding({ left: 4, right: 4 })
   }
 
   @Builder
-  toggleRow(title: string, on: boolean, change: (on: boolean) => void) {
+  toggleRow(args: ToggleArgs) {
     Row() {
-      Text(title).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: on }).accessibilityText(title).onChange(change)
+      Text(args.title).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: args.on }).accessibilityText(args.title).onChange(args.change)
     }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
   }
 
   @Builder
-  dangerRow(title: string, active: boolean, action: () => void) {
+  dangerRow(args: RowArgs) {
     Row() {
-      Text(title).fontColor($r('app.color.danger')).layoutWeight(1)
+      Text(args.title).fontColor($r('app.color.danger')).layoutWeight(1)
     }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .enabled(active).opacity(active ? 1 : 0.5).accessibilityGroup(true).accessibilityText(title).onClick(action)
+      .enabled(args.active).opacity(args.active ? 1 : 0.5).accessibilityGroup(true).accessibilityText(args.title)
+      .onClick(args.action)
   }
 
   @Builder
@@ -686,36 +693,36 @@ struct Index {
         Column({ space: 8 }) {
           Text(this.groupTitle('general')).fontWeight(FontWeight.Bold)
           Column() {
-            this.toggleRow(this.tr('打开 XDial 后自动连接', 'Connect when XDial opens'), this.connectOnOpen, (on: boolean) => this.setConnectOnOpen(on))
+            this.toggleRow({ title: this.tr('打开 XDial 后自动连接', 'Connect when XDial opens'), on: this.connectOnOpen, change: (on: boolean) => this.setConnectOnOpen(on) })
             Divider()
-            this.toggleRow(this.tr('掉线后自动重连', 'Reconnect after a drop'), this.autoReconnect, (on: boolean) => this.setReconnect(AUTO_RECONNECT, on))
+            this.toggleRow({ title: this.tr('掉线后自动重连', 'Reconnect after a drop'), on: this.autoReconnect, change: (on: boolean) => this.setReconnect(AUTO_RECONNECT, on) })
             Divider()
-            this.toggleRow(this.tr('换网络后自动连回', 'Reconnect when the network changes'), this.networkReconnect, (on: boolean) => this.setReconnect(NETWORK_RECONNECT, on))
+            this.toggleRow({ title: this.tr('换网络后自动连回', 'Reconnect when the network changes'), on: this.networkReconnect, change: (on: boolean) => this.setReconnect(NETWORK_RECONNECT, on) })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
-          this.footnote(this.tr('打开 XDial 时连接一次；手动断开后，切到后台再回来不会重新连接。关闭自动重连后，VPN 进程意外退出或网络中断时不再自动恢复，连接会直接结束。', 'XDial connects once when it opens; after a manual disconnect, returning to it does not reconnect. With the reconnect switches off, an unexpected VPN exit or a network loss ends the connection instead of recovering it.'))
+          this.footnote({ text: this.tr('打开 XDial 时连接一次；手动断开后，切到后台再回来不会重新连接。关闭自动重连后，VPN 进程意外退出或网络中断时不再自动恢复，连接会直接结束。', 'XDial connects once when it opens; after a manual disconnect, returning to it does not reconnect. With the reconnect switches off, an unexpected VPN exit or a network loss ends the connection instead of recovering it.') })
         }.alignItems(HorizontalAlign.Start).width('100%')
         Column({ space: 8 }) {
           Text(this.tr('通知', 'Notifications')).fontWeight(FontWeight.Bold)
           Column() {
-            this.toggleRow(this.tr('意外断线与重连时通知', 'Notify on unexpected disconnect and reconnect'), this.notifyDisconnect, (on: boolean) => { this.setNotify(NOTIFY_DISCONNECT, on); })
+            this.toggleRow({ title: this.tr('意外断线与重连时通知', 'Notify on unexpected disconnect and reconnect'), on: this.notifyDisconnect, change: (on: boolean) => { this.setNotify(NOTIFY_DISCONNECT, on); } })
             Divider()
-            this.toggleRow(this.tr('场景切换时通知', 'Notify on scenario change'), this.notifyScenario, (on: boolean) => { this.setNotify(NOTIFY_SCENARIO, on); })
+            this.toggleRow({ title: this.tr('场景切换时通知', 'Notify on scenario change'), on: this.notifyScenario, change: (on: boolean) => { this.setNotify(NOTIFY_SCENARIO, on); } })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
-          if (this.notifyHint) { this.footnote(this.notifyHint) }
+          if (this.notifyHint) { this.footnote({ text: this.notifyHint }) }
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
       if (!this.wide || this.settingsGroup === 'config') {
         Column({ space: 8 }) {
           Text(this.groupTitle('config')).fontWeight(FontWeight.Bold)
           Column() {
-            this.settingsRow(this.tr('场景出口', 'Scenario Exits'), !this.busy && !!this.selected, () => { this.showScene(this.selected); })
+            this.settingsRow({ title: this.tr('场景出口', 'Scenario Exits'), active: !this.busy && !!this.selected, action: () => { this.showScene(this.selected); } })
             Divider()
-            this.settingsRow(this.tr('导出配置', 'Export Configuration'), !this.busy, () => { this.exportProfile(); })
+            this.settingsRow({ title: this.tr('导出配置', 'Export Configuration'), active: !this.busy, action: () => { this.exportProfile(); } })
             Divider()
-            this.settingsRow(this.tr('导入配置', 'Import Configuration'), !this.busy && this.phase === '未连接', () => { this.importProfile(); })
+            this.settingsRow({ title: this.tr('导入配置', 'Import Configuration'), active: !this.busy && this.phase === '未连接', action: () => { this.importProfile(); } })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
-          this.footnote(this.phase === '未连接' ? this.tr('一般不用改。导出的文件不含账号和密码。', 'You rarely need these. Exports never include accounts or passwords.') :
-            this.tr('一般不用改。导出的文件不含账号和密码。断开连接后才能导入。', 'You rarely need these. Exports never include accounts or passwords. Disconnect before importing.'))
+          this.footnote({ text: this.phase === '未连接' ? this.tr('一般不用改。导出的文件不含账号和密码。', 'You rarely need these. Exports never include accounts or passwords.') :
+            this.tr('一般不用改。导出的文件不含账号和密码。断开连接后才能导入。', 'You rarely need these. Exports never include accounts or passwords. Disconnect before importing.') })
         }.alignItems(HorizontalAlign.Start).width('100%')
         if (this.offlineRules.length) {
           Column({ space: 8 }) {
@@ -723,26 +730,25 @@ struct Index {
             Column() {
               ForEach(this.offlineRules, (rule: OfflineRule, index: number) => {
                 if (index) { Divider() }
-                this.settingsRow(rule.name + ' · ' + (rule.state === 'valid' ? this.tr('已缓存', 'Cached') : (rule.state === 'stale' ? this.tr('更新缓存', 'Update cache') : this.tr('导入文件', 'Import file'))),
-                  !this.busy && this.phase === '未连接', () => { this.importOfflineRule(rule); })
+                this.settingsRow({ title: rule.name + ' · ' + (rule.state === 'valid' ? this.tr('已缓存', 'Cached') : (rule.state === 'stale' ? this.tr('更新缓存', 'Update cache') : this.tr('导入文件', 'Import file'))), active: !this.busy && this.phase === '未连接', action: () => { this.importOfflineRule(rule); } })
               }, (rule: OfflineRule) => rule.cache_key + rule.state)
             }.backgroundColor($r('app.color.surface')).borderRadius(16)
           }.alignItems(HorizontalAlign.Start).width('100%')
         }
         Column({ space: 8 }) {
           Column() {
-            this.dangerRow(this.tr('恢复默认配置', 'Restore Default Configuration'), !this.busy && !this.commandPending && this.phase === '未连接', () => { this.confirmReset(); })
+            this.dangerRow({ title: this.tr('恢复默认配置', 'Restore Default Configuration'), active: !this.busy && !this.commandPending && this.phase === '未连接', action: () => { this.confirmReset(); } })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
-          this.footnote(this.tr('恢复默认会清空线路、规则和场景，回到直连。连接期间不可用。', 'Restoring clears lines, rules and scenarios and returns to Direct. Unavailable while connected.'))
+          this.footnote({ text: this.tr('恢复默认会清空线路、规则和场景，回到直连。连接期间不可用。', 'Restoring clears lines, rules and scenarios and returns to Direct. Unavailable while connected.') })
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
       if (!this.wide || this.settingsGroup === 'diag') {
         Column({ space: 8 }) {
           Text(this.groupTitle('diag')).fontWeight(FontWeight.Bold)
           Column() {
-            this.settingsRow(this.tr('诊断信息', 'Diagnostics'), true, () => { this.diagnostics = true; })
+            this.settingsRow({ title: this.tr('诊断信息', 'Diagnostics'), active: true, action: () => { this.diagnostics = true; } })
             Divider()
-            this.settingsRow(this.tr('数据使用说明', 'How XDial Uses Data'), true, () => { this.dataUse = true; })
+            this.settingsRow({ title: this.tr('数据使用说明', 'How XDial Uses Data'), active: true, action: () => { this.dataUse = true; } })
             Divider()
             Row({ space: 8 }) {
               Text(this.tr('语言', 'Language')).fontColor($r('app.color.ink')).layoutWeight(1)
@@ -818,14 +824,14 @@ struct Index {
             }.enabled(!this.busy)
           }
         }
-        this.exitRow(this.tr('默认出口', 'Default Exit'), this.sceneView.scenario.line_id, '')
+        this.exitRow({ title: this.tr('默认出口', 'Default Exit'), line: this.sceneView.scenario.line_id, rule: '' })
         Divider()
         Text(this.tr('规则集出口', 'Rule Set Exits')).fontWeight(FontWeight.Bold)
         if (this.sceneView.scenario.source_order) { Text(this.tr('匹配顺序沿用导入配置', 'Match order follows the imported configuration')).fontSize(14) }
         if (!this.sceneView.scenario.bindings.length) { Text(this.tr('暂无规则绑定', 'No rule bindings')).fontColor($r('app.color.ink_secondary')) }
         ForEach(this.sceneView.scenario.bindings, (binding: SceneBinding) => {
-          this.exitRow(this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
-            (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), binding.line_id, binding.rule_id)
+          this.exitRow({ title: this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
+            (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), line: binding.line_id, rule: binding.rule_id })
         }, (binding: SceneBinding) => JSON.stringify(binding))
         if (this.phase === '未连接' && !this.nameAction) {
           Button(this.tr('删除此场景', 'Delete This Scenario')).enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
