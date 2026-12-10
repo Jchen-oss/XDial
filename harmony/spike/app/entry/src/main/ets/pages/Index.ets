@@ -1,12 +1,20 @@
 import { bundleManager, common } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { util } from '@kit.ArkTS';
 import { atomicWrite, ProfileView, RoutingChoice, RuleBinding, ScenarioChoice, VPNLine, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { clearStatus } from '../common/CoreBridge';
+import { dataUseIntro, dataUseSections, NoticeSection } from '../common/DataUse';
+import { clearPendingReconnect } from '../common/Notices';
+import { AUTO_RECONNECT, CONNECT_ON_OPEN, NETWORK_RECONNECT, NOTIFY_DISCONNECT, NOTIFY_SCENARIO, readFlag, readLanguage, writeFlag, writeLanguage } from '../common/Prefs';
 
-import { beginRequest, endRequest, requested, sessionState, stopRequest, vpnWant } from '../common/VpnRecovery';
+import { beginRequest, endRequest, requested, sessionState, stopRequest, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
+
+// Files the reset removes. The sealed profile key and user preferences stay, as on iOS.
+const RESET_NAMES: string[] = ['profile.sealed', 'vpn-status.log', 'notice-pending-reconnect'];
+const RESET_PREFIXES: string[] = ['profile.sealed.', 'candidate-', 'vpn-scene-', 'vpn-owner-', 'vpn-traffic-'];
 
 class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
 // Username is empty until both credentials are saved, matching the Apple "未登录" state.
@@ -42,7 +50,20 @@ struct Index {
   @State connectOnOpen: boolean = false;
   @State diagnostics: boolean = false;
   @State commandPending: boolean = false;
-  @State settingsGroup: string = '通用';
+  @State settingsGroup: string = 'general';
+  @State lang: string = 'zh';
+  @State autoReconnect: boolean = true;
+  @State networkReconnect: boolean = true;
+  @State notifyDisconnect: boolean = false;
+  @State notifyScenario: boolean = false;
+  @State notifyHint: string = '';
+  @State dataUse: boolean = false;
+  // Bytes per second; negative until two samples exist.
+  @State rateUp: number = -1;
+  @State rateDown: number = -1;
+  private rateAt: number = 0;
+  private prevUp: number = 0;
+  private prevDown: number = 0;
   @State wide: boolean = false;
   @State scenesExpanded: boolean = false;
   @State dialSize: number = 198;
@@ -58,7 +79,7 @@ struct Index {
 
   onPageShow(): void {
     const dir = this.ctx.filesDir;
-    this.connectOnOpen = fileIo.accessSync(dir + '/connect-on-open');
+    this.loadPreferences();
     if (!AppStorage.get<boolean>('launchPreferenceApplied')) {
       AppStorage.setOrCreate<boolean>('launchPreferenceApplied', true);
       if (this.connectOnOpen && !requested(dir)) {
@@ -66,8 +87,23 @@ struct Index {
         this.toggle();
       }
     }
-    this.refreshChoices().catch(() => { this.notice = '无法读取已保存的配置'; });
+    this.refreshChoices().catch(() => { this.notice = this.tr('无法读取已保存的配置', 'Unable to read the saved configuration'); });
     this.observe(++this.generation);
+  }
+
+  private loadPreferences(): void {
+    const dir = this.ctx.filesDir;
+    this.lang = readLanguage(dir);
+    this.connectOnOpen = readFlag(dir, CONNECT_ON_OPEN, false);
+    this.autoReconnect = readFlag(dir, AUTO_RECONNECT, true);
+    this.networkReconnect = readFlag(dir, NETWORK_RECONNECT, true);
+    this.notifyDisconnect = readFlag(dir, NOTIFY_DISCONNECT, false);
+    this.notifyScenario = readFlag(dir, NOTIFY_SCENARIO, false);
+  }
+
+  // User-visible text: Chinese or English by the in-app language setting.
+  private tr(zh: string, en: string): string {
+    return this.lang === 'en' ? en : zh;
   }
 
   onPageHide(): void {
@@ -81,8 +117,9 @@ struct Index {
     try {
       const phase = await sessionState(dir, token);
       if (generation !== this.generation || requested(dir) !== token || this.commandPending) return;
-      if (phase === '未连接' && this.phase === '正在连接') this.notice = '连接未建立，请检查配置和 VPN 授权';
+      if (phase === '未连接' && this.phase === '正在连接') this.notice = this.tr('连接未建立，请检查配置和 VPN 授权', 'The connection was not established. Check your configuration and VPN permission.');
       this.phase = phase;
+      if (phase === '已连接') this.sampleTraffic(dir, token); else this.resetRate();
       if (phase === '已连接') {
         const scene = dir + '/vpn-scene-' + token;
         if (fileIo.accessSync(scene)) this.selected = fileIo.readTextSync(scene);
@@ -92,6 +129,43 @@ struct Index {
     } finally {
       if (generation === this.generation) this.timer = setTimeout(() => this.observe(generation), 750);
     }
+  }
+
+  private resetRate(): void {
+    this.rateAt = 0;
+    this.rateUp = -1;
+    this.rateDown = -1;
+  }
+
+  // The extension publishes cumulative totals once a second; the rate is their difference.
+  private sampleTraffic(dir: string, token: string): void {
+    try {
+      const sample = JSON.parse(fileIo.readTextSync(trafficPath(dir, token))) as TrafficSample;
+      if (sample.at === this.rateAt) return;
+      if (this.rateAt > 0 && sample.at > this.rateAt) {
+        const seconds = (sample.at - this.rateAt) / 1000;
+        // Counters going backwards mean the core restarted; show 0 for that interval.
+        this.rateUp = sample.up >= this.prevUp ? (sample.up - this.prevUp) / seconds : 0;
+        this.rateDown = sample.down >= this.prevDown ? (sample.down - this.prevDown) / seconds : 0;
+      } else {
+        this.rateUp = 0;
+        this.rateDown = 0;
+      }
+      this.rateAt = sample.at;
+      this.prevUp = sample.up;
+      this.prevDown = sample.down;
+    } catch (e) {
+      this.resetRate();
+    }
+  }
+
+  private formatRate(value: number): string {
+    if (value < 0) return '—';
+    const units: string[] = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
+    let scaled = value;
+    let unit = 0;
+    while (scaled >= 1000 && unit < units.length - 1) { scaled /= 1000; unit++; }
+    return scaled.toFixed(1) + ' ' + units[unit];
   }
 
   private async refreshChoices(): Promise<void> {
@@ -130,15 +204,15 @@ struct Index {
       const input = JSON.stringify({ base: dir + '/state', id: rule.id, key: rule.cache_key, data: data });
       await profileAction('offline_import', await readProfile(dir), input);
       await this.refreshOfflineRules();
-      this.notice = '已校验并保存离线规则';
-    } catch (e) { this.notice = '规则导入失败，请检查文件格式及大小（上限 1 MiB）'; }
+      this.notice = this.tr('已校验并保存离线规则', 'Offline rules validated and saved');
+    } catch (e) { this.notice = this.tr('规则导入失败，请检查文件格式及大小（上限 1 MiB）', 'Rule import failed. Check the file format and size (limit 1 MiB).'); }
     finally { this.busy = false; }
   }
 
   private async importProfile(): Promise<void> {
     const dir = this.ctx.filesDir;
     if (this.busy) return;
-    if (requested(dir)) { this.log('请先断开 VPN 再导入 Profile'); return; }
+    if (requested(dir)) { this.log(this.tr('请先断开 VPN 再导入 Profile', 'Disconnect the VPN before importing a profile')); return; }
     this.busy = true;
     try {
       const files = await new picker.DocumentViewPicker(this.ctx).select({ maxSelectNumber: 1 });
@@ -155,18 +229,80 @@ struct Index {
       const profile = await profileAction('import', content, util.generateRandomUUID());
       await saveProfile(dir + '/profile.sealed', profile);
       await this.refreshChoices();
-      this.log('已导入 Profile');
-    } catch (e) { this.log('导入失败，请检查文件格式和场景配置'); }
+      this.log(this.tr('已导入 Profile', 'Profile imported'));
+    } catch (e) { this.log(this.tr('导入失败，请检查文件格式和场景配置', 'Import failed. Check the file format and scenarios.')); }
     finally { this.busy = false; }
   }
 
   private setConnectOnOpen(enabled: boolean): void {
-    const path = this.ctx.filesDir + '/connect-on-open';
     try {
-      if (enabled) atomicWrite(path, '1');
-      else if (fileIo.accessSync(path)) fileIo.unlinkSync(path);
+      writeFlag(this.ctx.filesDir, CONNECT_ON_OPEN, enabled);
       this.connectOnOpen = enabled;
-    } catch (e) { this.notice = '无法保存连接设置'; }
+    } catch (e) { this.notice = this.tr('无法保存连接设置', 'Unable to save the connection setting'); }
+  }
+
+  private setReconnect(name: string, enabled: boolean): void {
+    try {
+      writeFlag(this.ctx.filesDir, name, enabled);
+      if (name === AUTO_RECONNECT) this.autoReconnect = enabled; else this.networkReconnect = enabled;
+    } catch (e) { this.notice = this.tr('无法保存连接设置', 'Unable to save the connection setting'); }
+  }
+
+  private async setNotify(name: string, enabled: boolean): Promise<void> {
+    const dir = this.ctx.filesDir;
+    try {
+      writeFlag(dir, name, enabled);
+    } catch (e) { this.notice = this.tr('无法保存通知设置', 'Unable to save the notification setting'); return; }
+    if (name === NOTIFY_DISCONNECT) {
+      this.notifyDisconnect = enabled;
+      if (!enabled) clearPendingReconnect(dir);
+    } else {
+      this.notifyScenario = enabled;
+    }
+    this.notifyHint = '';
+    if (!enabled) return;
+    try {
+      if (!(await notificationManager.isNotificationEnabled())) await notificationManager.requestEnableNotification(this.ctx);
+    } catch (e) {
+      this.notifyHint = this.tr('请在系统通知设置中允许 XDial 发送通知。', 'Allow XDial in system notification settings.');
+    }
+  }
+
+  private setLanguage(lang: string): void {
+    try {
+      writeLanguage(this.ctx.filesDir, lang);
+      this.lang = lang;
+    } catch (e) { this.notice = this.tr('无法保存语言设置', 'Unable to save the language setting'); }
+  }
+
+  private confirmReset(): void {
+    if (this.busy || this.commandPending || requested(this.ctx.filesDir)) return;
+    this.getUIContext().showAlertDialog({
+      title: this.tr('恢复默认配置？', 'Restore the default configuration?'),
+      message: this.tr('线路、规则和场景会被清空，当前配置不会保留。', 'Lines, rules and scenarios are cleared. The current configuration is not kept.'),
+      primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
+      secondaryButton: { value: this.tr('恢复默认', 'Restore Defaults'), action: () => { this.resetConfiguration(); } }
+    });
+  }
+
+  // A missing sealed profile already means the built-in Direct profile, so reset is a delete.
+  private async resetConfiguration(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (this.busy || this.commandPending || requested(dir)) return;
+    this.busy = true;
+    try {
+      for (const name of fileIo.listFileSync(dir)) {
+        if (RESET_NAMES.includes(name) || RESET_PREFIXES.some((prefix: string) => name.startsWith(prefix))) {
+          fileIo.unlinkSync(dir + '/' + name);
+        }
+      }
+      if (fileIo.accessSync(dir + '/state')) fileIo.rmdirSync(dir + '/state');
+      this.sceneView = undefined;
+      this.nameAction = '';
+      await this.refreshChoices();
+      this.notice = this.tr('配置已恢复为初始状态。', 'The initial configuration has been restored.');
+    } catch (e) { this.notice = this.tr('重置失败，原配置可能仍保留，请重试。', 'Reset failed. Your previous configuration may still be available. Try again.'); }
+    finally { this.busy = false; }
   }
 
   private async exportProfile(): Promise<void> {
@@ -187,8 +323,8 @@ struct Index {
         }
         fileIo.fsyncSync(file.fd);
       } finally { fileIo.closeSync(file); }
-      this.notice = '已导出配置';
-    } catch (e) { this.notice = '导出失败，请检查文件位置'; }
+      this.notice = this.tr('已导出配置', 'Configuration exported');
+    } catch (e) { this.notice = this.tr('导出失败，请检查文件位置', 'Export failed. Check the file location.'); }
     finally { this.busy = false; }
   }
 
@@ -200,10 +336,10 @@ struct Index {
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: '切换到「' + this.sceneName(item) + '」？',
-      message: '新场景准备好后接手，正在进行的下载或通话可能会短暂中断。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '切换', action: () => {
+      title: this.tr('切换到「' + this.sceneName(item) + '」？', 'Switch to “' + this.sceneName(item) + '”?'),
+      message: this.tr('新场景准备好后接手，正在进行的下载或通话可能会短暂中断。', 'The new scenario takes over once it is ready. Downloads or calls in progress may be briefly interrupted.'),
+      primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
+      secondaryButton: { value: this.tr('切换', 'Switch'), action: () => {
         if (!this.commandPending && requested(this.ctx.filesDir) === token) this.selectScene(item.id);
       } }
     });
@@ -227,17 +363,19 @@ struct Index {
       const target = this.choices.find((choice: RoutingChoice) => choice.id === id);
       const targetName = target ? this.sceneName(target) : id;
       if (token) {
-        this.log('正在切换到「' + targetName + '」…');
+        this.log(this.tr('正在切换到「' + targetName + '」…', 'Switching to “' + targetName + '”…'));
         while (requested(dir) === token && fileIo.accessSync(path)) {
           await new Promise<void>((done) => { setTimeout(done, 250); });
         }
         this.notice = '';
       }
       await this.refreshChoices();
-      if (this.selected !== id) this.notice = '未能切换到「' + targetName + '」，已保留原场景';
+      if (this.selected !== id) this.notice = this.tr('未能切换到「' + targetName + '」，已保留原场景', 'Couldn’t switch to “' + targetName + '”. The previous scenario is kept.');
     } catch (e) {
       const reason = (e as Error).message;
-      this.notice = /^当前鸿蒙版本不支持活动线路类型 [a-z0-9_-]+$/.test(reason) ? reason : '场景暂不可用，请检查配置或连接状态';
+      const unsupported = /^当前鸿蒙版本不支持活动线路类型 ([a-z0-9_-]+)$/.exec(reason);
+      this.notice = unsupported ? this.tr(reason, 'This HarmonyOS version does not support the active line type ' + unsupported[1]) :
+        this.tr('场景暂不可用，请检查配置或连接状态', 'Scenario unavailable. Check the configuration or connection.');
     }
     finally { this.busy = false; }
   }
@@ -253,7 +391,7 @@ struct Index {
       this.password = line.vpn_password || '';
       this.notice = '';
       this.accountID = id;
-    } catch (e) { this.notice = '无法读取账号'; }
+    } catch (e) { this.notice = this.tr('无法读取账号', 'Unable to read the account'); }
     finally { this.busy = false; }
   }
 
@@ -268,8 +406,8 @@ struct Index {
       this.closeAccount();
       // The account is already saved; a failed reload only leaves the card stale.
       await this.refreshChoices().catch(() => {});
-      this.notice = '账号已保存，可以连接 VPN';
-    } catch (e) { this.notice = '账号保存失败'; }
+      this.notice = this.tr('账号已保存，可以连接 VPN', 'Account saved. You can connect now.');
+    } catch (e) { this.notice = this.tr('账号保存失败', 'Unable to save the account'); }
     finally { this.busy = false; }
   }
 
@@ -288,7 +426,7 @@ struct Index {
       this.nameAction = '';
       this.draftName = '';
       this.notice = '';
-    } catch (e) { this.notice = '无法读取场景配置'; }
+    } catch (e) { this.notice = this.tr('无法读取场景配置', 'Unable to read the scenario configuration'); }
     finally { this.busy = false; }
   }
 
@@ -311,14 +449,14 @@ struct Index {
       this.nameAction = '';
       this.draftName = '';
       await this.refreshChoices();
-      this.notice = '已保存';
-    } catch (e) { this.notice = action === 'delete' ? '无法删除当前场景或仍有自动选择条件的场景' : '未能保存场景，请检查名称和出口'; }
+      this.notice = this.tr('已保存', 'Saved');
+    } catch (e) { this.notice = action === 'delete' ? this.tr('无法删除当前场景或仍有自动选择条件的场景', 'Cannot delete the current scenario or one with auto-select conditions.') : this.tr('未能保存场景，请检查名称和出口', 'Could not save the scenario. Check the name and exit.'); }
     finally { this.busy = false; }
   }
 
   private nameFor(items: ResourceChoice[], id: string): string {
     const item = items.find((entry: ResourceChoice) => entry.id === id);
-    return (item?.name || id) + (item && !item.enabled ? '（已停用）' : '');
+    return (item?.name || id) + (item && !item.enabled ? this.tr('（已停用）', ' (disabled)') : '');
   }
 
   @Builder
@@ -337,6 +475,7 @@ struct Index {
     if (this.accountID) { if (!this.busy) this.closeAccount(); return true; }
     if (this.busy && this.sceneView) return true;
     if (this.sceneView) { this.sceneView = undefined; this.notice = ''; return true; }
+    if (this.dataUse) { this.dataUse = false; return true; }
     if (this.diagnostics) { this.diagnostics = false; return true; }
     if (this.settings) { this.settings = false; return true; }
     return false;
@@ -372,13 +511,13 @@ struct Index {
           throw e as Error;
         }
       }
-    } catch (e) { this.notice = active ? '无法断开 VPN，请重试' : '连接失败，请检查系统 VPN 授权'; }
+    } catch (e) { this.notice = active ? this.tr('无法断开 VPN，请重试', 'Unable to disconnect. Try again.') : this.tr('连接失败，请检查系统 VPN 授权', 'Connection failed. Check the system VPN permission.'); }
     finally { this.commandPending = false; }
   }
 
   private sceneName(item: ScenarioChoice): string {
     if (item.name) return item.name;
-    return item.id === 's' && !fileIo.accessSync(this.ctx.filesDir + '/profile.sealed') ? '直连' : item.id;
+    return item.id === 's' && !fileIo.accessSync(this.ctx.filesDir + '/profile.sealed') ? this.tr('直连', 'Direct') : item.id;
   }
 
   private sceneGlyph(item: RoutingChoice): string {
@@ -393,9 +532,10 @@ struct Index {
   private routingSummary(item: RoutingChoice): string {
     const line = this.lineLabels.find((entry: ScenarioChoice) => entry.id === item.default_line_id);
     const target = line?.name || item.default_subscription_id || '';
-    if (!target) return '还没有设置出口';
+    if (!target) return this.tr('还没有设置出口', 'No exit set yet');
     const count = item.bindings?.length || 0;
-    return count ? count.toString() + ' 条分流规则，其余走' + target : '全部流量走' + target;
+    return count ? this.tr(count.toString() + ' 条分流规则，其余走' + target,
+      count.toString() + ' routing rules, everything else via ' + target) : this.tr('全部流量走' + target, 'All traffic via ' + target);
   }
 
   private currentScene(): RoutingChoice | undefined {
@@ -417,23 +557,24 @@ struct Index {
 
   private statusTitle(): string {
     switch (this.phase) {
-      case '正在连接': return '正在连接…';
-      case '正在断开': return '正在断开…';
-      case '正在恢复': return '正在重连…';
-      case '未连接': return this.sceneNeedsSignIn() ? '还没登录' : '未连接';
-      default: return this.phase;
+      case '正在连接': return this.tr('正在连接…', 'Connecting…');
+      case '正在断开': return this.tr('正在断开…', 'Disconnecting…');
+      case '正在恢复': return this.tr('正在重连…', 'Reconnecting…');
+      case '已连接': return this.tr('已连接', 'Connected');
+      case '读取中': return this.tr('读取中', 'Loading…');
+      default: return this.sceneNeedsSignIn() ? this.tr('还没登录', 'Not Signed In') : this.tr('未连接', 'Not Connected');
     }
   }
 
   private statusHint(): string {
     switch (this.phase) {
-      case '正在连接': return '轻点拨盘取消';
-      case '已连接': case '正在恢复': return '轻点拨盘断开';
+      case '正在连接': return this.tr('轻点拨盘取消', 'Tap the dial to cancel');
+      case '已连接': case '正在恢复': return this.tr('轻点拨盘断开', 'Tap the dial to disconnect');
       case '未连接': {
-        if (this.sceneNeedsSignIn()) return '登录账号后就能连接';
+        if (this.sceneNeedsSignIn()) return this.tr('登录账号后就能连接', 'Sign in to connect');
         const item = this.currentScene();
-        if (item && !item.default_line_id && !item.default_subscription_id) return '当前场景还没设置好';
-        return '轻点拨盘连接';
+        if (item && !item.default_line_id && !item.default_subscription_id) return this.tr('当前场景还没设置好', "This scenario isn't ready yet");
+        return this.tr('轻点拨盘连接', 'Tap the dial to connect');
       }
       default: return '';
     }
@@ -456,7 +597,7 @@ struct Index {
         .borderRadius(this.dialSize / 2).backgroundColor($r('app.color.surface_muted'))
     }.width(this.dialSize).height(this.dialSize).borderRadius(this.dialSize / 2).backgroundColor($r('app.color.dial_face'))
       .border({ width: 2, color: this.phase === '已连接' ? $r('app.color.success') : $r('app.color.hairline') })
-      .accessibilityText(this.phase === '未连接' ? '连接' : this.phase === '正在连接' ? '取消连接' : '断开')
+      .accessibilityText(this.phase === '未连接' ? this.tr('连接', 'Connect') : this.phase === '正在连接' ? this.tr('取消连接', 'Cancel connecting') : this.tr('断开', 'Disconnect'))
       .enabled(!this.commandPending && this.phase !== '读取中' && (!this.busy || this.phase !== '未连接'))
       .onClick(() => { this.toggle(); })
   }
@@ -468,14 +609,14 @@ struct Index {
         .fontWeight(FontWeight.Bold).borderRadius(22)
         .fontColor($r('app.color.surface')).backgroundColor($r('app.color.accent'))
       Column({ space: 3 }) {
-        Text(item.name || 'VPN 账号').fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Text(item.user || '未登录').fontSize(14).fontColor($r('app.color.ink_secondary'))
+        Text(item.name || this.tr('VPN 账号', 'VPN Account')).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Text(item.user || this.tr('未登录', 'Not signed in')).fontSize(14).fontColor($r('app.color.ink_secondary'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Text('›').fontSize(20).fontColor($r('app.color.ink_secondary'))
     }.width('100%').padding(16).backgroundColor($r('app.color.surface')).borderRadius(22)
       .enabled(!this.busy && !this.commandPending).opacity(!this.busy && !this.commandPending ? 1 : 0.5)
-      .accessibilityGroup(true).accessibilityText((item.name || 'VPN 账号') + '，' + (item.user || '未登录'))
+      .accessibilityGroup(true).accessibilityText((item.name || this.tr('VPN 账号', 'VPN Account')) + '，' + (item.user || this.tr('未登录', 'Not signed in')))
       .onClick(() => { this.openAccount(item.id); })
   }
 
@@ -491,8 +632,9 @@ struct Index {
 
   // Phone sections follow iOS; the wide sidebar keeps the macOS group names.
   private groupTitle(group: string): string {
-    if (this.wide) return group;
-    return group === '通用' ? '连接' : group === '配置' ? '高级' : '帮助';
+    if (group === 'general') return this.wide ? this.tr('通用', 'General') : this.tr('连接', 'Connection');
+    if (group === 'config') return this.wide ? this.tr('配置', 'Configuration') : this.tr('高级', 'Advanced');
+    return this.wide ? this.tr('诊断', 'Diagnostics') : this.tr('帮助', 'Help');
   }
 
   @Builder
@@ -501,61 +643,120 @@ struct Index {
   }
 
   @Builder
+  toggleRow(title: string, on: boolean, change: (on: boolean) => void) {
+    Row() {
+      Text(title).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: on }).accessibilityText(title).onChange(change)
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+  }
+
+  @Builder
+  dangerRow(title: string, active: boolean, action: () => void) {
+    Row() {
+      Text(title).fontColor($r('app.color.danger')).layoutWeight(1)
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .enabled(active).opacity(active ? 1 : 0.5).accessibilityGroup(true).accessibilityText(title).onClick(action)
+  }
+
+  @Builder
+  speedRow() {
+    if (this.phase === '已连接') {
+      Row({ space: 14 }) {
+        Text('↓ ' + this.formatRate(this.rateDown)).fontSize(14).fontColor($r('app.color.ink_secondary'))
+        Text('↑ ' + this.formatRate(this.rateUp)).fontSize(14).fontColor($r('app.color.ink_secondary'))
+      }.padding({ left: 14, right: 14, top: 6, bottom: 6 }).borderRadius(16).backgroundColor($r('app.color.surface_muted'))
+        .accessibilityGroup(true)
+        .accessibilityText(this.tr('下载 ' + this.formatRate(this.rateDown) + '，上传 ' + this.formatRate(this.rateUp),
+          'Download ' + this.formatRate(this.rateDown) + ', upload ' + this.formatRate(this.rateUp)))
+    }
+  }
+
+  @Builder
   settingsContent() {
     Column({ space: 18 }) {
       if (!this.wide && this.accounts.length) {
         Column({ space: 8 }) {
-          Text('账号').fontWeight(FontWeight.Bold)
+          Text(this.tr('账号', 'Account')).fontWeight(FontWeight.Bold)
           ForEach(this.accounts, (item: AccountChoice) => {
             this.accountCard(item)
           }, (item: AccountChoice) => item.id + item.user)
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
-      if (!this.wide || this.settingsGroup === '通用') {
+      if (!this.wide || this.settingsGroup === 'general') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('通用')).fontWeight(FontWeight.Bold)
-          Row() {
-            Text('打开 XDial 后自动连接').layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.connectOnOpen }).accessibilityText('打开 XDial 后自动连接')
-              .onChange((on: boolean) => this.setConnectOnOpen(on))
-          }.width('100%').padding(16).backgroundColor($r('app.color.surface')).borderRadius(16)
-          this.footnote('打开 XDial 时连接一次；手动断开后，切到后台再回来不会重新连接。')
+          Text(this.groupTitle('general')).fontWeight(FontWeight.Bold)
+          Column() {
+            this.toggleRow(this.tr('打开 XDial 后自动连接', 'Connect when XDial opens'), this.connectOnOpen, (on: boolean) => this.setConnectOnOpen(on))
+            Divider()
+            this.toggleRow(this.tr('掉线后自动重连', 'Reconnect after a drop'), this.autoReconnect, (on: boolean) => this.setReconnect(AUTO_RECONNECT, on))
+            Divider()
+            this.toggleRow(this.tr('换网络后自动连回', 'Reconnect when the network changes'), this.networkReconnect, (on: boolean) => this.setReconnect(NETWORK_RECONNECT, on))
+          }.backgroundColor($r('app.color.surface')).borderRadius(16)
+          this.footnote(this.tr('打开 XDial 时连接一次；手动断开后，切到后台再回来不会重新连接。关闭自动重连后，VPN 进程意外退出或网络中断时不再自动恢复，连接会直接结束。', 'XDial connects once when it opens; after a manual disconnect, returning to it does not reconnect. With the reconnect switches off, an unexpected VPN exit or a network loss ends the connection instead of recovering it.'))
+        }.alignItems(HorizontalAlign.Start).width('100%')
+        Column({ space: 8 }) {
+          Text(this.tr('通知', 'Notifications')).fontWeight(FontWeight.Bold)
+          Column() {
+            this.toggleRow(this.tr('意外断线与重连时通知', 'Notify on unexpected disconnect and reconnect'), this.notifyDisconnect, (on: boolean) => { this.setNotify(NOTIFY_DISCONNECT, on); })
+            Divider()
+            this.toggleRow(this.tr('场景切换时通知', 'Notify on scenario change'), this.notifyScenario, (on: boolean) => { this.setNotify(NOTIFY_SCENARIO, on); })
+          }.backgroundColor($r('app.color.surface')).borderRadius(16)
+          if (this.notifyHint) { this.footnote(this.notifyHint) }
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
-      if (!this.wide || this.settingsGroup === '配置') {
+      if (!this.wide || this.settingsGroup === 'config') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('配置')).fontWeight(FontWeight.Bold)
+          Text(this.groupTitle('config')).fontWeight(FontWeight.Bold)
           Column() {
-            this.settingsRow('场景出口', !this.busy && !!this.selected, () => { this.showScene(this.selected); })
+            this.settingsRow(this.tr('场景出口', 'Scenario Exits'), !this.busy && !!this.selected, () => { this.showScene(this.selected); })
             Divider()
-            this.settingsRow('导出配置', !this.busy, () => { this.exportProfile(); })
+            this.settingsRow(this.tr('导出配置', 'Export Configuration'), !this.busy, () => { this.exportProfile(); })
             Divider()
-            this.settingsRow('导入配置', !this.busy && this.phase === '未连接', () => { this.importProfile(); })
+            this.settingsRow(this.tr('导入配置', 'Import Configuration'), !this.busy && this.phase === '未连接', () => { this.importProfile(); })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
-          this.footnote(this.phase === '未连接' ? '一般不用改。导出的文件不含账号和密码。' :
-            '一般不用改。导出的文件不含账号和密码。断开连接后才能导入。')
+          this.footnote(this.phase === '未连接' ? this.tr('一般不用改。导出的文件不含账号和密码。', 'You rarely need these. Exports never include accounts or passwords.') :
+            this.tr('一般不用改。导出的文件不含账号和密码。断开连接后才能导入。', 'You rarely need these. Exports never include accounts or passwords. Disconnect before importing.'))
         }.alignItems(HorizontalAlign.Start).width('100%')
         if (this.offlineRules.length) {
           Column({ space: 8 }) {
-            Text('离线规则').fontWeight(FontWeight.Bold)
+            Text(this.tr('离线规则', 'Offline Rules')).fontWeight(FontWeight.Bold)
             Column() {
               ForEach(this.offlineRules, (rule: OfflineRule, index: number) => {
                 if (index) { Divider() }
-                this.settingsRow(rule.name + ' · ' + (rule.state === 'valid' ? '已缓存' : (rule.state === 'stale' ? '更新缓存' : '导入文件')),
+                this.settingsRow(rule.name + ' · ' + (rule.state === 'valid' ? this.tr('已缓存', 'Cached') : (rule.state === 'stale' ? this.tr('更新缓存', 'Update cache') : this.tr('导入文件', 'Import file'))),
                   !this.busy && this.phase === '未连接', () => { this.importOfflineRule(rule); })
               }, (rule: OfflineRule) => rule.cache_key + rule.state)
             }.backgroundColor($r('app.color.surface')).borderRadius(16)
           }.alignItems(HorizontalAlign.Start).width('100%')
         }
-      }
-      if (!this.wide || this.settingsGroup === '诊断') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('诊断')).fontWeight(FontWeight.Bold)
           Column() {
-            this.settingsRow('诊断信息', true, () => { this.diagnostics = true; })
+            this.dangerRow(this.tr('恢复默认配置', 'Restore Default Configuration'), !this.busy && !this.commandPending && this.phase === '未连接', () => { this.confirmReset(); })
+          }.backgroundColor($r('app.color.surface')).borderRadius(16)
+          this.footnote(this.tr('恢复默认会清空线路、规则和场景，回到直连。连接期间不可用。', 'Restoring clears lines, rules and scenarios and returns to Direct. Unavailable while connected.'))
+        }.alignItems(HorizontalAlign.Start).width('100%')
+      }
+      if (!this.wide || this.settingsGroup === 'diag') {
+        Column({ space: 8 }) {
+          Text(this.groupTitle('diag')).fontWeight(FontWeight.Bold)
+          Column() {
+            this.settingsRow(this.tr('诊断信息', 'Diagnostics'), true, () => { this.diagnostics = true; })
+            Divider()
+            this.settingsRow(this.tr('数据使用说明', 'How XDial Uses Data'), true, () => { this.dataUse = true; })
             Divider()
             Row({ space: 8 }) {
-              Text('版本').fontColor($r('app.color.ink')).layoutWeight(1)
+              Text(this.tr('语言', 'Language')).fontColor($r('app.color.ink')).layoutWeight(1)
+              Text(this.lang === 'en' ? 'English' : '简体中文').fontColor($r('app.color.ink_secondary'))
+              Text('›').fontSize(20).fontColor($r('app.color.ink_secondary'))
+            }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .accessibilityGroup(true).accessibilityText(this.tr('语言', 'Language'))
+              .bindMenu([
+                { value: '简体中文', action: () => { this.setLanguage('zh'); } } as MenuElement,
+                { value: 'English', action: () => { this.setLanguage('en'); } } as MenuElement
+              ])
+            Divider()
+            Row({ space: 8 }) {
+              Text(this.tr('版本', 'Version')).fontColor($r('app.color.ink')).layoutWeight(1)
               Text(this.appVersion()).fontColor($r('app.color.ink_secondary'))
             }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
@@ -569,69 +770,85 @@ struct Index {
     if (!this.version) {
       try {
         this.version = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
-      } catch (e) { this.version = '未知'; }
+      } catch (e) { this.version = this.tr('未知', 'Unknown'); }
     }
     return this.version;
   }
 
   private diagnosticReport(): string {
-    return ['XDial · HarmonyOS ' + this.appVersion(), 'VPN 状态  ' + this.statusTitle(),
-      '当前场景  ' + (this.currentSceneName() || '未选择'), '可用场景  ' + this.choices.length.toString(),
-      '账号      ' + (this.accounts.length ? this.accounts.filter((a: AccountChoice) => !!a.user).length.toString() +
-        '/' + this.accounts.length.toString() + ' 已登录' : '无')].join('\n');
+    const signedIn = this.accounts.filter((a: AccountChoice) => !!a.user).length.toString();
+    return ['XDial · HarmonyOS ' + this.appVersion(),
+      this.tr('VPN 状态  ', 'VPN status      ') + this.statusTitle(),
+      this.tr('当前场景  ', 'Scenario        ') + (this.currentSceneName() || this.tr('未选择', 'None')),
+      this.tr('可用场景  ', 'Scenarios       ') + this.choices.length.toString(),
+      this.tr('账号      ', 'Accounts        ') + (this.accounts.length ?
+        this.tr(signedIn + '/' + this.accounts.length.toString() + ' 已登录',
+          signedIn + '/' + this.accounts.length.toString() + ' signed in') : this.tr('无', 'None'))].join('\n');
   }
 
   private async shareDiagnostics(): Promise<void> {
     try {
       const data = new systemShare.SharedData({ utd: 'general.plain-text', content: this.diagnosticReport(), title: 'XDial Diagnostics' });
       await new systemShare.ShareController(data).show(this.ctx, {});
-    } catch (e) { this.notice = '无法打开分享面板'; }
+    } catch (e) { this.notice = this.tr('无法打开分享面板', 'Unable to open the share sheet'); }
   }
 
   @Builder
   settingsDetail() {
     if (this.sceneView) {
       Column({ space: 12 }) {
-        Text('基本信息').fontWeight(FontWeight.Bold)
+        Text(this.tr('基本信息', 'Basics')).fontWeight(FontWeight.Bold)
         Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
           .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({ value: this.sceneName(item),
             action: () => { this.showScene(item.id); } } as MenuElement)))
         if (this.phase === '未连接') {
           if (this.nameAction) {
-            TextInput({ placeholder: '场景名称', text: this.draftName }).maxLength(80)
+            TextInput({ placeholder: this.tr('场景名称', 'Scenario name'), text: this.draftName }).maxLength(80)
               .onChange((name: string) => { this.draftName = name; })
             Row({ space: 8 }) {
-              Button('取消').enabled(!this.busy).onClick(() => { this.nameAction = ''; this.draftName = ''; })
-              Button(this.nameAction === 'create' ? '创建场景' : '保存名称').enabled(!this.busy && !!this.draftName.trim())
+              Button(this.tr('取消', 'Cancel')).enabled(!this.busy).onClick(() => { this.nameAction = ''; this.draftName = ''; })
+              Button(this.nameAction === 'create' ? this.tr('创建场景', 'Create Scenario') : this.tr('保存名称', 'Save Name')).enabled(!this.busy && !!this.draftName.trim())
                 .onClick(() => { this.editScene(this.nameAction, '', this.nameAction === 'create' ? 'direct' : '', this.draftName); })
             }
-            if (this.nameAction === 'create') { Text('新场景默认直连，可在创建后修改出口。').fontSize(14) }
+            if (this.nameAction === 'create') { Text(this.tr('新场景默认直连，可在创建后修改出口。', 'A new scenario goes Direct by default; change its exit after creating it.')).fontSize(14) }
           } else {
             Row({ space: 8 }) {
-              Button('新建场景').onClick(() => { this.draftName = ''; this.nameAction = 'create'; })
-              Button('修改名称').onClick(() => { this.draftName = this.sceneView?.scenario.name || ''; this.nameAction = 'rename'; })
+              Button(this.tr('新建场景', 'New Scenario')).onClick(() => { this.draftName = ''; this.nameAction = 'create'; })
+              Button(this.tr('修改名称', 'Rename')).onClick(() => { this.draftName = this.sceneView?.scenario.name || ''; this.nameAction = 'rename'; })
             }.enabled(!this.busy)
           }
         }
-        this.exitRow('默认出口', this.sceneView.scenario.line_id, '')
+        this.exitRow(this.tr('默认出口', 'Default Exit'), this.sceneView.scenario.line_id, '')
         Divider()
-        Text('规则集出口').fontWeight(FontWeight.Bold)
-        if (this.sceneView.scenario.source_order) { Text('匹配顺序沿用导入配置').fontSize(14) }
-        if (!this.sceneView.scenario.bindings.length) { Text('暂无规则绑定').fontColor($r('app.color.ink_secondary')) }
+        Text(this.tr('规则集出口', 'Rule Set Exits')).fontWeight(FontWeight.Bold)
+        if (this.sceneView.scenario.source_order) { Text(this.tr('匹配顺序沿用导入配置', 'Match order follows the imported configuration')).fontSize(14) }
+        if (!this.sceneView.scenario.bindings.length) { Text(this.tr('暂无规则绑定', 'No rule bindings')).fontColor($r('app.color.ink_secondary')) }
         ForEach(this.sceneView.scenario.bindings, (binding: SceneBinding) => {
           this.exitRow(this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
-            (binding.partial ? '（部分条件）' : ''), binding.line_id, binding.rule_id)
+            (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), binding.line_id, binding.rule_id)
         }, (binding: SceneBinding) => JSON.stringify(binding))
         if (this.phase === '未连接' && !this.nameAction) {
-          Button('删除此场景').enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
+          Button(this.tr('删除此场景', 'Delete This Scenario')).enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
             .onClick(() => {
-              this.getUIContext().showAlertDialog({ title: '删除此场景？', message: '保留该场景引用的线路和规则。',
-                primaryButton: { value: '取消', action: () => {} },
-                secondaryButton: { value: '删除', action: () => { this.editScene('delete'); } } });
+              this.getUIContext().showAlertDialog({ title: this.tr('删除此场景？', 'Delete this scenario?'), message: this.tr('保留该场景引用的线路和规则。', 'Lines and rules it refers to are kept.'),
+                primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
+                secondaryButton: { value: this.tr('删除', 'Delete'), action: () => { this.editScene('delete'); } } });
             })
         }
-        if (this.phase !== '未连接') { Text('断开连接后才能修改出口。').fontSize(14) }
+        if (this.phase !== '未连接') { Text(this.tr('断开连接后才能修改出口。', 'Disconnect to change exits.')).fontSize(14) }
         if (this.notice) { Text(this.notice) }
+      }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+    } else if (this.dataUse) {
+      Column({ space: 20 }) {
+        Text(dataUseIntro(this.lang === 'en')).fontColor($r('app.color.ink'))
+        ForEach(dataUseSections(this.lang === 'en'), (section: NoticeSection) => {
+          Column({ space: 8 }) {
+            Text(section.title).fontWeight(FontWeight.Bold)
+            ForEach(section.points, (point: string) => {
+              Text(point).fontSize(14).fontColor($r('app.color.ink_secondary'))
+            }, (point: string) => point)
+          }.alignItems(HorizontalAlign.Start).width('100%')
+        }, (section: NoticeSection) => section.title)
       }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
     } else if (this.diagnostics) {
       Column({ space: 16 }) {
@@ -647,40 +864,40 @@ struct Index {
         Row() {
           if (this.accountID || this.settings) {
             if (!this.accountID || !this.wide) {
-            Button(this.accountID ? '取消' : '返回').type(ButtonType.Normal).borderRadius(16)
+            Button(this.accountID ? this.tr('取消', 'Cancel') : this.tr('返回', 'Back')).type(ButtonType.Normal).borderRadius(16)
               .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
               .enabled(!this.busy).onClick(() => { this.onBackPress(); })
             }
-            Text(this.accountID ? '账号' : this.sceneView ? '场景出口' : this.diagnostics ? '诊断信息' : '设置')
+            Text(this.accountID ? this.tr('账号', 'Account') : this.sceneView ? this.tr('场景出口', 'Scenario Exits') : this.dataUse ? this.tr('数据使用说明', 'How XDial Uses Data') : this.diagnostics ? this.tr('诊断信息', 'Diagnostics') : this.tr('设置', 'Settings'))
               .fontSize(this.wide ? 22 : 18).fontWeight(FontWeight.Bold).layoutWeight(1)
               .textAlign(this.wide ? TextAlign.Start : TextAlign.Center)
             if (this.diagnostics && !this.accountID) {
-              Button('分享诊断').backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+              Button(this.tr('分享诊断', 'Share diagnostics')).backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
                 .onClick(() => { this.shareDiagnostics(); })
             } else if (!this.wide) { Blank().width(72) }
           } else {
             Text('XDial').fontSize(22).fontWeight(FontWeight.Bold).layoutWeight(1)
-            Button('⚙').type(ButtonType.Circle).width(44).height(44).accessibilityText('设置')
+            Button('⚙').type(ButtonType.Circle).width(44).height(44).accessibilityText(this.tr('设置', 'Settings'))
               .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
               .enabled(!this.busy).onClick(() => { this.settings = true; })
           }
         }.width('100%')
         if (this.accountID) {
           Column({ space: 14 }) {
-            Text(this.accounts.find((item: ScenarioChoice) => item.id === this.accountID)?.name || 'VPN 账号').fontSize(20).fontWeight(FontWeight.Bold)
-            if (this.phase !== '未连接') { Text('断开连接后才能修改账号。').fontSize(14) }
-            Text('用户名').fontWeight(FontWeight.Medium)
-            TextInput({ placeholder: '用户名', text: this.username }).enabled(this.phase === '未连接' && !this.busy).onChange((v: string) => { this.username = v; })
-            Text('密码').fontWeight(FontWeight.Medium)
-            TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).enabled(this.phase === '未连接' && !this.busy)
+            Text(this.accounts.find((item: ScenarioChoice) => item.id === this.accountID)?.name || this.tr('VPN 账号', 'VPN Account')).fontSize(20).fontWeight(FontWeight.Bold)
+            if (this.phase !== '未连接') { Text(this.tr('断开连接后才能修改账号。', 'Disconnect to change the account.')).fontSize(14) }
+            Text(this.tr('用户名', 'Username')).fontWeight(FontWeight.Medium)
+            TextInput({ placeholder: this.tr('用户名', 'Username'), text: this.username }).enabled(this.phase === '未连接' && !this.busy).onChange((v: string) => { this.username = v; })
+            Text(this.tr('密码', 'Password')).fontWeight(FontWeight.Medium)
+            TextInput({ placeholder: this.tr('密码', 'Password'), text: this.password }).type(InputType.Password).enabled(this.phase === '未连接' && !this.busy)
               .onChange((v: string) => { this.password = v; })
-            Text('账号和密码仅保存在此设备上。').fontSize(13).fontColor($r('app.color.ink_secondary'))
+            Text(this.tr('账号和密码仅保存在此设备上。', 'The username and password stay on this device only.')).fontSize(13).fontColor($r('app.color.ink_secondary'))
             Row({ space: 12 }) {
               if (this.wide) {
                 Blank()
-                Button('取消').enabled(!this.busy).onClick(() => { this.closeAccount(); })
+                Button(this.tr('取消', 'Cancel')).enabled(!this.busy).onClick(() => { this.closeAccount(); })
               }
-              Button('保存账号').width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
+              Button(this.tr('保存账号', 'Save Account')).width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
                 .onClick(() => { this.saveAccount(); })
             }.width('100%')
             if (this.notice) { Text(this.notice) }
@@ -689,11 +906,11 @@ struct Index {
           if (this.wide) {
             Row({ space: 20 }) {
               Column({ space: 8 }) {
-                ForEach(['通用', '配置', '诊断'], (group: string) => {
-                  Button(group).width('100%').borderRadius(8)
+                ForEach(['general', 'config', 'diag'], (group: string) => {
+                  Button(this.groupTitle(group)).width('100%').borderRadius(8)
                     .backgroundColor(this.settingsGroup === group ? $r('app.color.accent') : $r('app.color.surface'))
                     .fontColor(this.settingsGroup === group ? $r('app.color.surface') : $r('app.color.ink'))
-                    .enabled(!this.busy).onClick(() => { this.sceneView = undefined; this.diagnostics = false; this.notice = ''; this.settingsGroup = group; })
+                    .enabled(!this.busy).onClick(() => { this.sceneView = undefined; this.diagnostics = false; this.dataUse = false; this.notice = ''; this.settingsGroup = group; })
                 })
               }.width(180)
               Column() { this.settingsDetail() }.layoutWeight(1)
@@ -706,6 +923,7 @@ struct Index {
                 Text(this.statusTitle()).fontSize(24).fontWeight(FontWeight.Bold)
                 Text(this.currentSceneName()).fontSize(15)
                 Text(this.statusHint()).fontSize(13).fontColor($r('app.color.ink_secondary'))
+                this.speedRow()
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
               this.dial()
             }.width('100%')
@@ -716,14 +934,15 @@ struct Index {
                 Text(this.statusTitle()).fontSize(30).fontWeight(FontWeight.Bold)
                 // Keep the line reserved so the cards below do not jump between states.
                 Text(this.statusHint() || ' ').fontSize(15).fontColor($r('app.color.ink_secondary'))
-              }
+                this.speedRow()
+              }.alignItems(HorizontalAlign.Center)
             }.padding({ top: 26, bottom: 14 }).width('100%')
           }
           Column({ space: this.wide ? 6 : 10 }) {
             if (this.wide) {
-              Button(this.scenesExpanded ? '收起场景' : '展开场景 · 手动调整').onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
+              Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually')).onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
             } else {
-              Text('上网方式').fontSize(15).fontWeight(FontWeight.Bold)
+              Text(this.tr('上网方式', 'Routing')).fontSize(15).fontWeight(FontWeight.Bold)
             }
             if (!this.wide || this.scenesExpanded) {
               ForEach(this.choices, (item: RoutingChoice) => {
@@ -745,7 +964,7 @@ struct Index {
           }.width('100%').alignItems(HorizontalAlign.Start)
           if (this.accounts.length) {
             Column({ space: 10 }) {
-              Text('账号').fontSize(15).fontWeight(FontWeight.Bold)
+              Text(this.tr('账号', 'Account')).fontSize(15).fontWeight(FontWeight.Bold)
               ForEach(this.accounts, (item: AccountChoice) => {
                 this.accountCard(item)
               }, (item: AccountChoice) => item.id + item.user)
