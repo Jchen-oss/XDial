@@ -261,6 +261,10 @@ std::string RunCore(const std::string &op, const std::string &a, const std::stri
     if (op == "stop" && g_core.stop) { return TakeString(g_core.stop()); }
     if (op == "interfaces" && g_core.interfaces) { return TakeString(g_core.interfaces()); }
     if (op == "diag" && g_core.diag) { return TakeString(g_core.diag()); }
+    if (op == "traffic") {
+        auto fn = reinterpret_cast<Fn0>(dlsym(g_core.handle, "xd_traffic"));
+        return fn ? TakeString(fn()) : "";
+    }
     return "{\"ok\":false,\"message\":\"unknown op " + JsonEscape(op) + "\"}";
 }
 

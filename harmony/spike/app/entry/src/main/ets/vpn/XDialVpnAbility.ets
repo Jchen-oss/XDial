@@ -5,13 +5,28 @@ import { Want } from '@kit.AbilityKit';
 import { appendStatus, call, prepareCore, collectNetwork, interfacesJson, parseResult } from '../common/CoreBridge';
 
 import { fileIo } from '@kit.CoreFileKit';
-import { readProfile, profileAction, ProfileView } from '../common/ProfileStore';
-import { acknowledge, endRequest, publishScenario, requested } from '../common/VpnRecovery';
+import { atomicWrite, readProfile, profileAction, ProfileView, RoutingChoice } from '../common/ProfileStore';
+import { acknowledge, endRequest, publishScenario, requested, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
+import { noticeDisconnect, noticeReconnected, noticeScenario } from '../common/Notices';
+import { NETWORK_RECONNECT, readFlag } from '../common/Prefs';
 
 const TUN_ADDRESS: string = '198.18.0.1';
 const TUN_PREFIX: number = 15;
 const TUN_DNS: string = '198.18.0.2';
 const TUN_MTU: number = 1500;
+
+class TrafficTotals { upload_bytes: number = 0; download_bytes: number = 0; }
+
+// The scenario's display name for notices; falls back to its id.
+function scenarioLabel(profile: string): string {
+  try {
+    const view = JSON.parse(profile) as ProfileView;
+    const item = view.scenarios.find((s: RoutingChoice) => s.id === view.active_scenario_id);
+    return item?.name || view.active_scenario_id;
+  } catch (e) {
+    return '';
+  }
+}
 
 export default class XDialVpnAbility extends VpnExtensionAbility {
   private vpn: vpnExtension.VpnConnection | undefined = undefined;
@@ -23,6 +38,32 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private tunFd: number = -1;
   private underlayLost: boolean = false;
   private selectionCommitted: boolean = false;
+  private switchedScenario: string = '';
+
+  // The UI runs in another process and cannot reach this core, so publish totals.
+  private async publishTraffic(dir: string): Promise<void> {
+    try {
+      const raw = await call('traffic');
+      if (!raw || this.closed || requested(dir) !== this.token) return;
+      const totals = JSON.parse(raw) as TrafficTotals;
+      if (typeof totals.upload_bytes !== 'number' || typeof totals.download_bytes !== 'number') return;
+      const sample: TrafficSample = { up: totals.upload_bytes, down: totals.download_bytes, at: Date.now() };
+      atomicWrite(trafficPath(dir, this.token), JSON.stringify(sample));
+    } catch (e) {
+      // Speed display is best effort; the session must not depend on it.
+    }
+  }
+
+  // Ends this session from inside the extension, e.g. when reconnect is turned off.
+  private async endSession(reason: string): Promise<void> {
+    const dir = this.context.filesDir;
+    this.log(reason);
+    this.closed = true;
+    endRequest(dir, this.token);
+    await noticeDisconnect(dir, false);
+    vpnExtension.stopVpnExtensionAbility(vpnWant(this.context.applicationInfo.name, this.token))
+      .catch((e: Error) => this.log('stop failed: ' + e.message));
+  }
 
   private watchSession(profile: string, last: string): void {
     if (this.closed) return;
@@ -31,6 +72,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
         const facts = collectNetwork();
         const key = JSON.stringify([facts.ifname, facts.dns.join(',')]);
         const dir = this.context.filesDir;
+        await this.publishTraffic(dir);
         const candidate = 'candidate-' + this.token;
         const switching = fileIo.accessSync(dir + '/' + candidate);
         if (this.selectionCommitted) {
@@ -40,9 +82,14 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
         if (this.closed || requested(dir) !== this.token) return;
         if (!facts.ifname || !facts.dns.length || facts.dns.includes(TUN_DNS)) {
           if (!this.underlayLost) {
+            if (!readFlag(dir, NETWORK_RECONNECT, true)) {
+              await this.endSession('underlay unavailable, network reconnect off');
+              return;
+            }
             this.underlayLost = true;
             this.log('underlay unavailable');
             await call('stop');
+            await noticeDisconnect(dir, true);
           }
           return;
         }
@@ -55,6 +102,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
             this.underlayLost = false;
             last = key;
             this.log('session restored after underlay loss');
+            await noticeReconnected(dir, scenarioLabel(profile));
           } finally {
             if (this.underlayLost) await call('stop');
           }
@@ -79,6 +127,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           profile = next;
           last = key;
           if (switching && !this.closed && requested(dir) === this.token) {
+            this.switchedScenario = scenarioLabel(next);
             this.selectionCommitted = true;
             this.persistSelection(dir, candidate);
           }
@@ -103,6 +152,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     }
     this.selectionCommitted = false;
     this.log('场景切换成功');
+    noticeScenario(dir, this.switchedScenario);
   }
 
   private log(line: string): void {
@@ -178,6 +228,8 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     publishScenario(this.context.filesDir, this.token, (JSON.parse(profile) as ProfileView).active_scenario_id);
     acknowledge(this.context.filesDir, this.token);
     this.log('VPN session started');
+    // Follows a restart after process loss; a fresh connect has nothing pending.
+    await noticeReconnected(this.context.filesDir, scenarioLabel(profile));
     this.watchSession(profile, JSON.stringify([initial.ifname, initial.dns.join(',')]));
     for (const delay of [3000, 10000, 30000, 60000]) {
       this.timers.push(setTimeout(() => {

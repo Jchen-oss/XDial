@@ -43,6 +43,10 @@
     {
       "name": "surface_muted",
       "value": "#F3F5F6"
+    },
+    {
+      "name": "danger",
+      "value": "#C0392B"
     }
   ]
 }

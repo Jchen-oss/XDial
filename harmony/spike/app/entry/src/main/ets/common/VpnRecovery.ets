@@ -4,6 +4,8 @@ import { vpnExtension } from '@kit.NetworkKit';
 import { process, util } from '@kit.ArkTS';
 import { atomicWrite } from './ProfileStore';
 import { appendStatus, call, collectNetwork } from './CoreBridge';
+import { clearPendingReconnect, noticeDisconnect } from './Notices';
+import { AUTO_RECONNECT, readFlag } from './Prefs';
 
 function intentPath(dir: string): string { return dir + '/vpn-request'; }
 function ownerPath(dir: string, token: string): string { return dir + '/vpn-owner-' + token; }
@@ -24,6 +26,8 @@ export async function stopRequest(dir: string, bundle: string, token: string): P
   try {
     await vpnExtension.stopVpnExtensionAbility(vpnWant(bundle, token));
     endRequest(dir, token);
+    // A manual disconnect cancels a pending "reconnected" notice, as on iOS.
+    clearPendingReconnect(dir);
   } finally { stoppingToken = ''; }
 }
 
@@ -36,6 +40,7 @@ export function publishScenario(dir: string, token: string, scenario: string): v
 
 export function beginRequest(dir: string): string {
   const token = util.generateRandomUUID();
+  clearPendingReconnect(dir);
   write(intentPath(dir), token);
   return token;
 }
@@ -49,7 +54,13 @@ export function endRequest(dir: string, token: string): void {
   if (fileIo.accessSync(candidate)) fileIo.unlinkSync(candidate);
   const owner = ownerPath(dir, token);
   if (fileIo.accessSync(owner)) fileIo.unlinkSync(owner);
+  const traffic = trafficPath(dir, token);
+  if (fileIo.accessSync(traffic)) fileIo.unlinkSync(traffic);
 }
+
+// Cumulative byte counters the extension publishes once a second for the UI.
+export function trafficPath(dir: string, token: string): string { return dir + '/vpn-traffic-' + token; }
+export class TrafficSample { up: number = 0; down: number = 0; at: number = 0; }
 
 export function acknowledge(dir: string, token: string): void {
   if (requested(dir) === token) write(ownerPath(dir, token), process.pid.toString());
@@ -76,12 +87,23 @@ export function watchRecovery(dir: string, bundle: string): () => void {
     let delay = 1000;
     try {
       const token = requested(dir);
-      if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token))) {
+      if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token)) &&
+        !readFlag(dir, AUTO_RECONNECT, true)) {
+        // Auto reconnect is off: once the extension is gone, end the request so the
+        // UI shows the real state instead of waiting for a restart that never comes.
+        const pid = Number(fileIo.readTextSync(ownerPath(dir, token)));
+        if (await call('session_alive', '', '', '', pid) !== 'yes' && stoppingToken !== token && requested(dir) === token) {
+          appendStatus(dir, '[host] VPN exited, auto reconnect off; pid=' + pid.toString());
+          endRequest(dir, token);
+          await noticeDisconnect(dir, false);
+        }
+      } else if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token))) {
         const facts = collectNetwork();
         const network = facts.ifname && facts.dns.length ? JSON.stringify([facts.ifname, facts.dns]) : '';
         const deadPid = await call('recovery_attempt', ownerPath(dir, token), network);
         if (/^[0-9]+$/.test(deadPid) && !closed && stoppingToken !== token && requested(dir) === token) {
           appendStatus(dir, '[host] restarting VPN after exit of pid=' + deadPid);
+          await noticeDisconnect(dir, true);
           await vpnExtension.startVpnExtensionAbility(vpnWant(bundle, token));
           delay = 5000;
         }

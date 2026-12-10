@@ -283,4 +283,16 @@ func xd_diagnostics() *C.char {
 	return cstr(string(b))
 }
 
+// xd_traffic returns the running core's cumulative byte counters, or "" when no
+// core exists in this process. Only totals cross the bridge, never destinations.
+//
+//export xd_traffic
+func xd_traffic() *C.char {
+	c, err := current()
+	if err != nil {
+		return cstr("")
+	}
+	return cstr(c.TrafficTotals())
+}
+
 func main() {}
