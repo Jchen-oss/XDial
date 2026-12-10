@@ -1,3 +1,4 @@
+import { AutoPick, NetworkWatcher, SwitchGuard, lookupCountry, readSsid } from '../common/AutoScene';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { vpnExtension } from '@kit.NetworkKit';
@@ -8,7 +9,7 @@ import { atomicWrite, ProfileView, RoutingChoice, RuleBinding, ScenarioChoice, V
 import { clearStatus } from '../common/CoreBridge';
 import { dataUseIntro, dataUseSections, NoticeSection } from '../common/DataUse';
 import { clearPendingReconnect } from '../common/Notices';
-import { AUTO_RECONNECT, CONNECT_ON_OPEN, NETWORK_RECONNECT, NOTIFY_DISCONNECT, NOTIFY_SCENARIO, readFlag, readLanguage, writeFlag, writeLanguage } from '../common/Prefs';
+import { AUTO_RECONNECT, CONNECT_ON_OPEN, NETWORK_RECONNECT, NOTIFY_DISCONNECT, NOTIFY_SCENARIO, readFlag, readLanguage, writeFlag, writeLanguage, AUTO_SCENE } from '../common/Prefs';
 
 import { beginRequest, endRequest, requested, sessionState, stopRequest, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
 
@@ -25,6 +26,8 @@ class RowArgs { title: string = ''; active: boolean = true; action: () => void =
 class ToggleArgs { title: string = ''; on: boolean = false; change: (on: boolean) => void = () => {}; }
 class NoteArgs { text: string = ''; }
 class ExitArgs { title: string = ''; line: string = ''; rule: string = ''; }
+class SceneConditions { ssids: string[] = []; countries: string[] = []; }
+
 class OfflineRule extends ScenarioChoice { cache_key: string = ''; state: string = ''; }
 class SceneBinding { rule_id: string = ''; line_id: string = ''; partial: number = 0; }
 class SceneDetail extends ScenarioChoice { line_id: string = ''; bindings: SceneBinding[] = []; source_order: boolean = false; }
@@ -64,6 +67,14 @@ struct Index {
   @State notifyScenario: boolean = false;
   @State notifyHint: string = '';
   @State dataUse: boolean = false;
+  @State autoScene: boolean = true;
+  @State autoNote: string = '';
+  @State draftSsids: string = '';
+  @State draftCountries: string = '';
+  private watcher: NetworkWatcher = new NetworkWatcher();
+  private guard: SwitchGuard = new SwitchGuard();
+  private surveying: boolean = false;
+  private surveyGeneration: number = 0;
   // Bytes per second; negative until two samples exist.
   @State rateUp: number = -1;
   @State rateDown: number = -1;
@@ -93,8 +104,68 @@ struct Index {
         this.toggle();
       }
     }
-    this.refreshChoices().catch(() => { this.notice = this.tr('无法读取已保存的配置', 'Unable to read the saved configuration'); });
+    this.refreshChoices().then(() => { this.autoSurvey(); })
+      .catch(() => { this.notice = this.tr('无法读取已保存的配置', 'Unable to read the saved configuration'); });
     this.observe(++this.generation);
+    this.watcher.start(() => { this.autoSurvey(); });
+  }
+
+  private setAutoScene(on: boolean): void {
+    this.autoScene = on;
+    writeFlag(this.ctx.filesDir, AUTO_SCENE, on);
+    this.autoNote = '';
+    if (on) this.autoSurvey();
+  }
+
+  // Pick the scenario for the network we are on: Wi-Fi name first, then the
+  // exit country (only while disconnected, see lookupCountry). The decision is
+  // the shared Go policy; applying it reuses the manual switch path.
+  private async autoSurvey(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (!this.autoScene || this.surveying || this.busy || this.commandPending || this.dataUse) return;
+    const token = requested(dir);
+    if (token && !fileIo.accessSync(dir + '/vpn-owner-' + token)) return;
+    this.surveying = true;
+    const generation = ++this.surveyGeneration;
+    try {
+      const raw = await readProfile(dir);
+      const wifi = readSsid();
+      const seen: Record<string, string> = { 'ssid': wifi.ssid, 'country': '' };
+      let pick = JSON.parse(await profileAction('auto_pick', raw, JSON.stringify(seen))) as AutoPick;
+      let country = '';
+      if (!pick.scenario_id && pick.needs_country && !token) {
+        country = (await lookupCountry()).code;
+        if (generation !== this.surveyGeneration) return;
+        if (country) {
+          seen['country'] = country;
+          pick = JSON.parse(await profileAction('auto_pick', raw, JSON.stringify(seen))) as AutoPick;
+        }
+      }
+      if (generation !== this.surveyGeneration || !this.autoScene) return;
+      if (!pick.scenario_id) {
+        this.autoNote = wifi.denied ? this.tr('没有读取 Wi-Fi 名称的权限，无法按 Wi-Fi 自动选择。', 'XDial may not read the Wi-Fi name, so it cannot pick by Wi-Fi.') : '';
+        return;
+      }
+      const why = pick.reason === 'wifi' ? this.tr('Wi-Fi「' + wifi.ssid + '」', 'Wi-Fi “' + wifi.ssid + '”') :
+        this.tr('网络出口地区（' + country + '）', 'exit region ' + country);
+      if (pick.scenario_id === this.selected) {
+        this.autoNote = this.tr('已按' + why + '选用当前场景', 'Using this scenario for ' + why);
+        return;
+      }
+      if (!this.guard.allows(pick.scenario_id, !!token, Date.now())) {
+        this.autoNote = this.tr('按' + why + '本应换场景，但刚从它换走，先不自动换回，可手动选择。',
+          'Based on ' + why + ' another scenario fits, but we just left it, so it is not switched back automatically. Choose it manually if you want.');
+        return;
+      }
+      const from = this.selected;
+      await this.selectScene(pick.scenario_id, true);
+      if (this.selected === pick.scenario_id) {
+        if (token) this.guard.note(from, Date.now());
+        this.autoNote = this.tr('已按' + why + '自动切换', 'Switched automatically for ' + why);
+      }
+    } catch (e) {
+      // Nothing to decide (no profile yet, bad observation): leave the scenario alone.
+    } finally { this.surveying = false; }
   }
 
   private loadPreferences(): void {
@@ -105,6 +176,7 @@ struct Index {
     this.networkReconnect = readFlag(dir, NETWORK_RECONNECT, true);
     this.notifyDisconnect = readFlag(dir, NOTIFY_DISCONNECT, false);
     this.notifyScenario = readFlag(dir, NOTIFY_SCENARIO, false);
+    this.autoScene = readFlag(dir, AUTO_SCENE, true);
   }
 
   // User-visible text: Chinese or English by the in-app language setting.
@@ -113,6 +185,8 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.watcher.stop();
+    this.surveyGeneration++;
     this.generation++;
     clearTimeout(this.timer);
   }
@@ -351,7 +425,7 @@ struct Index {
     });
   }
 
-  private async selectScene(id: string): Promise<void> {
+  private async selectScene(id: string, automatic: boolean = false): Promise<void> {
     if (this.busy || this.selected === id) return;
     this.busy = true;
     const dir = this.ctx.filesDir;
@@ -376,6 +450,11 @@ struct Index {
         this.notice = '';
       }
       await this.refreshChoices();
+      if (!automatic && this.selected === id && this.autoScene) {
+        this.autoScene = false;
+        writeFlag(dir, AUTO_SCENE, false);
+        this.autoNote = '';
+      }
       if (this.selected !== id) this.notice = this.tr('未能切换到「' + targetName + '」，已保留原场景', 'Couldn’t switch to “' + targetName + '”. The previous scenario is kept.');
     } catch (e) {
       const reason = (e as Error).message;
@@ -429,11 +508,36 @@ struct Index {
     try {
       const raw = await readProfile(this.ctx.filesDir);
       this.sceneView = JSON.parse(await profileAction('scene_view', raw, id)) as SceneView;
+      await this.loadConditions(raw, id);
       this.nameAction = '';
       this.draftName = '';
       this.notice = '';
     } catch (e) { this.notice = this.tr('无法读取场景配置', 'Unable to read the scenario configuration'); }
     finally { this.busy = false; }
+  }
+
+  private async loadConditions(raw: string, id: string): Promise<void> {
+    const found = JSON.parse(await profileAction('scene_conditions', raw, id)) as SceneConditions;
+    this.draftSsids = found.ssids.join('\n');
+    this.draftCountries = found.countries.join(' ');
+  }
+
+  private async saveConditions(): Promise<void> {
+    const dir = this.ctx.filesDir;
+    if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
+    const id = this.sceneView.scenario.id;
+    this.busy = true;
+    try {
+      const raw = await readProfile(dir);
+      const next = await profileAction('scene_conditions_edit', raw, JSON.stringify({ id: id, ssids: this.draftSsids, countries: this.draftCountries }));
+      if (requested(dir)) throw new Error('session started');
+      await saveProfile(dir + '/profile.sealed', next);
+      await this.loadConditions(next, id);
+      await this.refreshChoices();
+      this.notice = this.tr('已保存', 'Saved');
+    } catch (e) {
+      this.notice = this.tr('无法保存：名称或地区代码无效，或已被其他场景使用', 'Could not save: a name or region code is invalid, or already used by another scenario');
+    } finally { this.busy = false; }
   }
 
   private async editScene(action: string, rule: string = '', line: string = '', name: string = ''): Promise<void> {
@@ -452,6 +556,7 @@ struct Index {
       if (requested(dir)) throw new Error('session started');
       await saveProfile(dir + '/profile.sealed', next);
       this.sceneView = updated;
+      await this.loadConditions(next, updated.scenario.id);
       this.nameAction = '';
       this.draftName = '';
       await this.refreshChoices();
@@ -833,6 +938,26 @@ struct Index {
           this.exitRow({ title: this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
             (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), line: binding.line_id, rule: binding.rule_id })
         }, (binding: SceneBinding) => JSON.stringify(binding))
+        Divider()
+        Text(this.tr('自动选择条件', 'Automatic Selection')).fontWeight(FontWeight.Bold)
+        Text(this.tr('连上下面的 Wi-Fi，或网络出口在下面的地区时，自动使用这个场景。Wi-Fi 优先；地区用两位代码，如 CN、JP，* 表示其他地区。',
+          'Use this scenario on the Wi-Fi networks below, or when the network exits from the regions below. Wi-Fi wins; regions are two-letter codes such as CN or JP, and * means everywhere else.'))
+          .fontSize(14).fontColor($r('app.color.ink_secondary'))
+        TextArea({ placeholder: this.tr('Wi-Fi 名称，每行一个', 'Wi-Fi names, one per line'), text: this.draftSsids }).height(96)
+          .enabled(this.phase === '未连接' && !this.busy).onChange((value: string) => { this.draftSsids = value; })
+        TextInput({ placeholder: this.tr('地区代码，空格或逗号分隔', 'Region codes, separated by spaces or commas'), text: this.draftCountries })
+          .enabled(this.phase === '未连接' && !this.busy).onChange((value: string) => { this.draftCountries = value; })
+        Row({ space: 8 }) {
+          Button(this.tr('加入当前 Wi-Fi', 'Add Current Wi-Fi')).enabled(this.phase === '未连接' && !this.busy)
+            .onClick(() => {
+              const now = readSsid().ssid;
+              if (!now) { this.notice = this.tr('当前没有连接 Wi-Fi，或无法读取名称', 'Not on Wi-Fi, or the name cannot be read'); return; }
+              if (!this.draftSsids.split('\n').map((line: string) => line.trim()).includes(now)) {
+                this.draftSsids = this.draftSsids.trim() ? this.draftSsids.trim() + '\n' + now : now;
+              }
+            })
+          Button(this.tr('保存条件', 'Save Conditions')).enabled(this.phase === '未连接' && !this.busy).onClick(() => { this.saveConditions(); })
+        }
         if (this.phase === '未连接' && !this.nameAction) {
           Button(this.tr('删除此场景', 'Delete This Scenario')).enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
             .onClick(() => {
@@ -945,10 +1070,19 @@ struct Index {
             }.padding({ top: 26, bottom: 14 }).width('100%')
           }
           Column({ space: this.wide ? 6 : 10 }) {
+            if (this.choices.length > 1) {
+              Row({ space: 8 }) {
+                Text(this.tr('上网方式', 'Routing')).fontSize(15).fontWeight(FontWeight.Bold).layoutWeight(1)
+                Text(this.tr('自动', 'Auto')).fontSize(14).fontColor($r('app.color.ink_secondary'))
+                Toggle({ type: ToggleType.Switch, isOn: this.autoScene }).accessibilityText(this.tr('按当前网络自动选择场景', 'Choose the scenario automatically for this network'))
+                  .onChange((on: boolean) => { this.setAutoScene(on); })
+              }.width('100%')
+              if (this.autoScene && this.autoNote) {
+                Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary')).width('100%')
+              }
+            }
             if (this.wide) {
               Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually')).onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
-            } else {
-              Text(this.tr('上网方式', 'Routing')).fontSize(15).fontWeight(FontWeight.Bold)
             }
             if (!this.wide || this.scenesExpanded) {
               ForEach(this.choices, (item: RoutingChoice) => {
