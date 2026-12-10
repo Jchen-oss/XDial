@@ -12,6 +12,7 @@ export const AUTO_RECONNECT: string = 'pref-auto-reconnect';
 export const NETWORK_RECONNECT: string = 'pref-network-reconnect';
 export const NOTIFY_DISCONNECT: string = 'pref-notify-disconnect';
 export const NOTIFY_SCENARIO: string = 'pref-notify-scenario';
+export const AUTO_SCENE: string = 'pref-auto-scene';
 const LANGUAGE: string = 'pref-language';
 
 export function readFlag(dir: string, name: string, fallback: boolean): boolean {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/kafeifei/xdial/core/config"
 	"github.com/kafeifei/xdial/core/libbox"
+	"github.com/kafeifei/xdial/core/mobile"
 )
 
 //export xd_profile
@@ -56,6 +57,16 @@ func xd_profile(operation, data, argument *C.char) *C.char {
 		return result(libbox.ScenarioEditor(raw, arg))
 	case "scene_edit":
 		return result(libbox.EditScenario(raw, arg))
+	case "scene_conditions":
+		return result(libbox.ScenarioConditions(raw, arg))
+	case "scene_conditions_edit":
+		var edit struct{ ID, SSIDs, Countries string }
+		if err := json.Unmarshal([]byte(arg), &edit); err != nil {
+			return result("", fmt.Errorf("invalid conditions"))
+		}
+		return result(libbox.UpdateScenarioConditions(raw, edit.ID, edit.SSIDs, edit.Countries))
+	case "auto_pick":
+		return result(mobile.AutoPickScenario(raw, arg))
 	case "export":
 		return result(mobileExport(raw))
 	case "import":
