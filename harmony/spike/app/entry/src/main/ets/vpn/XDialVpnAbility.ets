@@ -219,6 +219,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     const fd = await vpn.create(vpnConfig);
     this.tunFd = fd;
+    if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     this.log(`vpn.create fd=${fd}`);
     await call('route_probe', '', '', '', fd);
     const dns = JSON.stringify(collectNetwork().dns);

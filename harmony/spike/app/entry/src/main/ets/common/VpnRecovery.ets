@@ -21,10 +21,14 @@ function write(path: string, value: string): void {
 
 // Shared by the page and recovery watcher in the host process.
 let stoppingToken = '';
+const START_TIMEOUT_MS = 45000;
 export async function stopRequest(dir: string, bundle: string, token: string): Promise<void> {
   stoppingToken = token;
   try {
-    await vpnExtension.stopVpnExtensionAbility(vpnWant(bundle, token));
+    // A request awaiting system authorization may never get a response.
+    if (fileIo.accessSync(ownerPath(dir, token))) {
+      await vpnExtension.stopVpnExtensionAbility(vpnWant(bundle, token));
+    }
     endRequest(dir, token);
     // A manual disconnect cancels a pending "reconnected" notice, as on iOS.
     clearPendingReconnect(dir);
@@ -70,7 +74,16 @@ export function acknowledge(dir: string, token: string): void {
 export async function sessionState(dir: string, token: string): Promise<string> {
   if (!token) return '未连接';
   let pid = 0;
-  try { pid = Number(fileIo.readTextSync(ownerPath(dir, token))); } catch (e) { return '正在连接'; }
+  try {
+    pid = Number(fileIo.readTextSync(ownerPath(dir, token)));
+  } catch (e) {
+    if (requested(dir) === token && Date.now() - fileIo.statSync(intentPath(dir)).mtime * 1000 > START_TIMEOUT_MS) {
+      endRequest(dir, token);
+      appendStatus(dir, '[host] VPN startup timed out before acknowledgement');
+      return '未连接';
+    }
+    return '正在连接';
+  }
   return await call('session_alive', '', '', '', pid) === 'yes' ? '已连接' : '正在恢复';
 }
 

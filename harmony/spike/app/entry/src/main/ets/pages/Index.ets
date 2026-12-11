@@ -196,7 +196,8 @@ struct Index {
     const token = requested(dir);
     try {
       const phase = await sessionState(dir, token);
-      if (generation !== this.generation || requested(dir) !== token || this.commandPending) return;
+      const current = requested(dir);
+      if (generation !== this.generation || this.commandPending || (current !== token && (current || phase !== '未连接'))) return;
       if (phase === '未连接' && this.phase === '正在连接') this.notice = this.tr('连接未建立，请检查配置和 VPN 授权', 'The connection was not established. Check your configuration and VPN permission.');
       this.phase = phase;
       if (phase === '已连接') this.sampleTraffic(dir, token); else this.resetRate();
@@ -527,6 +528,7 @@ struct Index {
     if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
     const id = this.sceneView.scenario.id;
     this.busy = true;
+    let saved = false;
     try {
       const raw = await readProfile(dir);
       const next = await profileAction('scene_conditions_edit', raw, JSON.stringify({ id: id, ssids: this.draftSsids, countries: this.draftCountries }));
@@ -535,9 +537,11 @@ struct Index {
       await this.loadConditions(next, id);
       await this.refreshChoices();
       this.notice = this.tr('已保存', 'Saved');
+      saved = true;
     } catch (e) {
       this.notice = this.tr('无法保存：名称或地区代码无效，或已被其他场景使用', 'Could not save: a name or region code is invalid, or already used by another scenario');
     } finally { this.busy = false; }
+    if (saved) this.autoSurvey();
   }
 
   private async editScene(action: string, rule: string = '', line: string = '', name: string = ''): Promise<void> {
@@ -616,7 +620,12 @@ struct Index {
         this.phase = '正在连接';
         try {
           clearStatus(dir);
-          await vpnExtension.startVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token));
+          vpnExtension.startVpnExtensionAbility(vpnWant(this.ctx.applicationInfo.name, token)).catch(() => {
+            if (requested(dir) !== token) return;
+            endRequest(dir, token);
+            this.phase = '未连接';
+            this.notice = this.tr('连接失败，请检查系统 VPN 授权', 'Connection failed. Check the system VPN permission.');
+          });
         } catch (e) {
           endRequest(dir, token);
           throw e as Error;
