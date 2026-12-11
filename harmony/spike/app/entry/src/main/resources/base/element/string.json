@@ -2,5 +2,7 @@
   { "name": "module_desc", "value": "XDial" },
   { "name": "ability_desc", "value": "XDial" },
   { "name": "ability_label", "value": "XDial" },
-  { "name": "vpn_desc", "value": "XDial VPN" }
+  { "name": "vpn_desc", "value": "XDial VPN" },
+  { "name": "location_scene_reason", "value": "Save and match a place for a VPN scenario on this device." },
+  { "name": "location_scene_background_reason", "value": "Match saved places while VPN and automatic scenarios are on." }
 ] }

@@ -1,5 +1,5 @@
 // The Harmony data-use notice. It follows the iOS structure but only states what
-// this build does: no iCloud, Shortcuts, exit-IP lookups or place scenarios here.
+// this build does.
 export class NoticeSection {
   title: string = '';
   points: string[] = [];
@@ -52,6 +52,7 @@ export function dataUseSections(en: boolean): NoticeSection[] {
       points: [
         t('配置保存在本机，并用系统密钥库加密；XDial 不会把配置、VPN 账号或密码同步到云端。',
           'Your configuration is stored on this device, encrypted with the system keystore. XDial does not sync your configuration, VPN accounts or passwords to the cloud.'),
+        t('开启地点场景后，保存的位置仅在设备上比对，不上传或导出。授权后台定位后，连接 VPN 并开启自动场景时也可在后台比对。', 'Saved places are matched on this device and are never uploaded or exported. If background location is allowed, matching can continue in the background while the VPN and automatic scenarios are on.'),
         t('导出的配置不含账号、密码和服务器凭据。',
           'Exported configurations contain no accounts, passwords or server credentials.'),
         t('连接日志和诊断信息保存在本机，只有你主动分享时才会离开设备。',
