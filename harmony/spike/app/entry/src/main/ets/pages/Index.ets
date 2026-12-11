@@ -1104,10 +1104,18 @@ struct Index {
                 if (this.autoNote) {
                   Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary'))
                 }
-                Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually'))
-                  .onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
+                Row() {
+                  Text(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually'))
+                    .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+                  Blank()
+                  Text(this.scenesExpanded ? '⌃' : '⌄').fontSize(15).fontColor($r('app.color.accent'))
+                    .accessibilityLevel('no')
+                }.width('100%')
               }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
                 .backgroundColor($r('app.color.surface')).borderRadius(22)
+                .accessibilityGroup(true)
+                .accessibilityDescription(this.scenesExpanded ? this.tr('已展开', 'Expanded') : this.tr('已收起', 'Collapsed'))
+                .onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
             }
             if (this.scenesExpanded || (!this.wide && (!this.autoScene || this.choices.length <= 1))) {
               ForEach(this.choices, (item: RoutingChoice) => {
