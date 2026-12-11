@@ -12,8 +12,19 @@ export class RoutingChoice extends ScenarioChoice {
   bindings: RuleBinding[] = [];
 }
 export class RuleBinding { line_id?: string; }
-export class VPNLine extends ScenarioChoice { vpn_username?: string; vpn_password?: string; type: string = ''; enabled: boolean = false; }
-export class ProfileView { lines: VPNLine[] = []; active_scenario_id: string = ''; scenarios: RoutingChoice[] = []; }
+export class ProfileResource extends ScenarioChoice { type: string = ''; enabled: boolean = false; }
+export class VPNLine extends ProfileResource { vpn_username?: string; vpn_password?: string; }
+export class ProfileRule extends ProfileResource {
+  url?: string;
+  domains?: string[];
+  cidrs?: string[];
+}
+export class ProfileView {
+  lines: VPNLine[] = [];
+  rule_sets: ProfileRule[] = [];
+  active_scenario_id: string = '';
+  scenarios: RoutingChoice[] = [];
+}
 const alias = 'xdial.profile.v1';
 const tag = huks.HuksTag;
 const enc = huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT;
