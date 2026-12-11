@@ -114,7 +114,10 @@ struct Index {
     this.autoScene = on;
     writeFlag(this.ctx.filesDir, AUTO_SCENE, on);
     this.autoNote = '';
-    if (on) this.autoSurvey();
+    if (on) {
+      if (!this.wide) this.scenesExpanded = false;
+      this.autoSurvey();
+    }
   }
 
   // Pick the scenario for the network we are on: Wi-Fi name first, then the
@@ -161,6 +164,7 @@ struct Index {
       await this.selectScene(pick.scenario_id, true);
       if (this.selected === pick.scenario_id) {
         if (token) this.guard.note(from, Date.now());
+        if (!this.wide) this.scenesExpanded = false;
         this.autoNote = this.tr('已按' + why + '自动切换', 'Switched automatically for ' + why);
       }
     } catch (e) {
@@ -1086,14 +1090,26 @@ struct Index {
                 Toggle({ type: ToggleType.Switch, isOn: this.autoScene }).accessibilityText(this.tr('按当前网络自动选择场景', 'Choose the scenario automatically for this network'))
                   .onChange((on: boolean) => { this.setAutoScene(on); })
               }.width('100%')
-              if (this.autoScene && this.autoNote) {
+              if (this.wide && this.autoScene && this.autoNote) {
                 Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary')).width('100%')
               }
             }
             if (this.wide) {
               Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually')).onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
             }
-            if (!this.wide || this.scenesExpanded) {
+            if (!this.wide && this.autoScene && this.choices.length > 1) {
+              Column({ space: 8 }) {
+                Text(this.tr('当前选择', 'Current selection')).fontSize(12).fontColor($r('app.color.ink_secondary'))
+                Text(this.currentSceneName() || this.tr('未选择场景', 'No scenario selected')).fontSize(17).fontWeight(FontWeight.Bold)
+                if (this.autoNote) {
+                  Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary'))
+                }
+                Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually'))
+                  .onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
+              }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
+                .backgroundColor($r('app.color.surface')).borderRadius(22)
+            }
+            if (this.scenesExpanded || (!this.wide && (!this.autoScene || this.choices.length <= 1))) {
               ForEach(this.choices, (item: RoutingChoice) => {
                 Row({ space: 14 }) {
                   Text(this.sceneGlyph(item)).width(this.wide ? 32 : 44).height(this.wide ? 32 : 44)
