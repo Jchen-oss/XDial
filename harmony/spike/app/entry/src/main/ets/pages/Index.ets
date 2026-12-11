@@ -5,16 +5,19 @@ import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { util } from '@kit.ArkTS';
+import { geoLocationManager } from '@kit.LocationKit';
+import { LOCATION_ENABLED, LOCATION_PLACES, LocationMonitor, ScenePlace, canUseLocation, locate, matchPlace,
+  readPlaces, requestLocation, validFix, writePlaces } from '../common/LocationScenes';
 import { atomicWrite, ProfileView, RoutingChoice, RuleBinding, ScenarioChoice, VPNLine, profileAction, readProfile, saveProfile } from '../common/ProfileStore';
 import { clearStatus } from '../common/CoreBridge';
 import { dataUseIntro, dataUseSections, NoticeSection } from '../common/DataUse';
 import { clearPendingReconnect } from '../common/Notices';
 import { AUTO_RECONNECT, CONNECT_ON_OPEN, NETWORK_RECONNECT, NOTIFY_DISCONNECT, NOTIFY_SCENARIO, readFlag, readLanguage, writeFlag, writeLanguage, AUTO_SCENE } from '../common/Prefs';
 
-import { beginRequest, endRequest, requested, sessionState, stopRequest, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
+import { beginRequest, endRequest, requested, sessionConnectedAt, sessionState, stopRequest, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
 
 // Files the reset removes. The sealed profile key and user preferences stay, as on iOS.
-const RESET_NAMES: string[] = ['profile.sealed', 'vpn-status.log', 'notice-pending-reconnect'];
+const RESET_NAMES: string[] = ['profile.sealed', 'vpn-status.log', 'notice-pending-reconnect', LOCATION_PLACES];
 const RESET_PREFIXES: string[] = ['profile.sealed.', 'candidate-', 'vpn-scene-', 'vpn-owner-', 'vpn-traffic-'];
 
 class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
@@ -45,6 +48,7 @@ struct Index {
   @State lineLabels: ScenarioChoice[] = [];
   @State selected: string = '';
   @State busy: boolean = false;
+  @State connectedSeconds: number = -1;
   @State phase: string = '读取中';
   @State notice: string = '';
   @State nameAction: string = '';
@@ -69,6 +73,19 @@ struct Index {
   @State dataUse: boolean = false;
   @State autoScene: boolean = true;
   @State autoNote: string = '';
+  @State locationEnabled: boolean = false;
+  @State places: ScenePlace[] = [];
+  @State savingPlace: string = '';
+  @State locationNotice: string = '';
+  @State preciseLocation: boolean = false;
+  @State backgroundLocation: boolean = false;
+  private locationMonitor: LocationMonitor = new LocationMonitor();
+  private pageVisible: boolean = false;
+  private locationMatch: string = '';
+  private locationExpires: number = 0;
+  private locationSurvey: boolean = false;
+  private placeSaveRevision: number = 0;
+  private backgroundAttempted: boolean = false;
   @State draftSsids: string = '';
   @State draftCountries: string = '';
   private watcher: NetworkWatcher = new NetworkWatcher();
@@ -82,8 +99,13 @@ struct Index {
   private prevUp: number = 0;
   private prevDown: number = 0;
   @State wide: boolean = false;
+  @State homeHeight: number = 760;
+  @State homeContentHeight: number = 0;
+  @State homeHeaderHeight: number = 44;
+  @State homeStatusHeight: number = 88;
+  @State homeRoutingHeight: number = 240;
+  @State homeNoticeHeight: number = 0;
   @State scenesExpanded: boolean = false;
-  @State dialSize: number = 198;
   private lastDialTap: number = 0;
   private version: string = '';
   private timer: number = -1;
@@ -95,8 +117,13 @@ struct Index {
 
 
   onPageShow(): void {
+    this.pageVisible = true;
+    this.backgroundAttempted = false;
     const dir = this.ctx.filesDir;
     this.loadPreferences();
+    this.locationEnabled = readFlag(dir, LOCATION_ENABLED, false);
+    this.places = readPlaces(dir);
+    this.refreshLocationPermissions();
     if (!AppStorage.get<boolean>('launchPreferenceApplied')) {
       AppStorage.setOrCreate<boolean>('launchPreferenceApplied', true);
       if (this.connectOnOpen && !requested(dir)) {
@@ -114,8 +141,9 @@ struct Index {
     this.autoScene = on;
     writeFlag(this.ctx.filesDir, AUTO_SCENE, on);
     this.autoNote = '';
+    this.reconcileLocation();
     if (on) {
-      if (!this.wide) this.scenesExpanded = false;
+      this.scenesExpanded = false;
       this.autoSurvey();
     }
   }
@@ -125,16 +153,25 @@ struct Index {
   // the shared Go policy; applying it reuses the manual switch path.
   private async autoSurvey(): Promise<void> {
     const dir = this.ctx.filesDir;
-    if (!this.autoScene || this.surveying || this.busy || this.commandPending || this.dataUse) return;
+    if (!this.autoScene || this.surveying || this.busy || this.commandPending || this.dataUse ||
+      (!this.pageVisible && !this.locationMonitor.activeInBackground())) return;
     const token = requested(dir);
     if (token && !fileIo.accessSync(dir + '/vpn-owner-' + token)) return;
     this.surveying = true;
     const generation = ++this.surveyGeneration;
     try {
       const raw = await readProfile(dir);
+      const place = this.locationExpires > Date.now() ? this.locationMatch : '';
       const wifi = readSsid();
       const seen: Record<string, string> = { 'ssid': wifi.ssid, 'country': '' };
-      let pick = JSON.parse(await profileAction('auto_pick', raw, JSON.stringify(seen))) as AutoPick;
+      let pick: AutoPick;
+      if (place && this.choices.some((choice: RoutingChoice) => choice.id === place)) {
+        pick = new AutoPick();
+        pick.scenario_id = place;
+        pick.reason = 'place';
+      } else {
+        pick = JSON.parse(await profileAction('auto_pick', raw, JSON.stringify(seen))) as AutoPick;
+      }
       let country = '';
       if (!pick.scenario_id && pick.needs_country && !token) {
         country = (await lookupCountry()).code;
@@ -149,7 +186,8 @@ struct Index {
         this.autoNote = wifi.denied ? this.tr('没有读取 Wi-Fi 名称的权限，无法按 Wi-Fi 自动选择。', 'XDial may not read the Wi-Fi name, so it cannot pick by Wi-Fi.') : '';
         return;
       }
-      const why = pick.reason === 'wifi' ? this.tr('Wi-Fi「' + wifi.ssid + '」', 'Wi-Fi “' + wifi.ssid + '”') :
+      const why = pick.reason === 'place' ? this.tr('已保存地点', 'a saved place') :
+        pick.reason === 'wifi' ? this.tr('Wi-Fi「' + wifi.ssid + '」', 'Wi-Fi “' + wifi.ssid + '”') :
         this.tr('网络出口地区（' + country + '）', 'exit region ' + country);
       if (pick.scenario_id === this.selected) {
         this.autoNote = this.tr('已按' + why + '选用当前场景', 'Using this scenario for ' + why);
@@ -164,12 +202,134 @@ struct Index {
       await this.selectScene(pick.scenario_id, true);
       if (this.selected === pick.scenario_id) {
         if (token) this.guard.note(from, Date.now());
-        if (!this.wide) this.scenesExpanded = false;
+        this.scenesExpanded = false;
         this.autoNote = this.tr('已按' + why + '自动切换', 'Switched automatically for ' + why);
       }
     } catch (e) {
       // Nothing to decide (no profile yet, bad observation): leave the scenario alone.
     } finally { this.surveying = false; }
+  }
+
+  private refreshLocationPermissions(): void {
+    this.preciseLocation = canUseLocation(this.ctx);
+    this.backgroundLocation = this.preciseLocation && canUseLocation(this.ctx, true);
+  }
+
+  private changeLocationEnabled(on: boolean): void {
+    try {
+      writeFlag(this.ctx.filesDir, LOCATION_ENABLED, on);
+      this.locationEnabled = on;
+      if (!on) this.cancelSavePlace();
+      this.locationNotice = '';
+      this.reconcileLocation();
+    } catch (e) {
+      this.locationNotice = this.tr('无法保存地点场景设置。', 'Could not save location settings.');
+    }
+  }
+
+  private async allowLocation(background: boolean): Promise<void> {
+    try {
+      const allowed = await requestLocation(this.ctx, background);
+      this.locationNotice = allowed ? '' :
+        this.tr('请在系统设置中检查 XDial 的定位权限。', 'Check XDial’s location permission in system settings.');
+    } catch (e) {
+      this.locationNotice = this.tr('请在系统设置中检查 XDial 的定位权限。', 'Check XDial’s location permission in system settings.');
+    } finally {
+      this.refreshLocationPermissions();
+      this.backgroundAttempted = false;
+      this.reconcileLocation();
+    }
+  }
+
+  private async savePlace(id: string): Promise<void> {
+    if (!this.locationEnabled || this.savingPlace) return;
+    const revision = ++this.placeSaveRevision;
+    this.savingPlace = id;
+    this.locationNotice = '';
+    try {
+      const fix = await locate();
+      if (revision !== this.placeSaveRevision || !this.choices.some((item: RoutingChoice) => item.id === id)) return;
+      const place = new ScenePlace();
+      place.scenarioID = id;
+      place.latitude = fix.latitude;
+      place.longitude = fix.longitude;
+      const places = this.places.filter((item: ScenePlace) => item.scenarioID !== id).concat([place]);
+      writePlaces(this.ctx.filesDir, places);
+      this.places = places;
+      this.reconcileLocation();
+      this.acceptLocation(fix);
+    } catch (e) {
+      if (revision === this.placeSaveRevision) {
+        this.locationNotice = this.tr('未能获取精确位置或保存地点，请检查系统定位后重试。', 'Could not get a precise fix or save the place. Check Location Services and try again.');
+      }
+    } finally {
+      if (revision === this.placeSaveRevision) this.savingPlace = '';
+    }
+  }
+
+  private cancelSavePlace(): void {
+    this.placeSaveRevision++;
+    this.savingPlace = '';
+  }
+
+  private removePlace(id: string): void {
+    try {
+      const places = this.places.filter((item: ScenePlace) => item.scenarioID !== id);
+      writePlaces(this.ctx.filesDir, places);
+      this.places = places;
+      this.locationNotice = '';
+      this.reconcileLocation();
+    } catch (e) {
+      this.locationNotice = this.tr('无法移除地点，请重试。', 'Could not remove the place. Try again.');
+    }
+  }
+
+  private eligiblePlaces(): ScenePlace[] {
+    return this.places.filter((place: ScenePlace) => this.choices.some((item: RoutingChoice) => item.id === place.scenarioID));
+  }
+
+  private acceptLocation(fix: geoLocationManager.Location): void {
+    if (!this.locationEnabled || !this.autoScene || this.phase !== '已连接' || !validFix(fix, Date.now())) return;
+    const previous = this.locationExpires > Date.now() ? this.locationMatch : '';
+    const next = matchPlace(this.eligiblePlaces(), fix, previous);
+    this.setLocationMatch(next, fix.timeStamp + 600000);
+  }
+
+  private setLocationMatch(id: string, expires: number = 0): void {
+    this.locationExpires = id ? expires : 0;
+    if (id === this.locationMatch) return;
+    this.locationMatch = id;
+    this.surveyGeneration++;
+    this.locationSurvey = true;
+  }
+
+  private reconcileLocation(): void {
+    const places = this.eligiblePlaces();
+    if (!this.locationEnabled || !this.autoScene || !this.preciseLocation ||
+      (this.phase !== '已连接' && this.phase !== '正在恢复') || !places.length ||
+      (!this.pageVisible && !this.locationMonitor.activeInBackground())) {
+      this.locationMonitor.stop(this.ctx);
+      this.backgroundAttempted = false;
+      this.setLocationMatch('');
+      return;
+    }
+    if (this.locationExpires <= Date.now() || !places.some((place: ScenePlace) => place.scenarioID === this.locationMatch)) {
+      this.setLocationMatch('');
+    }
+    if (!this.pageVisible || this.phase !== '已连接') return;
+    try {
+      if (!this.backgroundLocation && this.locationMonitor.activeInBackground()) this.locationMonitor.stop(this.ctx);
+      this.locationMonitor.start((fix: geoLocationManager.Location) => { this.acceptLocation(fix); });
+      if (this.backgroundLocation && !this.backgroundAttempted) {
+        this.backgroundAttempted = true;
+        this.locationMonitor.enableBackground(this.ctx, () => { this.reconcileLocation(); }).catch(() => {
+          this.locationNotice = this.tr('系统未能启动后台定位。打开 XDial 时仍可按地点匹配。',
+            'HarmonyOS could not start background location. Place matching still works while XDial is open.');
+        });
+      }
+    } catch (e) {
+      this.setLocationMatch('');
+    }
   }
 
   private loadPreferences(): void {
@@ -189,9 +349,22 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.pageVisible = false;
     this.watcher.stop();
-    this.surveyGeneration++;
+    if (!this.locationMonitor.activeInBackground()) {
+      this.surveyGeneration++;
+      this.reconcileLocation();
+      this.generation++;
+      clearTimeout(this.timer);
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.locationMonitor.stop(this.ctx);
+    this.cancelSavePlace();
+    this.watcher.stop();
     this.generation++;
+    this.surveyGeneration++;
     clearTimeout(this.timer);
   }
 
@@ -203,16 +376,28 @@ struct Index {
       const current = requested(dir);
       if (generation !== this.generation || this.commandPending || (current !== token && (current || phase !== '未连接'))) return;
       if (phase === '未连接' && this.phase === '正在连接') this.notice = this.tr('连接未建立，请检查配置和 VPN 授权', 'The connection was not established. Check your configuration and VPN permission.');
+      const phaseChanged = this.phase !== phase;
       this.phase = phase;
+      if (phaseChanged || (this.locationMatch && this.locationExpires <= Date.now())) this.reconcileLocation();
+      if (this.locationSurvey && !this.surveying && !this.busy && !this.commandPending && !this.dataUse) {
+        this.locationSurvey = false;
+        if (this.pageVisible || this.locationMonitor.activeInBackground()) this.autoSurvey();
+      }
       if (phase === '已连接') this.sampleTraffic(dir, token); else this.resetRate();
       if (phase === '已连接') {
+        const startedAt = sessionConnectedAt(dir, token);
+        this.connectedSeconds = startedAt > 0 ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : -1;
         const scene = dir + '/vpn-scene-' + token;
         if (fileIo.accessSync(scene)) this.selected = fileIo.readTextSync(scene);
+      } else {
+        this.connectedSeconds = -1;
       }
     } catch (e) {
       if (generation === this.generation) this.phase = '读取中';
     } finally {
-      if (generation === this.generation) this.timer = setTimeout(() => this.observe(generation), 750);
+      if (generation === this.generation && (this.pageVisible || this.locationMonitor.activeInBackground())) {
+        this.timer = setTimeout(() => this.observe(generation), 750);
+      }
     }
   }
 
@@ -261,6 +446,7 @@ struct Index {
     this.lineLabels = (view.lines || []).map((line: VPNLine): ScenarioChoice => ({ id: line.id, name: line.name || line.type } as ScenarioChoice));
     this.choices = view.scenarios;
     this.selected = view.active_scenario_id;
+    this.reconcileLocation();
     await this.refreshOfflineRules();
   }
 
@@ -384,6 +570,7 @@ struct Index {
       if (fileIo.accessSync(dir + '/state')) fileIo.rmdirSync(dir + '/state');
       this.sceneView = undefined;
       this.nameAction = '';
+      this.places = [];
       await this.refreshChoices();
       this.notice = this.tr('配置已恢复为初始状态。', 'The initial configuration has been restored.');
     } catch (e) { this.notice = this.tr('重置失败，原配置可能仍保留，请重试。', 'Reset failed. Your previous configuration may still be available. Try again.'); }
@@ -459,6 +646,7 @@ struct Index {
         this.autoScene = false;
         writeFlag(dir, AUTO_SCENE, false);
         this.autoNote = '';
+        this.reconcileLocation();
       }
       if (this.selected !== id) this.notice = this.tr('未能切换到「' + targetName + '」，已保留原场景', 'Couldn’t switch to “' + targetName + '”. The previous scenario is kept.');
     } catch (e) {
@@ -595,9 +783,27 @@ struct Index {
     if (this.busy && this.sceneView) return true;
     if (this.sceneView) { this.sceneView = undefined; this.notice = ''; return true; }
     if (this.dataUse) { this.dataUse = false; return true; }
-    if (this.diagnostics) { this.diagnostics = false; return true; }
-    if (this.settings) { this.settings = false; return true; }
+    if (this.diagnostics && !this.wide) {
+      this.diagnostics = false;
+      this.settingsGroup = 'general';
+      return true;
+    }
+    if (this.settingsGroup === 'location') {
+      this.cancelSavePlace();
+      this.settingsGroup = 'general';
+      return true;
+    }
+    if (this.settings) { this.closeSettings(); return true; }
     return false;
+  }
+
+  private closeSettings(): void {
+    this.cancelSavePlace();
+    this.settingsGroup = 'general';
+    this.sceneView = undefined;
+    this.diagnostics = false;
+    this.dataUse = false;
+    this.settings = false;
   }
 
   private log(line: string): void { this.notice = line; }
@@ -708,18 +914,21 @@ struct Index {
   dial() {
     Stack() {
       ForEach(this.holes, (angle: number) => {
-        Circle({ width: this.dialSize / 6, height: this.dialSize / 6 }).fill($r('app.color.dial_ink'))
-          .translate({ x: this.dialSize * 4.65 / 13.2 * Math.cos(angle * Math.PI / 180),
-            y: this.dialSize * 4.65 / 13.2 * Math.sin(angle * Math.PI / 180) })
+        Circle({ width: this.homeDialSize() / 6, height: this.homeDialSize() / 6 })
+          .fill(this.phase === '已连接' ? $r('app.color.dial_face') : $r('app.color.dial_ink'))
+          .translate({ x: this.homeDialSize() * 4.65 / 13.2 * Math.cos(angle * Math.PI / 180),
+            y: this.homeDialSize() * 4.65 / 13.2 * Math.sin(angle * Math.PI / 180) })
       })
-      Rect({ width: this.dialSize * 2.82 / 13.2, height: this.dialSize / 11, radius: this.dialSize / 22 })
-        .fill($r('app.color.dial_ink')).rotate({ angle: 47.5 })
-        .translate({ x: this.dialSize * 0.248, y: this.dialSize * 0.270 })
-      Text(this.phase === '读取中' ? '…' : '⏻').fontSize(this.dialSize * 0.15).fontWeight(FontWeight.Bold)
-        .fontColor(this.phase === '已连接' ? $r('app.color.success') : $r('app.color.dial_ink'))
-        .width(this.dialSize * 4.8 / 13.2).height(this.dialSize * 4.8 / 13.2).textAlign(TextAlign.Center)
-        .borderRadius(this.dialSize / 2).backgroundColor($r('app.color.surface_muted'))
-    }.width(this.dialSize).height(this.dialSize).borderRadius(this.dialSize / 2).backgroundColor($r('app.color.dial_face'))
+      Rect({ width: this.homeDialSize() * 2.82 / 13.2, height: this.homeDialSize() / 11, radius: this.homeDialSize() / 22 })
+        .fill(this.phase === '已连接' ? $r('app.color.dial_face') : $r('app.color.dial_ink')).rotate({ angle: 47.5 })
+        .translate({ x: this.homeDialSize() * 0.248, y: this.homeDialSize() * 0.270 })
+      Text(this.phase === '读取中' ? '…' : '⏻').fontSize(this.homeDialSize() * 0.15).fontWeight(FontWeight.Bold)
+        .fontColor(this.phase === '已连接' ? $r('app.color.dial_face') : $r('app.color.dial_ink'))
+        .width(this.homeDialSize() * 4.8 / 13.2).height(this.homeDialSize() * 4.8 / 13.2).textAlign(TextAlign.Center)
+        .borderRadius(this.homeDialSize() / 2)
+        .backgroundColor(this.phase === '已连接' ? '#33FFFFFF' : $r('app.color.surface_muted'))
+    }.width(this.homeDialSize()).height(this.homeDialSize()).borderRadius(this.homeDialSize() / 2)
+      .backgroundColor(this.phase === '已连接' ? $r('app.color.success') : $r('app.color.dial_face'))
       .border({ width: 2, color: this.phase === '已连接' ? $r('app.color.success') : $r('app.color.hairline') })
       .accessibilityText(this.phase === '未连接' ? this.tr('连接', 'Connect') : this.phase === '正在连接' ? this.tr('取消连接', 'Cancel connecting') : this.tr('断开', 'Disconnect'))
       .enabled(!this.commandPending && this.phase !== '读取中' && (!this.busy || this.phase !== '未连接'))
@@ -752,13 +961,6 @@ struct Index {
     }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
       .backgroundColor($r('app.color.surface')).borderRadius(12).enabled(args.active).opacity(args.active ? 1 : 0.5)
       .accessibilityGroup(true).accessibilityText(args.title).onClick(args.action)
-  }
-
-  // Phone sections follow iOS; the wide sidebar keeps the macOS group names.
-  private groupTitle(group: string): string {
-    if (group === 'general') return this.wide ? this.tr('通用', 'General') : this.tr('连接', 'Connection');
-    if (group === 'config') return this.wide ? this.tr('配置', 'Configuration') : this.tr('高级', 'Advanced');
-    return this.wide ? this.tr('诊断', 'Diagnostics') : this.tr('帮助', 'Help');
   }
 
   @Builder
@@ -807,9 +1009,17 @@ struct Index {
           }, (item: AccountChoice) => item.id + item.user)
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
+      if (!this.wide) {
+        Column() {
+          this.settingsRow({ title: this.tr('地点场景', 'Location Scenarios'), active: !this.busy, action: () => {
+            this.refreshLocationPermissions();
+            this.settingsGroup = 'location';
+          } })
+        }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(16)
+      }
       if (!this.wide || this.settingsGroup === 'general') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('general')).fontWeight(FontWeight.Bold)
+          Text(this.tr('连接', 'Connection')).fontWeight(FontWeight.Bold)
           Column() {
             this.toggleRow({ title: this.tr('打开 XDial 后自动连接', 'Connect when XDial opens'), on: this.connectOnOpen, change: (on: boolean) => this.setConnectOnOpen(on) })
             Divider()
@@ -831,7 +1041,7 @@ struct Index {
       }
       if (!this.wide || this.settingsGroup === 'config') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('config')).fontWeight(FontWeight.Bold)
+          if (!this.wide) { Text(this.tr('高级', 'Advanced')).fontWeight(FontWeight.Bold) }
           Column() {
             this.settingsRow({ title: this.tr('场景出口', 'Scenario Exits'), active: !this.busy && !!this.selected, action: () => { this.showScene(this.selected); } })
             Divider()
@@ -860,12 +1070,14 @@ struct Index {
           this.footnote({ text: this.tr('恢复默认会清空线路、规则和场景，回到直连。连接期间不可用。', 'Restoring clears lines, rules and scenarios and returns to Direct. Unavailable while connected.') })
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
-      if (!this.wide || this.settingsGroup === 'diag') {
+      if (!this.wide || this.settingsGroup === 'general') {
         Column({ space: 8 }) {
-          Text(this.groupTitle('diag')).fontWeight(FontWeight.Bold)
+          Text(this.tr('帮助', 'Help')).fontWeight(FontWeight.Bold)
           Column() {
-            this.settingsRow({ title: this.tr('诊断信息', 'Diagnostics'), active: true, action: () => { this.diagnostics = true; } })
-            Divider()
+            if (!this.wide) {
+              this.settingsRow({ title: this.tr('诊断信息', 'Diagnostics'), active: true, action: () => { this.diagnostics = true; } })
+              Divider()
+            }
             this.settingsRow({ title: this.tr('数据使用说明', 'How XDial Uses Data'), active: true, action: () => { this.dataUse = true; } })
             Divider()
             Row({ space: 8 }) {
@@ -918,8 +1130,57 @@ struct Index {
   }
 
   @Builder
+  locationSettings() {
+    Column({ space: 12 }) {
+      Column() {
+        this.toggleRow({ title: this.tr('按地点切换场景', 'Switch scenarios by location'), on: this.locationEnabled,
+          change: (on: boolean) => this.changeLocationEnabled(on) })
+      }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(16)
+      this.footnote({ text: this.tr('连接 VPN 并开启自动场景后，地点优先于 Wi-Fi 和出口地区。位置仅在本机使用。授权后台定位后，切到后台也可匹配，可能增加耗电。',
+        'While VPN and automatic scenarios are on, saved places take priority over Wi-Fi and exit region. Location stays on this device. Allowing background location lets matching continue when the app is in the background and may use more battery.') })
+      if (this.locationEnabled) {
+        if (!this.preciseLocation) {
+          Button(this.tr('允许精确定位', 'Allow precise location')).onClick(() => { this.allowLocation(false); })
+        } else {
+          if (!this.backgroundLocation) {
+            Button(this.tr('允许后台定位', 'Allow background location')).onClick(() => { this.allowLocation(true); })
+          }
+          if (this.choices.length) {
+            Column() {
+              ForEach(this.choices, (item: RoutingChoice, index: number) => {
+                if (index) { Divider() }
+                Row({ space: 12 }) {
+                  Text(this.sceneName(item)).layoutWeight(1).fontColor($r('app.color.ink'))
+                  if (this.places.some((place: ScenePlace) => place.scenarioID === item.id)) {
+                    Button(this.tr('移除地点', 'Remove place')).fontColor($r('app.color.danger'))
+                      .backgroundColor($r('app.color.surface_muted')).onClick(() => { this.removePlace(item.id); })
+                  } else {
+                    Button(this.tr('使用当前位置', 'Use current location')).enabled(!this.savingPlace)
+                      .onClick(() => { this.savePlace(item.id); })
+                  }
+                }.width('100%').padding(12)
+              }, (item: RoutingChoice) => item.id)
+            }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(16)
+            this.footnote({ text: this.tr('每个场景可登记一个地点，半径 300 米。', 'Save one place per scenario, with a radius of 300 metres.') })
+          }
+          if (this.savingPlace) {
+            Row({ space: 8 }) {
+              LoadingProgress().width(24).height(24)
+              Text(this.tr('正在获取精确位置…', 'Waiting for an accurate location…')).layoutWeight(1)
+              Button(this.tr('取消', 'Cancel')).onClick(() => { this.cancelSavePlace(); })
+            }.width('100%')
+          }
+        }
+        if (this.locationNotice) { this.footnote({ text: this.locationNotice }) }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   settingsDetail() {
-    if (this.sceneView) {
+    if (this.settingsGroup === 'location') {
+      this.locationSettings()
+    } else if (this.sceneView) {
       Column({ space: 12 }) {
         Text(this.tr('基本信息', 'Basics')).fontWeight(FontWeight.Bold)
         Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
@@ -1002,156 +1263,314 @@ struct Index {
     } else { this.settingsContent() }
   }
 
-  build() {
-    Scroll() {
-      Column({ space: 20 }) {
-        Row() {
-          if (this.accountID || this.settings) {
-            if (!this.accountID || !this.wide) {
-            Button(this.accountID ? this.tr('取消', 'Cancel') : this.tr('返回', 'Back')).type(ButtonType.Normal).borderRadius(16)
-              .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
-              .enabled(!this.busy).onClick(() => { this.onBackPress(); })
-            }
-            Text(this.accountID ? this.tr('账号', 'Account') : this.sceneView ? this.tr('场景出口', 'Scenario Exits') : this.dataUse ? this.tr('数据使用说明', 'How XDial Uses Data') : this.diagnostics ? this.tr('诊断信息', 'Diagnostics') : this.tr('设置', 'Settings'))
-              .fontSize(this.wide ? 22 : 18).fontWeight(FontWeight.Bold).layoutWeight(1)
-              .textAlign(this.wide ? TextAlign.Start : TextAlign.Center)
-            if (this.diagnostics && !this.accountID) {
-              Button(this.tr('分享诊断', 'Share diagnostics')).backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
-                .onClick(() => { this.shareDiagnostics(); })
-            } else if (!this.wide) { Blank().width(72) }
+  private shortWindow(): boolean {
+    return this.homeHeight < 400;
+  }
+
+  private homeTop(): number {
+    return this.wide && this.shortWindow() ? 14 : 24;
+  }
+
+  private preferredDialSize(): number {
+    if (this.wide) {
+      return Math.min(240, Math.max(this.shortWindow() ? 150 : 170, this.homeHeight * 0.36));
+    }
+    return Math.min(216, Math.max(160, this.homeHeight * 0.26));
+  }
+
+  private homeDialSize(): number {
+    // Leave the original spacing around the other controls and resize only the dial.
+    const preferred = this.preferredDialSize();
+    const heroPadding = preferred < 200 ? 14 : 40;
+    const notice = !this.settings && this.notice ? this.homeNoticeHeight + 12 : 0;
+    const routing = this.wide ? 0 : this.homeRoutingHeight + 22;
+    const used = this.homeTop() + this.homeHeaderHeight + 12 + heroPadding + this.homeStatusHeight + 18 +
+      notice + routing;
+    return Math.floor(Math.max(96, Math.min(preferred, this.homeHeight - used - 2)));
+  }
+
+  private connectionDuration(): string {
+    if (this.connectedSeconds < 0) return '—';
+    const hours = Math.floor(this.connectedSeconds / 3600);
+    const minutes = Math.floor(this.connectedSeconds / 60) % 60;
+    const seconds = (this.connectedSeconds % 60).toString().padStart(2, '0');
+    return hours ? hours.toString() + ':' + minutes.toString().padStart(2, '0') + ':' + seconds :
+      minutes.toString() + ':' + seconds;
+  }
+
+  @Builder
+  connectionHero() {
+    Column({ space: 18 }) {
+      this.dial()
+      Column({ space: 18 }) {
+        Column({ space: 6 }) {
+          Text(this.statusTitle()).fontSize(30).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+          if (this.phase === '已连接') {
+            Text(this.connectionDuration()).fontSize(15).fontFeature('tnum on')
+              .fontColor($r('app.color.ink_secondary')).textAlign(TextAlign.Center)
           } else {
-            Text('XDial').fontSize(22).fontWeight(FontWeight.Bold).layoutWeight(1)
-            Button('⚙').type(ButtonType.Circle).width(44).height(44).accessibilityText(this.tr('设置', 'Settings'))
-              .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
-              .enabled(!this.busy).onClick(() => { this.settings = true; })
+            Text(this.statusHint() || ' ').fontSize(15).fontColor($r('app.color.ink_secondary')).textAlign(TextAlign.Center)
           }
-        }.width('100%')
-        if (this.accountID) {
-          Column({ space: 14 }) {
-            Text(this.accounts.find((item: ScenarioChoice) => item.id === this.accountID)?.name || this.tr('VPN 账号', 'VPN Account')).fontSize(20).fontWeight(FontWeight.Bold)
-            if (this.phase !== '未连接') { Text(this.tr('断开连接后才能修改账号。', 'Disconnect to change the account.')).fontSize(14) }
-            Text(this.tr('用户名', 'Username')).fontWeight(FontWeight.Medium)
-            TextInput({ placeholder: this.tr('用户名', 'Username'), text: this.username }).enabled(this.phase === '未连接' && !this.busy).onChange((v: string) => { this.username = v; })
-            Text(this.tr('密码', 'Password')).fontWeight(FontWeight.Medium)
-            TextInput({ placeholder: this.tr('密码', 'Password'), text: this.password }).type(InputType.Password).enabled(this.phase === '未连接' && !this.busy)
-              .onChange((v: string) => { this.password = v; })
-            Text(this.tr('账号和密码仅保存在此设备上。', 'The username and password stay on this device only.')).fontSize(13).fontColor($r('app.color.ink_secondary'))
-            Row({ space: 12 }) {
-              if (this.wide) {
-                Blank()
-                Button(this.tr('取消', 'Cancel')).enabled(!this.busy).onClick(() => { this.closeAccount(); })
-              }
-              Button(this.tr('保存账号', 'Save Account')).width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
-                .onClick(() => { this.saveAccount(); })
-            }.width('100%')
-            if (this.notice) { Text(this.notice) }
-          }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
-        } else if (this.settings) {
-          if (this.wide) {
-            Row({ space: 20 }) {
-              Column({ space: 8 }) {
-                ForEach(['general', 'config', 'diag'], (group: string) => {
-                  Button(this.groupTitle(group)).width('100%').borderRadius(8)
-                    .backgroundColor(this.settingsGroup === group ? $r('app.color.accent') : $r('app.color.surface'))
-                    .fontColor(this.settingsGroup === group ? $r('app.color.surface') : $r('app.color.ink'))
-                    .enabled(!this.busy).onClick(() => { this.sceneView = undefined; this.diagnostics = false; this.dataUse = false; this.notice = ''; this.settingsGroup = group; })
-                })
-              }.width(180)
-              Column() { this.settingsDetail() }.layoutWeight(1)
-            }.alignItems(VerticalAlign.Top).width('100%')
-          } else { this.settingsDetail() }
-        } else {
-          if (this.wide) {
-            Row({ space: 10 }) {
-              Column({ space: 6 }) {
-                Text(this.statusTitle()).fontSize(24).fontWeight(FontWeight.Bold)
-                Text(this.currentSceneName()).fontSize(15)
-                Text(this.statusHint()).fontSize(13).fontColor($r('app.color.ink_secondary'))
-                this.speedRow()
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              this.dial()
-            }.width('100%')
-          } else {
-            Column({ space: 18 }) {
-              this.dial()
-              Column({ space: 6 }) {
-                Text(this.statusTitle()).fontSize(30).fontWeight(FontWeight.Bold)
-                // Keep the line reserved so the cards below do not jump between states.
-                Text(this.statusHint() || ' ').fontSize(15).fontColor($r('app.color.ink_secondary'))
-                this.speedRow()
-              }.alignItems(HorizontalAlign.Center)
-            }.padding({ top: 26, bottom: 14 }).width('100%')
-          }
-          Column({ space: this.wide ? 6 : 10 }) {
-            if (this.choices.length > 1) {
-              Row({ space: 8 }) {
-                Text(this.tr('上网方式', 'Routing')).fontSize(15).fontWeight(FontWeight.Bold).layoutWeight(1)
-                Text(this.tr('自动', 'Auto')).fontSize(14).fontColor($r('app.color.ink_secondary'))
-                Toggle({ type: ToggleType.Switch, isOn: this.autoScene }).accessibilityText(this.tr('按当前网络自动选择场景', 'Choose the scenario automatically for this network'))
-                  .onChange((on: boolean) => { this.setAutoScene(on); })
-              }.width('100%')
-              if (this.wide && this.autoScene && this.autoNote) {
-                Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary')).width('100%')
-              }
-            }
-            if (this.wide) {
-              Button(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually')).onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
-            }
-            if (!this.wide && this.autoScene && this.choices.length > 1) {
-              Column({ space: 8 }) {
-                Text(this.tr('当前选择', 'Current selection')).fontSize(12).fontColor($r('app.color.ink_secondary'))
-                Text(this.currentSceneName() || this.tr('未选择场景', 'No scenario selected')).fontSize(17).fontWeight(FontWeight.Bold)
-                if (this.autoNote) {
-                  Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary'))
-                }
-                Row() {
-                  Text(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually'))
-                    .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-                  Blank()
-                  Text(this.scenesExpanded ? '⌃' : '⌄').fontSize(15).fontColor($r('app.color.accent'))
-                    .accessibilityLevel('no')
-                }.width('100%')
-              }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
-                .backgroundColor($r('app.color.surface')).borderRadius(22)
-                .accessibilityGroup(true)
-                .accessibilityDescription(this.scenesExpanded ? this.tr('已展开', 'Expanded') : this.tr('已收起', 'Collapsed'))
-                .onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
-            }
-            if (this.scenesExpanded || (!this.wide && (!this.autoScene || this.choices.length <= 1))) {
-              ForEach(this.choices, (item: RoutingChoice) => {
-                Row({ space: 14 }) {
-                  Text(this.sceneGlyph(item)).width(this.wide ? 32 : 44).height(this.wide ? 32 : 44)
-                    .textAlign(TextAlign.Center).fontSize(18).borderRadius(13)
-                    .fontColor(this.selected === item.id ? $r('app.color.surface') : $r('app.color.accent'))
-                    .backgroundColor(this.selected === item.id ? $r('app.color.accent') : $r('app.color.surface_muted'))
-                  Column({ space: 3 }) {
-                    Text(this.sceneName(item)).fontWeight(FontWeight.Bold)
-                    Text(this.routingSummary(item)).fontSize(14).fontColor($r('app.color.ink_secondary'))
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Radio({ value: item.id, group: 'scenario' }).checked(this.selected === item.id).hitTestBehavior(HitTestMode.None)
-                }.width('100%').padding(this.wide ? 9 : 16).backgroundColor($r('app.color.surface')).borderRadius(22)
-                  .border({ width: this.selected === item.id ? 1.5 : 0, color: $r('app.color.accent') })
-                  .enabled(!this.busy && !this.commandPending).onClick(() => { this.chooseScene(item); })
-              }, (item: ScenarioChoice) => item.id)
-            }
-          }.width('100%').alignItems(HorizontalAlign.Start)
-          if (this.accounts.length) {
-            Column({ space: 10 }) {
-              Text(this.tr('账号', 'Account')).fontSize(15).fontWeight(FontWeight.Bold)
-              ForEach(this.accounts, (item: AccountChoice) => {
-                this.accountCard(item)
-              }, (item: AccountChoice) => item.id + item.user)
-            }.width('100%').alignItems(HorizontalAlign.Start)
-          }
-          if (this.notice) { Text(this.notice).width('100%').fontSize(14) }
+        }.alignItems(HorizontalAlign.Center)
+        this.speedRow()
+      }.alignItems(HorizontalAlign.Center)
+        .onAreaChange((_old: Area, size: Area) => {
+          const height = parseFloat(size.height.toString());
+          if (height > 0) this.homeStatusHeight = height;
+        })
+    }.width('100%')
+      .padding({ top: this.preferredDialSize() < 200 ? 10 : 26, bottom: this.preferredDialSize() < 200 ? 4 : 14 })
+  }
+
+  @Builder
+  routingCard(item: RoutingChoice) {
+    Row({ space: 14 }) {
+      Text(this.sceneGlyph(item)).width(44).height(44)
+        .textAlign(TextAlign.Center).fontSize(18).borderRadius(13)
+        .fontColor(this.selected === item.id ? $r('app.color.surface') : $r('app.color.accent'))
+        .backgroundColor(this.selected === item.id ? $r('app.color.accent') : $r('app.color.surface_muted'))
+      Column({ space: 3 }) {
+        Text(this.sceneName(item)).fontWeight(FontWeight.Bold)
+        Text(this.routingSummary(item)).fontSize(14).fontColor($r('app.color.ink_secondary'))
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Radio({ value: item.id, group: 'scenario' }).checked(this.selected === item.id)
+        .radioStyle({ checkedBackgroundColor: $r('app.color.accent'), uncheckedBorderColor: $r('app.color.hairline'),
+          indicatorColor: $r('app.color.surface') }).hitTestBehavior(HitTestMode.None)
+    }.width('100%').padding(16)
+      .backgroundColor($r('app.color.surface')).borderRadius(22)
+      .border({ width: this.selected === item.id ? 1.5 : 0, color: $r('app.color.accent') })
+      .enabled(!this.busy && !this.commandPending).onClick(() => { this.chooseScene(item); })
+  }
+
+  @Builder
+  routingAndAccount() {
+    Column({ space: this.wide && this.shortWindow() ? 12 : 22 }) {
+      Column({ space: 10 }) {
+        if (this.choices.length > 1) {
+          Row({ space: 8 }) {
+            Text(this.tr('上网方式', 'Routing')).fontSize(15).fontWeight(FontWeight.Bold).layoutWeight(1)
+            Text(this.tr('自动', 'Auto')).fontSize(14).fontColor($r('app.color.ink_secondary'))
+            Toggle({ type: ToggleType.Switch, isOn: this.autoScene }).accessibilityText(this.tr('按当前网络自动选择场景', 'Choose the scenario automatically for this network'))
+              .onChange((on: boolean) => { this.setAutoScene(on); })
+          }.width('100%')
         }
-      }.width('100%').constraintSize({ maxWidth: this.wide ? (this.settings || this.diagnostics || this.sceneView ? 810 : 360) : 560 }).padding({ left: 20, right: 20, top: 24, bottom: 28 })
-    }.width('100%').height('100%').align(Alignment.Top).backgroundColor($r('app.color.canvas'))
-      .onAreaChange((_old: Area, area: Area) => {
-        const width = parseFloat(area.width.toString());
-        const height = parseFloat(area.height.toString());
-        if (width > 0) this.wide = width >= 700;
-        if (height > 0) this.dialSize = this.wide ? 112 : Math.min(216, Math.max(160, height * 0.26));
+        if (this.autoScene && this.choices.length > 1) {
+          Column({ space: 8 }) {
+            Text(this.tr('当前选择', 'Current selection')).fontSize(12).fontColor($r('app.color.ink_secondary'))
+            Text(this.currentSceneName() || this.tr('未选择场景', 'No scenario selected'))
+              .fontSize(17).fontWeight(FontWeight.Bold)
+            if (this.autoNote) {
+              Text(this.autoNote).fontSize(13).fontColor($r('app.color.ink_secondary'))
+            }
+            Row() {
+              Text(this.scenesExpanded ? this.tr('收起场景', 'Hide scenarios') : this.tr('展开场景 · 手动调整', 'Show scenarios · Adjust manually'))
+                .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+              Blank()
+              Text(this.scenesExpanded ? '⌃' : '⌄').fontSize(15).fontColor($r('app.color.accent'))
+                .accessibilityLevel('no')
+            }.width('100%')
+          }.width('100%').padding(16)
+            .alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface')).borderRadius(22)
+            .accessibilityGroup(true)
+            .accessibilityDescription(this.scenesExpanded ? this.tr('已展开', 'Expanded') : this.tr('已收起', 'Collapsed'))
+            .onClick(() => { this.scenesExpanded = !this.scenesExpanded; })
+        }
+        if (!this.autoScene || this.scenesExpanded || this.choices.length === 1) {
+          ForEach(this.choices, (item: RoutingChoice) => {
+            this.routingCard(item)
+          }, (item: RoutingChoice) => item.id)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+      if (this.accounts.length) {
+        Column({ space: 10 }) {
+          Text(this.tr('账号', 'Account')).fontSize(15).fontWeight(FontWeight.Bold)
+          ForEach(this.accounts, (item: AccountChoice) => {
+            this.accountCard(item)
+          }, (item: AccountChoice) => item.id + item.user)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }
+    }.width('100%')
+      .onAreaChange((_old: Area, size: Area) => {
+        const height = parseFloat(size.height.toString());
+        if (height > 0) this.homeRoutingHeight = height;
       })
+  }
+
+  @Builder
+  accountEditor() {
+    Column({ space: 14 }) {
+      Text(this.accounts.find((item: ScenarioChoice) => item.id === this.accountID)?.name || this.tr('VPN 账号', 'VPN Account')).fontSize(20).fontWeight(FontWeight.Bold)
+      if (this.phase !== '未连接') { Text(this.tr('断开连接后才能修改账号。', 'Disconnect to change the account.')).fontSize(14) }
+      Text(this.tr('用户名', 'Username')).fontWeight(FontWeight.Medium)
+      TextInput({ placeholder: this.tr('用户名', 'Username'), text: this.username }).enabled(this.phase === '未连接' && !this.busy).onChange((v: string) => { this.username = v; })
+      Text(this.tr('密码', 'Password')).fontWeight(FontWeight.Medium)
+      TextInput({ placeholder: this.tr('密码', 'Password'), text: this.password }).type(InputType.Password).enabled(this.phase === '未连接' && !this.busy)
+        .onChange((v: string) => { this.password = v; })
+      Text(this.tr('账号和密码仅保存在此设备上。', 'The username and password stay on this device only.')).fontSize(13).fontColor($r('app.color.ink_secondary'))
+      Row({ space: 12 }) {
+        if (this.wide) {
+          Blank()
+          Button(this.tr('取消', 'Cancel')).enabled(!this.busy).onClick(() => { this.closeAccount(); })
+        }
+        Button(this.tr('保存账号', 'Save Account')).width(this.wide ? 120 : '100%').enabled(!this.busy && !!this.username.trim() && !!this.password && this.phase === '未连接')
+          .onClick(() => { this.saveAccount(); })
+      }.width('100%')
+      if (this.notice) { Text(this.notice) }
+    }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
+  }
+
+  private settingsTitle(): string {
+    if (this.settingsGroup === 'location') return this.tr('地点场景', 'Location Scenarios');
+    if (this.sceneView) return this.tr('场景出口', 'Scenario Exits');
+    if (this.dataUse) return this.tr('数据使用说明', 'How XDial Uses Data');
+    if (this.diagnostics) return this.tr('诊断信息', 'Diagnostics');
+    if (!this.wide) return this.tr('设置', 'Settings');
+    return this.settingsGroup === 'config' ? this.tr('配置', 'Configuration') : this.tr('通用', 'General');
+  }
+
+  @Builder
+  sidebarItem(group: string, glyph: string, label: string) {
+    Row({ space: 12 }) {
+      Text(glyph).width(24).textAlign(TextAlign.Center).fontSize(20)
+      Text(label).layoutWeight(1).fontSize(16)
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 12, right: 12 })
+      .foregroundColor(this.settingsGroup === group ? $r('app.color.surface') : $r('app.color.ink'))
+      .backgroundColor(this.settingsGroup === group ? $r('app.color.accent') : Color.Transparent)
+      .accessibilityGroup(true).accessibilityText(label)
+      .accessibilityDescription(this.settingsGroup === group ? this.tr('已选择', 'Selected') : '')
+      .enabled(!this.busy)
+      .onClick(() => {
+        this.cancelSavePlace();
+        this.sceneView = undefined;
+        this.dataUse = false;
+        this.notice = '';
+        this.settingsGroup = group;
+        this.diagnostics = group === 'diag';
+      })
+  }
+
+  @Builder
+  wideSettings() {
+    Stack() {
+      Column().width('100%').height('100%').backgroundColor('#55000000')
+      Row() {
+        Scroll() {
+          Column({ space: 8 }) {
+            Text(this.tr('设置', 'Settings')).fontSize(15).fontColor($r('app.color.ink_secondary'))
+              .padding({ left: 12, top: 12, bottom: 4 }).width('100%')
+            this.sidebarItem('general', '⚙', this.tr('通用', 'General'))
+            this.sidebarItem('location', '⌖', this.tr('地点场景', 'Location Scenarios'))
+            this.sidebarItem('diag', 'ⓘ', this.tr('诊断信息', 'Diagnostics'))
+            Text(this.tr('线路与规则', 'Lines & Rules')).fontSize(15).fontColor($r('app.color.ink_secondary'))
+              .padding({ left: 12, top: 18, bottom: 4 }).width('100%')
+            this.sidebarItem('config', '☷', this.tr('配置', 'Configuration'))
+          }.width('100%').padding(14).alignItems(HorizontalAlign.Start)
+        }.width('25%').constraintSize({ minWidth: 156, maxWidth: 235 }).height('100%')
+          .align(Alignment.Top).backgroundColor($r('app.color.surface_muted'))
+        Divider().vertical(true).color($r('app.color.hairline')).height('100%')
+        Column({ space: 14 }) {
+          Row({ space: 8 }) {
+            if (this.sceneView || this.dataUse || this.settingsGroup === 'location') {
+              Button('‹').type(ButtonType.Circle).width(44).height(44)
+                .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+                .accessibilityText(this.tr('返回', 'Back')).enabled(!this.busy)
+                .onClick(() => { this.onBackPress(); })
+            } else { Blank().width(44) }
+            Text(this.settingsTitle()).layoutWeight(1).fontSize(18).fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+            Button(this.tr('完成', 'Done')).type(ButtonType.Capsule).height(44)
+              .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+              .enabled(!this.busy).onClick(() => { this.closeSettings(); })
+          }.width('100%').padding({ left: 12, right: 12, top: 10 })
+          Scroll() {
+            Column({ space: 12 }) {
+              if (this.diagnostics) {
+                Button(this.tr('分享诊断', 'Share diagnostics'))
+                  .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+                  .onClick(() => { this.shareDiagnostics(); })
+              }
+              this.settingsDetail()
+            }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 24 })
+          }.width('100%').layoutWeight(1).align(Alignment.Top)
+        }.layoutWeight(1).height('100%')
+      }.width('92%').height('90%').constraintSize({ maxWidth: 1024 }).borderRadius(28)
+        .clip(true).backgroundColor($r('app.color.canvas'))
+    }.width('100%').height('100%')
+  }
+
+  build() {
+    Stack() {
+      Scroll() {
+        Column({ space: 12 }) {
+          Row() {
+            if (this.accountID || (this.settings && !this.wide)) {
+              Button(this.accountID ? this.tr('取消', 'Cancel') : this.tr('返回', 'Back'))
+                .type(ButtonType.Normal).borderRadius(16)
+                .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+                .enabled(!this.busy).onClick(() => { this.onBackPress(); })
+              Text(this.accountID ? this.tr('账号', 'Account') : this.settingsTitle())
+                .fontSize(18).fontWeight(FontWeight.Bold).layoutWeight(1).textAlign(TextAlign.Center)
+              if (!this.accountID && this.diagnostics) {
+                Button(this.tr('分享诊断', 'Share diagnostics'))
+                  .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+                  .onClick(() => { this.shareDiagnostics(); })
+              } else { Blank().width(72) }
+            } else {
+              Text('XDial').fontSize(22).fontWeight(FontWeight.Bold).layoutWeight(1)
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.gearshape')).fontSize(20).fontColor([$r('app.color.accent')])
+              }.width(44).height(44).accessibilityText(this.tr('设置', 'Settings'))
+                .backgroundColor($r('app.color.surface'))
+                .enabled(!this.busy).onClick(() => { this.settingsGroup = 'general'; this.settings = true; })
+            }
+          }.width('100%').onAreaChange((_old: Area, size: Area) => {
+            const height = parseFloat(size.height.toString());
+            if (height > 0 && !this.accountID && (!this.settings || this.wide)) this.homeHeaderHeight = height;
+          })
+          if (this.accountID) {
+            this.accountEditor()
+          } else if (this.settings && !this.wide) {
+            this.settingsDetail()
+          } else {
+            if (this.wide) {
+              Row({ space: 32 }) {
+                Column() { this.connectionHero() }.layoutWeight(1)
+                Column() { this.routingAndAccount() }.layoutWeight(1)
+                  .padding({ top: this.shortWindow() ? 10 : 26 })
+              }.width('100%').alignItems(VerticalAlign.Top)
+            } else {
+              Column({ space: 22 }) {
+                this.connectionHero()
+                this.routingAndAccount()
+              }.width('100%')
+            }
+            if (this.notice && !this.settings) {
+              Text(this.notice).width('100%').fontSize(14)
+                .onAreaChange((_old: Area, size: Area) => {
+                  const height = parseFloat(size.height.toString());
+                  if (height > 0) this.homeNoticeHeight = height;
+                })
+            }
+          }
+        }.width('100%').constraintSize({ maxWidth: this.wide ? (this.accountID ? 560 : 1080) : 560 })
+          .padding({ left: this.wide ? 32 : 20, right: this.wide ? 32 : 20,
+            top: this.homeTop(), bottom: 28 })
+          .onAreaChange((_old: Area, size: Area) => {
+            const height = parseFloat(size.height.toString());
+            if (height > 0) this.homeContentHeight = height;
+          })
+      }.width('100%').height('100%').align(Alignment.Top)
+        // Trailing padding alone should not turn a complete homepage into a scrollable one.
+        .enableScrollInteraction(this.settings || !!this.accountID || this.homeContentHeight - 28 > this.homeHeight)
+        .onAreaChange((_old: Area, size: Area) => {
+          const width = parseFloat(size.width.toString());
+          const height = parseFloat(size.height.toString());
+          if (width > 0) this.wide = width >= 700;
+          if (height > 0) this.homeHeight = height;
+        })
+        .accessibilityLevel(this.wide && this.settings && !this.accountID ? 'no-hide-descendants' : 'auto')
+      if (this.wide && this.settings && !this.accountID) { this.wideSettings() }
+    }.width('100%').height('100%').backgroundColor($r('app.color.canvas'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 }

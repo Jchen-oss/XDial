@@ -70,6 +70,12 @@ export function acknowledge(dir: string, token: string): void {
   if (requested(dir) === token) write(ownerPath(dir, token), process.pid.toString());
 }
 
+// The extension writes this marker only after the tunnel starts. The timestamp
+// survives reopening the UI and never includes time spent waiting for VPN setup.
+export function sessionConnectedAt(dir: string, token: string): number {
+  try { return fileIo.statSync(ownerPath(dir, token)).mtime * 1000; } catch (e) { return 0; }
+}
+
 // Only a running core acknowledges ownership after the system TUN starts.
 export async function sessionState(dir: string, token: string): Promise<string> {
   if (!token) return '未连接';
