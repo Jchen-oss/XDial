@@ -39,6 +39,8 @@ export function dataUseSections(en: boolean): NoticeSection[] {
           'Name resolution: while connected, DNS queries go to the current network\'s DNS, a public DNS or the DNS your company VPN provides, according to your configuration.'),
         t('规则文件：配置引用的规则文件在缺少缓存时下载；也可以在设置中导入离线规则文件。规则地址由你或你的服务提供方给出，地址里带的令牌会随请求发给该地址的服务方。',
           'Rule files: rule files your configuration refers to are downloaded when no cached copy exists; you can also import offline rule files in Settings. These addresses come from you or your provider; any token in an address is sent to the service at that address.'),
+        t('出口检测：在诊断页主动检测时，XDial 通过当前场景的线路访问 Amazon Check IP 或 Cloudflare，读取线路的公网 IP。请求不含账号或配置。',
+          'Egress checks: when you start a check in Diagnostics, XDial contacts Amazon Check IP or Cloudflare through the active lines to read their public IP addresses. Requests carry no account or configuration.'),
         t('网络出口地区：只有在没连接 VPN、已开启「自动」、并且某个场景设置了按地区选择时，才会向 Apple 或 Cloudflare 查询这个网络出口所在的国家或地区。请求只带固定地址，不含你的账号或配置。',
           'Exit region: only when no VPN is connected, Auto is on and a scenario is set to be chosen by region, XDial asks Apple or Cloudflare which country or region this network exits from. The request carries no account or configuration.'),
         t('Wi-Fi 名称：自动选择场景时，在设备上读取当前 Wi-Fi 名称并与你设置的场景条件比对，不会上传。',

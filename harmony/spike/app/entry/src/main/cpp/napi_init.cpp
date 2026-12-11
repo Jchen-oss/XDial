@@ -219,6 +219,16 @@ std::string RunCore(const std::string &op, const std::string &a, const std::stri
         }
         return "{\"ok\":true,\"value\":\"stack logged, bytes=" + std::to_string(st.size()) + "\"}";
     }
+    if (op == "egress_probe") {
+        Fn1 probe = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_mu);
+            if (LoadCore()) probe = reinterpret_cast<Fn1>(dlsym(g_core.handle, "xd_egress_probe"));
+        }
+        // The core leases the running outbound. Do not hold the bridge mutex
+        // while the network probe runs, so session and recovery calls can proceed.
+        return probe ? TakeString(probe(a.c_str())) : R"({"ok":false,"message":"egress probe unavailable"})";
+    }
     std::lock_guard<std::mutex> lock(g_mu);
     if (op == "probe") { return Probe(a); }
     if (!LoadCore()) { return "{\"ok\":false,\"message\":\"" + JsonEscape(g_core.error) + "\"}"; }

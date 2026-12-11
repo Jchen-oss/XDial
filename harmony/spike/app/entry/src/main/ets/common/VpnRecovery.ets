@@ -6,6 +6,7 @@ import { atomicWrite } from './ProfileStore';
 import { appendStatus, call, collectNetwork } from './CoreBridge';
 import { clearPendingReconnect, noticeDisconnect } from './Notices';
 import { AUTO_RECONNECT, readFlag } from './Prefs';
+import { clearProbeFiles, ConnectionEventKind, recordConnection, TimelineWriter } from './ConnectionDiagnostics';
 
 function intentPath(dir: string): string { return dir + '/vpn-request'; }
 function ownerPath(dir: string, token: string): string { return dir + '/vpn-owner-' + token; }
@@ -24,12 +25,14 @@ let stoppingToken = '';
 const START_TIMEOUT_MS = 45000;
 export async function stopRequest(dir: string, bundle: string, token: string): Promise<void> {
   stoppingToken = token;
+  recordConnection(dir, TimelineWriter.App, ConnectionEventKind.Disconnect);
   try {
     // A request awaiting system authorization may never get a response.
     if (fileIo.accessSync(ownerPath(dir, token))) {
       await vpnExtension.stopVpnExtensionAbility(vpnWant(bundle, token));
     }
     endRequest(dir, token);
+    recordConnection(dir, TimelineWriter.App, ConnectionEventKind.Disconnected);
     // A manual disconnect cancels a pending "reconnected" notice, as on iOS.
     clearPendingReconnect(dir);
   } finally { stoppingToken = ''; }
@@ -42,10 +45,11 @@ export function publishScenario(dir: string, token: string, scenario: string): v
   }
 }
 
-export function beginRequest(dir: string): string {
+export function beginRequest(dir: string, onOpen: boolean = false): string {
   const token = util.generateRandomUUID();
   clearPendingReconnect(dir);
   write(intentPath(dir), token);
+  recordConnection(dir, TimelineWriter.App, onOpen ? ConnectionEventKind.ConnectOnOpen : ConnectionEventKind.Connect);
   return token;
 }
 
@@ -60,6 +64,7 @@ export function endRequest(dir: string, token: string): void {
   if (fileIo.accessSync(owner)) fileIo.unlinkSync(owner);
   const traffic = trafficPath(dir, token);
   if (fileIo.accessSync(traffic)) fileIo.unlinkSync(traffic);
+  clearProbeFiles(dir, token);
 }
 
 // Cumulative byte counters the extension publishes once a second for the UI.
@@ -85,6 +90,7 @@ export async function sessionState(dir: string, token: string): Promise<string> 
   } catch (e) {
     if (requested(dir) === token && Date.now() - fileIo.statSync(intentPath(dir)).mtime * 1000 > START_TIMEOUT_MS) {
       endRequest(dir, token);
+      recordConnection(dir, TimelineWriter.App, ConnectionEventKind.ConnectTimeout);
       appendStatus(dir, '[host] VPN startup timed out before acknowledgement');
       return '未连接';
     }
@@ -112,6 +118,7 @@ export function watchRecovery(dir: string, bundle: string): () => void {
         // UI shows the real state instead of waiting for a restart that never comes.
         const pid = Number(fileIo.readTextSync(ownerPath(dir, token)));
         if (await call('session_alive', '', '', '', pid) !== 'yes' && stoppingToken !== token && requested(dir) === token) {
+          recordConnection(dir, TimelineWriter.App, ConnectionEventKind.ProcessExited);
           appendStatus(dir, '[host] VPN exited, auto reconnect off; pid=' + pid.toString());
           endRequest(dir, token);
           await noticeDisconnect(dir, false);
@@ -121,6 +128,7 @@ export function watchRecovery(dir: string, bundle: string): () => void {
         const network = facts.ifname && facts.dns.length ? JSON.stringify([facts.ifname, facts.dns]) : '';
         const deadPid = await call('recovery_attempt', ownerPath(dir, token), network);
         if (/^[0-9]+$/.test(deadPid) && !closed && stoppingToken !== token && requested(dir) === token) {
+          recordConnection(dir, TimelineWriter.App, ConnectionEventKind.Reconnect);
           appendStatus(dir, '[host] restarting VPN after exit of pid=' + deadPid);
           await noticeDisconnect(dir, true);
           await vpnExtension.startVpnExtensionAbility(vpnWant(bundle, token));

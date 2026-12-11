@@ -41,6 +41,10 @@
       "value": "#1D2123"
     },
     {
+      "name": "warning",
+      "value": "#E0B265"
+    },
+    {
       "name": "danger",
       "value": "#FF6B5E"
     }

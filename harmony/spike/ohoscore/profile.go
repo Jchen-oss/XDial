@@ -28,6 +28,14 @@ func xd_profile(operation, data, argument *C.char) *C.char {
 			return result("", err)
 		}
 		return result("", libbox.ImportOfflineRuleSet(raw, input.ID, input.Key, input.Base, content))
+	case "line_edit":
+		return result(editProfileResource(raw, arg, "lines", false))
+	case "rule_edit":
+		return result(editProfileResource(raw, arg, "rule_sets", false))
+	case "line_delete":
+		return result(editProfileResource(raw, arg, "lines", true))
+	case "rule_delete":
+		return result(editProfileResource(raw, arg, "rule_sets", true))
 	case "vpn_account":
 		var input struct{ ID, Username, Password string }
 		if json.Unmarshal([]byte(arg), &input) != nil || input.ID == "" || (input.Username == "") != (input.Password == "") {

@@ -13,9 +13,18 @@ export class RoutingChoice extends ScenarioChoice {
 }
 export class RuleBinding { line_id?: string; }
 export class ProfileResource extends ScenarioChoice { type: string = ''; enabled: boolean = false; }
-export class VPNLine extends ProfileResource { vpn_username?: string; vpn_password?: string; }
+export class VPNLine extends ProfileResource {
+  vpn_server?: string;
+  vpn_username?: string;
+  vpn_password?: string;
+  ss_server?: string;
+  ss_port?: number;
+  ss_method?: string;
+  ss_password?: string;
+}
 export class ProfileRule extends ProfileResource {
   url?: string;
+  format?: string;
   domains?: string[];
   cidrs?: string[];
 }

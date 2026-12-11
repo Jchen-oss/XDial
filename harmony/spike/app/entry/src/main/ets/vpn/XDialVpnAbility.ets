@@ -9,6 +9,8 @@ import { atomicWrite, readProfile, profileAction, ProfileView, RoutingChoice } f
 import { acknowledge, endRequest, publishScenario, requested, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
 import { noticeDisconnect, noticeReconnected, noticeScenario } from '../common/Notices';
 import { NETWORK_RECONNECT, readFlag } from '../common/Prefs';
+import { clearProbeFiles, ConnectionEventKind, EgressProbeResult, probeResultPath, readProbeRequest,
+  recordConnection, TimelineWriter } from '../common/ConnectionDiagnostics';
 
 const TUN_ADDRESS: string = '198.18.0.1';
 const TUN_PREFIX: number = 15;
@@ -40,6 +42,44 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private selectionCommitted: boolean = false;
   private switchedScenario: string = '';
 
+  private probeBusy: boolean = false;
+  private completedProbe: string = '';
+  private probeEpoch: number = 0;
+
+  private record(kind: ConnectionEventKind): void {
+    recordConnection(this.context.filesDir, TimelineWriter.Tunnel, kind);
+  }
+
+  private invalidateEgress(dir: string): void {
+    this.probeEpoch++;
+    clearProbeFiles(dir, this.token);
+  }
+
+  private async publishEgress(dir: string, profile: string): Promise<void> {
+    if (this.probeBusy || this.closed || requested(dir) !== this.token) return;
+    const id = readProbeRequest(dir, this.token);
+    if (!id || this.completedProbe === id) return;
+    const epoch = this.probeEpoch;
+    this.probeBusy = true;
+    try {
+      const scenario = (JSON.parse(profile) as ProfileView).active_scenario_id;
+      const reply = parseResult(await call('egress_probe', profile));
+      const snapshot = reply.ok ? JSON.parse(reply.value) as EgressProbeResult : new EgressProbeResult();
+      if (this.closed || epoch !== this.probeEpoch || requested(dir) !== this.token || readProbeRequest(dir, this.token) !== id) return;
+      snapshot.id = id;
+      snapshot.scenario = scenario;
+      snapshot.at = Date.now();
+      snapshot.unavailable = !reply.ok;
+      atomicWrite(probeResultPath(dir, this.token), JSON.stringify(snapshot));
+      this.completedProbe = id;
+      this.record(ConnectionEventKind.Probe);
+    } catch (e) {
+      this.completedProbe = id;
+    } finally {
+      this.probeBusy = false;
+    }
+  }
+
   // The UI runs in another process and cannot reach this core, so publish totals.
   private async publishTraffic(dir: string): Promise<void> {
     try {
@@ -58,6 +98,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private async endSession(reason: string): Promise<void> {
     const dir = this.context.filesDir;
     this.log(reason);
+    this.record(ConnectionEventKind.Disconnected);
     this.closed = true;
     endRequest(dir, this.token);
     await noticeDisconnect(dir, false);
@@ -82,6 +123,8 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
         if (this.closed || requested(dir) !== this.token) return;
         if (!facts.ifname || !facts.dns.length || facts.dns.includes(TUN_DNS)) {
           if (!this.underlayLost) {
+            this.invalidateEgress(dir);
+            this.record(ConnectionEventKind.UnderlayLost);
             if (!readFlag(dir, NETWORK_RECONNECT, true)) {
               await this.endSession('underlay unavailable, network reconnect off');
               return;
@@ -101,6 +144,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
             if (!started.ok) return;
             this.underlayLost = false;
             last = key;
+            this.record(ConnectionEventKind.UnderlayRestored);
             this.log('session restored after underlay loss');
             await noticeReconnected(dir, scenarioLabel(profile));
           } finally {
@@ -108,7 +152,11 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           }
           return;
         }
-        if (!switching && key === last) return;
+        if (!switching && key === last) {
+          // Probes use the live configuration without delaying network monitoring.
+          this.publishEgress(dir, profile);
+          return;
+        }
         try {
           facts.index = Number(await call('ifindex', facts.ifname));
           if (facts.index <= 0) throw new Error('底层接口不可用');
@@ -123,6 +171,8 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           }
           const committed = parseResult(await call('finish_switch', 'commit'));
           if (!committed.ok) throw new Error('候选配置提交失败');
+          this.invalidateEgress(dir);
+          if (!switching) this.record(ConnectionEventKind.NetworkChanged);
           if (switching) publishScenario(dir, this.token, (JSON.parse(next) as ProfileView).active_scenario_id);
           profile = next;
           last = key;
@@ -133,6 +183,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
           }
         } catch (e) {
           if (switching) {
+            this.record(ConnectionEventKind.SceneSwitchFailed);
             this.log('场景切换失败：' + (e as Error).message);
             if (fileIo.accessSync(dir + '/' + candidate)) fileIo.unlinkSync(dir + '/' + candidate);
           }
@@ -151,6 +202,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       return;
     }
     this.selectionCommitted = false;
+    this.record(ConnectionEventKind.SceneChanged);
     this.log('场景切换成功');
     noticeScenario(dir, this.switchedScenario);
   }
@@ -165,9 +217,12 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       vpnExtension.stopVpnExtensionAbility(want).catch((e: Error) => this.log(e.message));
       return;
     }
+    this.invalidateEgress(this.context.filesDir);
+    this.record(ConnectionEventKind.Prepare);
     this.startSelected().catch((e: Error) => {
       this.log(`connect failed: ${JSON.stringify(e)} ${e?.message ?? ''}`);
       if (!this.closed) {
+        if (requested(this.context.filesDir) === this.token) this.record(ConnectionEventKind.ConnectFailed);
         vpnExtension.stopVpnExtensionAbility(want).catch((err: Error) => this.log('stop failed: ' + err.message));
       }
     });
@@ -220,6 +275,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     const fd = await vpn.create(vpnConfig);
     this.tunFd = fd;
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
+    this.record(ConnectionEventKind.TunnelCreated);
     this.log(`vpn.create fd=${fd}`);
     await call('route_probe', '', '', '', fd);
     const dns = JSON.stringify(collectNetwork().dns);
@@ -228,6 +284,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.closed || requested(this.context.filesDir) !== this.token) throw new Error('connection cancelled');
     publishScenario(this.context.filesDir, this.token, (JSON.parse(profile) as ProfileView).active_scenario_id);
     acknowledge(this.context.filesDir, this.token);
+    this.record(ConnectionEventKind.Connected);
     this.log('VPN session started');
     // Follows a restart after process loss; a fresh connect has nothing pending.
     await noticeReconnected(this.context.filesDir, scenarioLabel(profile));

@@ -1,5 +1,6 @@
 import { AutoPick, NetworkWatcher, SwitchGuard, lookupCountry, readSsid } from '../common/AutoScene';
 import { bundleManager, common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
@@ -14,11 +15,14 @@ import { dataUseIntro, dataUseSections, NoticeSection } from '../common/DataUse'
 import { clearPendingReconnect } from '../common/Notices';
 import { AUTO_RECONNECT, CONNECT_ON_OPEN, NETWORK_RECONNECT, NOTIFY_DISCONNECT, NOTIFY_SCENARIO, readFlag, readLanguage, writeFlag, writeLanguage, AUTO_SCENE } from '../common/Prefs';
 
+import { ConnectionEvent, ConnectionEventKind, EgressProbeResult, EgressReading, PROBE_PREFIX,
+  TIMELINE_PREFIX, probeRequestPath, readProbeRequest, readProbeResult, recentConnectionEvents,
+  recordConnection, TimelineWriter } from '../common/ConnectionDiagnostics';
 import { beginRequest, endRequest, requested, sessionConnectedAt, sessionState, stopRequest, TrafficSample, trafficPath, vpnWant } from '../common/VpnRecovery';
 
 // Files the reset removes. The sealed profile key and user preferences stay, as on iOS.
 const RESET_NAMES: string[] = ['profile.sealed', 'vpn-status.log', 'notice-pending-reconnect', LOCATION_PLACES];
-const RESET_PREFIXES: string[] = ['profile.sealed.', 'candidate-', 'vpn-scene-', 'vpn-owner-', 'vpn-traffic-'];
+const RESET_PREFIXES: string[] = ['profile.sealed.', 'candidate-', 'vpn-scene-', 'vpn-owner-', 'vpn-traffic-', PROBE_PREFIX, TIMELINE_PREFIX];
 
 class ResourceChoice extends ScenarioChoice { enabled: boolean = false; }
 // Username is empty until both credentials are saved, matching the Apple "未登录" state.
@@ -27,7 +31,7 @@ class RuleSummary extends ProfileResource { domains: number = 0; cidrs: number =
 class ResourceRowArgs {
   title: string = '';
   subtitle: string = '';
-  glyph: string = '';
+  icon: Resource | string = $r('sys.symbol.circle');
   tint: Resource = $r('app.color.accent');
   enabled: boolean = true;
   disclosure?: boolean;
@@ -39,11 +43,38 @@ class RowArgs {
   active: boolean = true;
   action: () => void = () => {};
   glyph?: string;
+  icon?: Resource;
   hideChevron?: boolean;
 }
 class ToggleArgs { title: string = ''; on: boolean = false; change: (on: boolean) => void = () => {}; }
 class NoteArgs { text: string = ''; }
-class ExitArgs { title: string = ''; line: string = ''; rule: string = ''; }
+class ExitArgs { title: string = ''; line: string = ''; rule: string = ''; active: boolean = true; }
+class SceneExitEdit { rule: string = ''; line: string = ''; }
+class EditorValueArgs { label: string = ''; value: string = ''; picker?: boolean; }
+class ResourceDraft {
+  id: string = '';
+  type: string = '';
+  creating: boolean = false;
+  enabled: boolean = true;
+  name: string = '';
+  server: string = '';
+  port: string = '';
+  username: string = '';
+  password: string = '';
+  method: string = '';
+  url: string = '';
+  format: string = 'auto';
+  domains: string = '';
+  cidrs: string = '';
+}
+class ResourceField {
+  label: string = '';
+  value: string = '';
+  change: (value: string) => void = () => {};
+  type?: InputType;
+  multiline?: boolean;
+  placeholder?: string;
+}
 class SceneConditions { ssids: string[] = []; countries: string[] = []; }
 
 class OfflineRule extends ScenarioChoice { cache_key: string = ''; state: string = ''; }
@@ -79,8 +110,20 @@ struct Index {
   @State shortSettings: boolean = false;
   @State connectOnOpen: boolean = false;
   @State diagnostics: boolean = false;
+  @State diagnosticsText: string = '';
+  @State diagnosticsError: string = '';
+  private lastConnectionError: string = '';
+  @State egressPending: boolean = false;
+  private egressRequest: string = '';
+  private egressToken: string = '';
+  private egressStarted: number = 0;
+  private egressError: string = '';
+  private diagnosticsKey: string = '';
   @State commandPending: boolean = false;
   @State settingsGroup: string = '';
+  @State resourceGroup: string = '';
+  @State resourceDraft: ResourceDraft | undefined = undefined;
+  private resourceScroller: Scroller = new Scroller();
   private settingsScroller: Scroller = new Scroller();
   @State lang: string = 'zh';
   @State autoReconnect: boolean = true;
@@ -104,6 +147,9 @@ struct Index {
   private locationSurvey: boolean = false;
   private placeSaveRevision: number = 0;
   private backgroundAttempted: boolean = false;
+  @State sceneExitEdits: SceneExitEdit[] = [];
+  private savedSsids: string = '';
+  private savedCountries: string = '';
   @State draftSsids: string = '';
   @State draftCountries: string = '';
   private watcher: NetworkWatcher = new NetworkWatcher();
@@ -147,7 +193,7 @@ struct Index {
       AppStorage.setOrCreate<boolean>('launchPreferenceApplied', true);
       if (this.connectOnOpen && !requested(dir)) {
         this.phase = '未连接';
-        this.toggle();
+        this.toggle(true);
       }
     }
     this.refreshChoices().then(() => { this.autoSurvey(); })
@@ -394,7 +440,10 @@ struct Index {
       const phase = await sessionState(dir, token);
       const current = requested(dir);
       if (generation !== this.generation || this.commandPending || (current !== token && (current || phase !== '未连接'))) return;
-      if (phase === '未连接' && this.phase === '正在连接') this.notice = this.tr('连接未建立，请检查配置和 VPN 授权', 'The connection was not established. Check your configuration and VPN permission.');
+      if (phase === '未连接' && this.phase === '正在连接') {
+        this.lastConnectionError = 'not-established';
+        this.notice = this.diagnosticConnectionError();
+      }
       const phaseChanged = this.phase !== phase;
       this.phase = phase;
       if (phaseChanged || (this.locationMatch && this.locationExpires <= Date.now())) this.reconcileLocation();
@@ -411,6 +460,8 @@ struct Index {
       } else {
         this.connectedSeconds = -1;
       }
+      if (phaseChanged && phase === '已连接') this.lastConnectionError = '';
+      if (this.diagnostics) this.refreshDiagnostics();
     } catch (e) {
       if (generation === this.generation) this.phase = '读取中';
     } finally {
@@ -731,10 +782,18 @@ struct Index {
     try {
       const raw = await readProfile(this.ctx.filesDir);
       this.sceneView = JSON.parse(await profileAction('scene_view', raw, id)) as SceneView;
-      await this.loadConditions(raw, id);
+      this.sceneExitEdits = [];
+      if (creating) {
+        this.draftSsids = '';
+        this.draftCountries = '';
+      } else {
+        await this.loadConditions(raw, id);
+      }
       this.nameAction = creating ? 'create' : '';
-      this.draftName = '';
+      this.draftName = creating ? '' : this.sceneView.scenario.name;
       this.notice = '';
+      if (this.resourceGroup) this.resourceScroller.scrollEdge(Edge.Top);
+      else this.settingsScroller.scrollEdge(Edge.Top);
     } catch (e) { this.notice = this.tr('无法读取场景配置', 'Unable to read the scenario configuration'); }
     finally { this.busy = false; }
   }
@@ -743,75 +802,128 @@ struct Index {
     const found = JSON.parse(await profileAction('scene_conditions', raw, id)) as SceneConditions;
     this.draftSsids = found.ssids.join('\n');
     this.draftCountries = found.countries.join(' ');
+    this.savedSsids = this.draftSsids;
+    this.savedCountries = this.draftCountries;
   }
 
-  private async saveConditions(): Promise<void> {
-    const dir = this.ctx.filesDir;
-    if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
-    const id = this.sceneView.scenario.id;
-    this.busy = true;
-    let saved = false;
-    try {
-      const raw = await readProfile(dir);
-      const next = await profileAction('scene_conditions_edit', raw, JSON.stringify({ id: id, ssids: this.draftSsids, countries: this.draftCountries }));
-      if (requested(dir)) throw new Error('session started');
-      await saveProfile(dir + '/profile.sealed', next);
-      await this.loadConditions(next, id);
-      await this.refreshChoices();
-      this.notice = this.tr('已保存', 'Saved');
-      saved = true;
-    } catch (e) {
-      this.notice = this.tr('无法保存：名称或地区代码无效，或已被其他场景使用', 'Could not save: a name or region code is invalid, or already used by another scenario');
-    } finally { this.busy = false; }
-    if (saved) this.autoSurvey();
+  private canSaveScene(): boolean {
+    return this.canEditResources() && !!this.sceneView && !!this.draftName.trim();
   }
 
-  private async editScene(action: string, rule: string = '', line: string = '', name: string = ''): Promise<void> {
+  private async saveScene(deleting: boolean = false): Promise<void> {
     const dir = this.ctx.filesDir;
-    if (!this.sceneView || this.busy || requested(dir) || this.commandPending) return;
-    const id = this.sceneView.scenario.id;
+    const original = this.sceneView;
+    if (!original || !this.canEditResources() || requested(dir) || (!deleting && !this.draftName.trim())) return;
+    const creating = this.nameAction === 'create';
+    const name = this.draftName.trim();
+    const ssids = this.draftSsids;
+    const countries = this.draftCountries;
+    const exits = this.sceneExitEdits;
     this.busy = true;
     try {
-      const raw = await readProfile(dir);
-      const cmd = JSON.stringify({ action: action, id: id, rule_id: rule, line_id: line, name: name });
-      const next = await profileAction('scene_edit', raw, cmd);
-      const view = JSON.parse(next) as ProfileView;
-      const target = action === 'create' ? view.scenarios[view.scenarios.length - 1].id :
-        (action === 'delete' ? view.active_scenario_id : id);
-      const updated = JSON.parse(await profileAction('scene_view', next, target)) as SceneView;
+      let next = await readProfile(dir);
+      let id = original.scenario.id;
+      if (deleting || creating || name !== original.scenario.name) {
+        next = await profileAction('scene_edit', next, JSON.stringify({
+          action: deleting ? 'delete' : (creating ? 'create' : 'rename'), id: id, name: name,
+          line_id: creating ? this.sceneExit('', 'direct') : ''
+        }));
+        if (creating) {
+          const profile = JSON.parse(next) as ProfileView;
+          id = profile.scenarios[profile.scenarios.length - 1].id;
+        }
+      }
+      if (!deleting) {
+        for (const exit of exits) {
+          if (creating && !exit.rule) continue;
+          next = await profileAction('scene_edit', next, JSON.stringify({
+            action: exit.rule ? (exit.line ? 'bind' : 'unbind') : 'default',
+            id: id, rule_id: exit.rule, line_id: exit.line
+          }));
+        }
+        if (creating ? !!(ssids.trim() || countries.trim()) : ssids !== this.savedSsids || countries !== this.savedCountries) {
+          next = await profileAction('scene_conditions_edit', next, JSON.stringify({
+            id: id, ssids: ssids, countries: countries
+          }));
+        }
+      }
       if (requested(dir)) throw new Error('session started');
       await saveProfile(dir + '/profile.sealed', next);
-      this.sceneView = updated;
-      await this.loadConditions(next, updated.scenario.id);
+      this.sceneView = undefined;
+      this.sceneExitEdits = [];
       this.nameAction = '';
-      this.draftName = '';
-      await this.refreshChoices();
-      this.notice = this.tr('已保存', 'Saved');
-    } catch (e) { this.notice = action === 'delete' ? this.tr('无法删除当前场景或仍有自动选择条件的场景', 'Cannot delete the current scenario or one with auto-select conditions.') : this.tr('未能保存场景，请检查名称和出口', 'Could not save the scenario. Check the name and exit.'); }
-    finally { this.busy = false; }
+      if (this.resourceGroup) this.resourceScroller.scrollEdge(Edge.Top);
+      await this.refreshChoices().catch(() => {});
+      this.notice = deleting ? this.tr('已删除', 'Deleted') : this.tr('已保存', 'Saved');
+    } catch (e) {
+      this.notice = deleting ? this.tr('无法删除当前场景或仍有自动选择条件的场景', 'Cannot delete the current scenario or one with auto-select conditions.') :
+        this.tr('无法保存，请检查场景名称、出口和自动选择条件。', 'Could not save. Check the scenario name, exits and auto-select conditions.');
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private sceneExit(rule: string, fallback: string): string {
+    return this.sceneExitEdits.find((edit: SceneExitEdit) => edit.rule === rule)?.line ?? fallback;
+  }
+
+  private stageSceneExit(args: ExitArgs, line: string): void {
+    const edits = this.sceneExitEdits.filter((edit: SceneExitEdit) => edit.rule !== args.rule);
+    if (line !== args.line) edits.push({ rule: args.rule, line: line });
+    this.sceneExitEdits = edits;
+  }
+
+  private sceneExitOptions(args: ExitArgs): MenuElement[] {
+    const rule = this.sceneView?.rules.find((item: ResourceChoice) => item.id === args.rule);
+    const options = (this.sceneView?.lines || []).filter((item: ResourceChoice) => {
+      if (args.rule && !rule?.enabled) return false;
+      const line = this.lineLabels.find((candidate: ProfileResource) => candidate.id === item.id);
+      return item.enabled && (item.id === 'direct' || line?.type === 'vpn' || line?.type === 'shadowsocks');
+    }).map((item: ResourceChoice): MenuElement => ({
+      value: this.nameFor(this.sceneView?.lines || [], item.id),
+      action: () => { this.stageSceneExit(args, item.id); }
+    }));
+    if (args.rule) {
+      options.unshift({ value: this.tr('跟随默认', 'Use Default'), action: () => { this.stageSceneExit(args, ''); } });
+    }
+    return options;
+  }
+
+  private protectedRule(id: string): boolean {
+    return id === 'xdial-connectivity-direct' || id === 'xdial-connectivity-anyconnect';
   }
 
   private nameFor(items: ResourceChoice[], id: string): string {
     const item = items.find((entry: ResourceChoice) => entry.id === id);
+    if (id === 'direct' && (!item?.name || item.name === 'direct')) return this.tr('直连', 'Direct');
     return (item?.name || id) + (item && !item.enabled ? this.tr('（已停用）', ' (disabled)') : '');
   }
 
   @Builder
   exitRow(args: ExitArgs) {
-    Row({ space: 8 }) {
-      Text(args.title).layoutWeight(1)
-      Button(this.nameFor(this.sceneView?.lines || [], args.line)).type(ButtonType.Capsule)
-        .enabled(!this.busy && !this.commandPending && this.phase === '未连接')
-        .bindMenu((this.sceneView?.lines || []).filter((item: ResourceChoice) => item.enabled)
-          .map((item: ResourceChoice): MenuElement => ({ value: item.name || item.id,
-            action: () => { this.editScene(args.rule ? 'bind' : 'default', args.rule, item.id); } } as MenuElement)))
-    }.width('100%').constraintSize({ minHeight: 54 })
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        if (this.protectedRule(args.rule)) {
+          SymbolGlyph($r('sys.symbol.lock_shield_fill')).fontSize(16)
+            .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+        }
+        Text(args.title).fontSize(16).fontColor($r('app.color.ink')).layoutWeight(1)
+        Text(this.sceneExit(args.rule, args.line) ? this.nameFor(this.sceneView?.lines || [], this.sceneExit(args.rule, args.line)) :
+          this.tr('跟随默认', 'Use Default'))
+          .fontSize(15).fontColor($r('app.color.ink_secondary')).maxLines(2)
+          .constraintSize({ maxWidth: '45%' }).textAlign(TextAlign.End)
+        SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12)
+          .fontColor([$r('app.color.ink_secondary')]).accessibilityLevel('no')
+      }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+    }.width('100%').padding(0).backgroundColor(Color.Transparent).enabled(this.canEditResources() && args.active)
+      .bindMenu(this.sceneExitOptions(args))
   }
 
   onBackPress(): boolean {
     if (this.accountID) { if (!this.busy) this.closeAccount(); return true; }
     if (this.busy && this.settings) return true;
-    if (this.sceneView) { this.sceneView = undefined; this.notice = ''; return true; }
+    if (this.resourceGroup) { this.backFromResources(); return true; }
+    if (this.sceneView) { this.sceneView = undefined; this.nameAction = ''; this.notice = ''; return true; }
     if (this.dataUse) { this.dataUse = false; return true; }
     if (this.settingsGroup) {
       this.cancelSavePlace();
@@ -833,9 +945,117 @@ struct Index {
     this.settings = false;
   }
 
+  private closeResources(): void {
+    this.resourceDraft = undefined;
+    this.sceneView = undefined;
+    this.nameAction = '';
+    this.notice = '';
+    this.resourceGroup = '';
+  }
+
+  private backFromResources(): void {
+    if (this.busy) return;
+    if (this.resourceDraft || this.sceneView) {
+      this.resourceDraft = undefined;
+      this.sceneView = undefined;
+      this.nameAction = '';
+      this.notice = '';
+      this.resourceScroller.scrollEdge(Edge.Top);
+    } else {
+      this.closeResources();
+    }
+  }
+
+  private dismissResources(action: DismissSheetAction): void {
+    if (this.busy) return;
+    if (action.reason === DismissReason.PRESS_BACK && (this.resourceDraft || this.sceneView)) {
+      this.backFromResources();
+      return;
+    }
+    this.closeResources();
+    action.dismiss();
+  }
+
+  private canEditResources(): boolean {
+    return this.phase === '未连接' && !this.busy && !this.commandPending;
+  }
+
+  private async openResourceEditor(id: string = ''): Promise<void> {
+    if (!this.canEditResources()) return;
+    const draft = new ResourceDraft();
+    const lines = this.resourceGroup === 'lines';
+    this.notice = '';
+    if (!id) {
+      draft.id = util.generateRandomUUID();
+      draft.creating = true;
+      draft.type = lines ? 'vpn' : 'manual';
+      draft.enabled = !lines;
+      draft.method = 'aes-256-gcm';
+      this.resourceDraft = draft;
+      this.resourceScroller.scrollEdge(Edge.Top);
+      return;
+    }
+    this.busy = true;
+    try {
+      const profile = JSON.parse(await readProfile(this.ctx.filesDir)) as ProfileView;
+      const line = lines ? (profile.lines || []).find((item: VPNLine) => item.id === id) : undefined;
+      const rule = lines ? undefined : (profile.rule_sets || []).find((item: ProfileRule) => item.id === id);
+      const item = line || rule;
+      if (!item || item.type === 'direct') return;
+      draft.id = item.id;
+      draft.name = item.name;
+      draft.type = item.type;
+      draft.enabled = item.enabled;
+      if (line) {
+        draft.server = (line.type === 'vpn' ? line.vpn_server : line.ss_server) || '';
+        draft.username = line.vpn_username || '';
+        draft.password = (line.type === 'vpn' ? line.vpn_password : line.ss_password) || '';
+        draft.port = line.ss_port ? line.ss_port.toString() : '';
+        draft.method = line.ss_method || '';
+      }
+      if (rule) {
+        draft.url = rule.url || '';
+        draft.format = rule.format || 'auto';
+        draft.domains = (rule.domains || []).join('\n');
+        draft.cidrs = (rule.cidrs || []).join('\n');
+      }
+      this.resourceDraft = draft;
+      this.resourceScroller.scrollEdge(Edge.Top);
+    } catch (e) {
+      this.notice = this.tr('无法读取配置', 'Could not read configuration');
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async saveResource(deleting: boolean = false): Promise<void> {
+    const draft = this.resourceDraft;
+    const dir = this.ctx.filesDir;
+    if (!draft || !this.canEditDraft() || requested(dir)) return;
+    const command = JSON.stringify(draft);
+    this.busy = true;
+    try {
+      const raw = await readProfile(dir);
+      const operation = (this.resourceGroup === 'lines' ? 'line_' : 'rule_') + (deleting ? 'delete' : 'edit');
+      const next = await profileAction(operation, raw, command);
+      if (requested(dir)) throw new Error('session started');
+      await saveProfile(dir + '/profile.sealed', next);
+      this.resourceDraft = undefined;
+      this.resourceScroller.scrollEdge(Edge.Top);
+      await this.refreshChoices().catch(() => {});
+      this.notice = deleting ? this.tr('已删除', 'Deleted') : this.tr('已保存', 'Saved');
+    } catch (e) {
+      this.notice = deleting
+        ? this.tr('无法删除。请先在场景或配置中解除对此条目的引用。', 'Could not delete. Remove references to this item first.')
+        : this.tr('无法保存，请检查名称和配置内容。', 'Could not save. Check the name and configuration.');
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private log(line: string): void { this.notice = line; }
 
-  private async toggle(): Promise<void> {
+  private async toggle(onOpen: boolean = false): Promise<void> {
     if (this.commandPending || this.phase === '读取中') return;
     const dir = this.ctx.filesDir;
     const active = requested(dir);
@@ -853,7 +1073,7 @@ struct Index {
         this.phase = '正在断开';
         await stopRequest(dir, this.ctx.applicationInfo.name, active);
       } else {
-        const token = beginRequest(dir);
+        const token = beginRequest(dir, onOpen);
         this.phase = '正在连接';
         try {
           clearStatus(dir);
@@ -861,15 +1081,22 @@ struct Index {
             if (requested(dir) !== token) return;
             endRequest(dir, token);
             this.phase = '未连接';
-            this.notice = this.tr('连接失败，请检查系统 VPN 授权', 'Connection failed. Check the system VPN permission.');
+            this.lastConnectionError = 'start-failed';
+            recordConnection(dir, TimelineWriter.App, ConnectionEventKind.ConnectFailed);
+            this.notice = this.diagnosticConnectionError();
+            if (this.diagnostics) this.refreshDiagnostics();
           });
         } catch (e) {
           endRequest(dir, token);
           throw e as Error;
         }
       }
-    } catch (e) { this.notice = active ? this.tr('无法断开 VPN，请重试', 'Unable to disconnect. Try again.') : this.tr('连接失败，请检查系统 VPN 授权', 'Connection failed. Check the system VPN permission.'); }
-    finally { this.commandPending = false; }
+    } catch (e) {
+      this.lastConnectionError = active ? 'stop-failed' : 'start-failed';
+      if (!active) recordConnection(dir, TimelineWriter.App, ConnectionEventKind.ConnectFailed);
+      this.notice = this.diagnosticConnectionError();
+      if (this.diagnostics) this.refreshDiagnostics();
+    } finally { this.commandPending = false; }
   }
 
   private sceneName(item: ScenarioChoice): string {
@@ -993,7 +1220,11 @@ struct Index {
   @Builder
   settingsRow(args: RowArgs) {
     Row({ space: 8 }) {
-      if (args.glyph) { this.settingsGlyph(args.glyph) }
+      if (args.icon) {
+        this.settingsIcon(args.icon, $r('app.color.accent'))
+      } else if (args.glyph) {
+        this.settingsGlyph(args.glyph)
+      }
       Text(args.title).fontColor($r('app.color.ink')).layoutWeight(1)
       if (!args.hideChevron) {
         Text('›').fontSize(20).fontColor($r('app.color.ink_secondary')).accessibilityLevel('no')
@@ -1007,6 +1238,13 @@ struct Index {
   settingsGlyph(glyph: string) {
     Text(glyph).width(28).textAlign(TextAlign.Center).fontSize(20)
       .fontColor($r('app.color.accent')).accessibilityLevel('no')
+  }
+
+  @Builder
+  settingsIcon(icon: Resource, tint: Resource) {
+    Row() {
+      SymbolGlyph(icon).fontSize(20).fontColor([tint]).accessibilityLevel('no')
+    }.width(28).justifyContent(FlexAlign.Center)
   }
 
   @Builder
@@ -1108,7 +1346,7 @@ struct Index {
           if (this.wide) {
             this.settingsRow({ title: this.tr('场景出口', 'Scenario Exits'), active: !this.busy && !!this.selected, action: () => { this.showScene(this.selected); } })
           } else {
-            this.settingsRow({ title: this.tr('线路与规则', 'Lines & Rules'), glyph: '☷', active: !this.busy,
+            this.settingsRow({ title: this.tr('线路与规则', 'Lines & Rules'), icon: $r('sys.symbol.slider_horizontal_2'), active: !this.busy,
               action: () => { this.openSettingsGroup('lines'); } })
           }
           this.settingsDivider()
@@ -1124,7 +1362,7 @@ struct Index {
         this.settingsHeading(this.tr('帮助', 'Help'))
         Column() {
           if (!this.wide) {
-            this.settingsRow({ title: this.tr('诊断信息', 'Diagnostics'), glyph: 'ⓘ', active: !this.busy,
+            this.settingsRow({ title: this.tr('诊断信息', 'Diagnostics'), icon: $r('sys.symbol.stethoscope'), active: !this.busy,
               action: () => { this.openSettingsGroup('diag'); } })
             this.settingsDivider()
           }
@@ -1186,22 +1424,188 @@ struct Index {
     return includeBuild && this.versionCode ? this.version + ' (' + this.versionCode + ')' : this.version;
   }
 
-  private diagnosticReport(): string {
-    const signedIn = this.accounts.filter((a: AccountChoice) => !!a.user).length.toString();
-    return ['XDial · HarmonyOS ' + this.appVersion(),
-      this.tr('VPN 状态  ', 'VPN status      ') + this.statusTitle(),
-      this.tr('当前场景  ', 'Scenario        ') + (this.currentSceneName() || this.tr('未选择', 'None')),
-      this.tr('可用场景  ', 'Scenarios       ') + this.choices.length.toString(),
-      this.tr('账号      ', 'Accounts        ') + (this.accounts.length ?
-        this.tr(signedIn + '/' + this.accounts.length.toString() + ' 已登录',
-          signedIn + '/' + this.accounts.length.toString() + ' signed in') : this.tr('无', 'None'))].join('\n');
+  private diagnosticConnectionError(): string {
+    switch (this.lastConnectionError) {
+      case 'not-established':
+        return this.tr('连接未建立，请检查配置和 VPN 授权', 'The connection was not established. Check your configuration and VPN permission.');
+      case 'start-failed':
+        return this.tr('连接失败，请检查系统 VPN 授权', 'Connection failed. Check the system VPN permission.');
+      case 'stop-failed':
+        return this.tr('无法断开 VPN，请重试', 'Unable to disconnect. Try again.');
+      default:
+        return this.tr('无', 'None');
+    }
+  }
+
+  private diagnosticReport(probe: EgressProbeResult | undefined, events: ConnectionEvent[]): string {
+    // Use the same report for display and sharing. Keep profile names, credentials,
+    // server addresses, SSIDs and raw VPN logs out of it.
+    const version = this.appVersion(true);
+    const status = this.phase === '未连接' ? this.tr('未连接', 'Not Connected') : this.statusTitle();
+    const countText = ' ' + this.lineLabels.length + ' / ' + this.rules.length + ' / ' + this.choices.length;
+    const counts = this.tr('对象计数（线路／规则／场景）：', 'Object counts (lines / rules / scenes):') + countText;
+    const on = this.tr('已开启', 'On');
+    const off = this.tr('已关闭', 'Off');
+    const sections = [[
+      this.tr('XDial 诊断', 'XDial Diagnostics'),
+      this.tr('版本：', 'Version: ') + version,
+      this.tr('状态：', 'Status: ') + status,
+      counts,
+      this.tr('出口探针：', 'Egress probe: ') + this.egressSummary(probe),
+      this.tr('自动选场景：', 'Automatic scenario: ') + (this.autoScene ? on : off),
+      this.tr('最近错误：', 'Last error: ') + this.diagnosticConnectionError()
+    ].join('\n'),
+    this.tr('打开 XDial 后自动连接：', 'Connect when XDial opens: ') + (this.connectOnOpen ? on : off),
+    this.tr('掉线后自动重连：', 'Reconnect after a drop: ') + (this.autoReconnect ? on : off) + '\n' +
+      this.tr('换网络后自动连回：', 'Reconnect after network changes: ') + (this.networkReconnect ? on : off),
+    this.tr('环境：', 'Environment: ') + [deviceInfo.osFullName || 'HarmonyOS', deviceInfo.deviceType]
+      .filter((item: string) => !!item).join(' · ')];
+    const line = this.lineLabels.find((item: ProfileResource) => item.id === this.currentScene()?.default_line_id);
+    if (line) {
+      sections.push(this.tr('所选场景的默认出口：', 'Default exit for selected scenario: ') + this.lineType(line.type));
+    }
+    if (this.connectedSeconds >= 0) {
+      sections.push(this.tr('运行统计：已连接 ', 'Runtime stats: connected for ') + this.connectionDuration());
+    }
+    sections.push(this.tr('最近连接时间线：', 'Recent connection timeline:') + '\n' +
+      (events.length ? events.map((event: ConnectionEvent) =>
+        new Date(event.at).toLocaleString(this.lang === 'en' ? 'en-US' : 'zh-CN') + '  ' +
+        this.connectionEventLabel(event.kind)).join('\n') : this.tr('暂无连接记录', 'No connection events recorded')));
+    return sections.join('\n\n');
+  }
+
+  private connectionEventLabel(kind: ConnectionEventKind): string {
+    switch (kind) {
+      case ConnectionEventKind.Connect: return this.tr('请求连接', 'Connection requested');
+      case ConnectionEventKind.ConnectOnOpen: return this.tr('打开应用后自动连接', 'Automatic connection on launch');
+      case ConnectionEventKind.Prepare: return this.tr('准备连接配置', 'Preparing connection');
+      case ConnectionEventKind.TunnelCreated: return this.tr('系统隧道已建立', 'System tunnel created');
+      case ConnectionEventKind.Connected: return this.tr('VPN 已连接', 'VPN connected');
+      case ConnectionEventKind.ConnectFailed: return this.tr('连接失败', 'Connection failed');
+      case ConnectionEventKind.ConnectTimeout: return this.tr('连接超时', 'Connection timed out');
+      case ConnectionEventKind.Disconnect: return this.tr('请求断开', 'Disconnect requested');
+      case ConnectionEventKind.Disconnected: return this.tr('VPN 已断开', 'VPN disconnected');
+      case ConnectionEventKind.ProcessExited: return this.tr('VPN 进程已退出', 'VPN process exited');
+      case ConnectionEventKind.Reconnect: return this.tr('正在重连', 'Reconnecting');
+      case ConnectionEventKind.UnderlayLost: return this.tr('基础网络中断', 'Underlying network lost');
+      case ConnectionEventKind.UnderlayRestored: return this.tr('基础网络恢复，VPN 已恢复', 'Underlying network and VPN restored');
+      case ConnectionEventKind.NetworkChanged: return this.tr('VPN 已适配网络变化', 'VPN adapted to network change');
+      case ConnectionEventKind.SceneChanged: return this.tr('场景已切换', 'Scenario switched');
+      case ConnectionEventKind.SceneSwitchFailed: return this.tr('场景切换失败', 'Scenario switch failed');
+      case ConnectionEventKind.Probe: return this.tr('出口检测已完成', 'Egress probe completed');
+      default: return '';
+    }
+  }
+
+  private egressSummary(probe: EgressProbeResult | undefined): string {
+    if (this.phase !== '已连接') return this.tr('连接后可检测', 'Available when connected');
+    if (this.egressPending) return this.tr('正在检测当前场景的线路…', 'Checking lines in the active scenario…');
+    if (this.egressError) return this.egressError;
+    if (!probe) return this.tr('未运行', 'Not run');
+    if (probe.unavailable || !probe.readings.length) return this.tr('当前没有可检测的线路', 'No lines available to probe');
+    const rows = probe.readings.map((reading: EgressReading) => {
+      const line = reading.kind === 'direct' ? this.tr('直连', 'Direct') : this.lineType(reading.kind);
+      return line + this.tr('：', ': ') + (reading.address || this.tr('未取得出口地址', 'No egress address')) +
+        ' · ' + reading.elapsed_ms + ' ms';
+    });
+    if (probe.omitted > 0) rows.push(this.tr('另有 ' + probe.omitted + ' 条线路未检测', probe.omitted + ' more lines were not probed'));
+    return new Date(probe.at).toLocaleTimeString(this.lang === 'en' ? 'en-US' : 'zh-CN') + '\n' + rows.join('\n');
+  }
+
+  private refreshDiagnostics(force: boolean = false): void {
+    const dir = this.ctx.filesDir;
+    const token = this.phase === '已连接' ? requested(dir) : '';
+    const found = readProbeResult(dir, token);
+    const probe = found && found.scenario === this.selected ? found : undefined;
+    if (this.egressPending) {
+      if (probe?.id === this.egressRequest) {
+        this.egressPending = false;
+      } else if (token !== this.egressToken || readProbeRequest(dir, token) !== this.egressRequest) {
+        this.egressPending = false;
+        this.egressError = this.tr('连接已变化，请重新检测', 'Connection changed. Run the probe again.');
+      } else if (Date.now() - this.egressStarted >= 12000) {
+        this.egressPending = false;
+        this.egressError = this.tr('检测未完成，请重试', 'Probe did not finish. Try again.');
+      }
+    }
+    const events = recentConnectionEvents(dir).filter((event: ConnectionEvent) => !!this.connectionEventLabel(event.kind));
+    const key = JSON.stringify([this.phase, this.selected, this.lastConnectionError, this.egressPending, this.egressError, probe, events]);
+    if (force || key !== this.diagnosticsKey) {
+      this.diagnosticsKey = key;
+      this.diagnosticsText = this.diagnosticReport(probe, events);
+    }
+  }
+
+  private startEgressProbe(): void {
+    if (this.phase !== '已连接' || this.egressPending || this.commandPending) return;
+    const dir = this.ctx.filesDir;
+    const token = requested(dir);
+    if (!token) return;
+    try {
+      const id = util.generateRandomUUID();
+      atomicWrite(probeRequestPath(dir, token), id);
+      this.egressRequest = id;
+      this.egressToken = token;
+      this.egressStarted = Date.now();
+      this.egressPending = true;
+      this.egressError = '';
+    } catch (e) {
+      this.egressError = this.tr('无法启动检测', 'Unable to start the probe');
+    }
+    this.refreshDiagnostics(true);
   }
 
   private async shareDiagnostics(): Promise<void> {
+    this.diagnosticsError = '';
     try {
-      const data = new systemShare.SharedData({ utd: 'general.plain-text', content: this.diagnosticReport(), title: 'XDial Diagnostics' });
+      const data = new systemShare.SharedData({ utd: 'general.plain-text', content: this.diagnosticsText, title: 'XDial Diagnostics' });
       await new systemShare.ShareController(data).show(this.ctx, {});
-    } catch (e) { this.notice = this.tr('无法打开分享面板', 'Unable to open the share sheet'); }
+    } catch (e) {
+      this.diagnosticsError = this.tr('无法打开分享面板', 'Unable to open the share sheet');
+    }
+  }
+
+  @Builder
+  diagnosticsHeader() {
+    Row() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(16)
+            .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+          Text(this.tr('设置', 'Settings')).fontSize(15).fontColor($r('app.color.accent'))
+        }
+      }.width(84).height(44).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText(this.tr('返回设置', 'Back to Settings'))
+        .onClick(() => { this.openSettingsGroup('general'); })
+      Text(this.tr('诊断信息', 'Diagnostics')).fontSize(18).fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.ink')).layoutWeight(1).textAlign(TextAlign.Center)
+      Row() {
+        Button({ type: ButtonType.Circle }) {
+          Shape() {
+            Path().commands('M8 8H5v13h14V8h-3 M12 15V3 M7.5 7.5 12 3l4.5 4.5')
+              .fill(Color.Transparent).stroke($r('app.color.accent')).strokeWidth('1.6px')
+              .strokeLineCap(LineCapStyle.Round).strokeLineJoin(LineJoinStyle.Round)
+          }.width(23).height(23).viewPort({ width: '24px', height: '24px' }).accessibilityLevel('no')
+        }.width(44).height(44).backgroundColor(Color.Transparent)
+          .accessibilityText(this.tr('分享诊断', 'Share diagnostics')).onClick(() => { this.shareDiagnostics(); })
+      }.width(84).justifyContent(FlexAlign.End)
+    }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 2 })
+  }
+
+  @Builder
+  diagnosticsBody() {
+    Column({ space: 12 }) {
+      Button(this.egressPending ? this.tr('正在检测…', 'Checking…') : this.tr('检测出口', 'Check Egress'))
+        .type(ButtonType.Capsule).height(40).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.accent')).backgroundColor($r('app.color.surface'))
+        .enabled(this.phase === '已连接' && !this.egressPending && !this.commandPending)
+        .onClick(() => { this.startEgressProbe(); })
+      if (this.diagnosticsError) {
+        Text(this.diagnosticsError).fontSize(14).fontColor($r('app.color.danger')).width('100%')
+      }
+      Text(this.diagnosticsText).fontSize(16).fontColor($r('app.color.ink'))
+        .fontFamily('monospace').copyOption(CopyOptions.LocalDevice).width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -1254,8 +1658,16 @@ struct Index {
   @Builder
   resourceRow(args: ResourceRowArgs) {
     Row({ space: 12 }) {
-      Text(args.glyph).width(22).textAlign(TextAlign.Center).fontSize(18)
-        .fontColor(args.tint).accessibilityLevel('no')
+      Row() {
+        if (typeof args.icon === 'string') {
+          Shape() {
+            Path().commands(args.icon).fill(Color.Transparent)
+              .stroke(args.tint).strokeWidth('1.6px').strokeLineCap(LineCapStyle.Round).strokeLineJoin(LineJoinStyle.Round)
+          }.width(20).height(20).viewPort({ width: '24px', height: '24px' }).accessibilityLevel('no')
+        } else {
+          SymbolGlyph(args.icon).fontSize(20).fontColor([args.tint]).accessibilityLevel('no')
+        }
+      }.width(22).justifyContent(FlexAlign.Center)
       Column({ space: 4 }) {
         Text(args.title).fontSize(16).fontColor($r('app.color.ink'))
         if (args.subtitle) { Text(args.subtitle).fontSize(13).fontColor($r('app.color.ink_secondary')) }
@@ -1264,19 +1676,32 @@ struct Index {
         Text(this.tr('停用', 'Off')).fontSize(13).fontColor($r('app.color.ink_secondary'))
       }
       if (args.disclosure) {
-        Text('›').fontSize(20).fontColor($r('app.color.ink_secondary')).accessibilityLevel('no')
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13)
+          .fontColor([$r('app.color.ink_secondary')]).accessibilityLevel('no')
       }
     }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 10, bottom: 10 })
       .accessibilityGroup(true)
   }
 
   @Builder
-  resourceEmpty(glyph: string, title: string) {
+  resourceEmpty(icon: Resource, title: string) {
     Column({ space: 12 }) {
-      Text(glyph).fontSize(34).fontColor($r('app.color.ink_secondary')).accessibilityLevel('no')
+      SymbolGlyph(icon).fontSize(32).fontColor([$r('app.color.ink_secondary')]).accessibilityLevel('no')
       Text(title).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
     }.width('100%').constraintSize({ minHeight: 176 }).justifyContent(FlexAlign.Center)
       .backgroundColor($r('app.color.surface')).borderRadius(22)
+  }
+
+  private lineIcon(type: string): Resource | string {
+    switch (type) {
+      case 'direct': return $r('sys.symbol.arrow_right');
+      case 'vpn':
+        return 'M3 21V3h11v18H3z M14 9h7v12h-7 M7 7h3 M7 11h3 M7 15h3 M17 13h1 M17 17h1';
+      case 'tailscale': return $r('sys.symbol.arrowshape_3_triangle_path');
+      default:
+        return 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z ' +
+          'M12 2c-3 2-4.5 5.7-4.5 10S9 20 12 22 M12 2c3 2 4.5 5.7 4.5 10s-1.5 8-4.5 10 M3 8h18 M3 16h18';
+    }
   }
 
   private lineType(type: string): string {
@@ -1298,23 +1723,23 @@ struct Index {
         Column() {
           ForEach(this.lineLabels, (line: ProfileResource, index: number) => {
             if (index) { Divider().margin({ left: 50, right: 16 }) }
-            if (line.type === 'vpn' && line.enabled) {
+            if (line.type !== 'direct') {
               Button({ type: ButtonType.Normal }) {
-                this.resourceRow({ title: line.name, subtitle: this.lineType(line.type), glyph: '▦', tint: $r('app.color.accent'),
+                this.resourceRow({ title: line.name, subtitle: this.lineType(line.type), icon: this.lineIcon(line.type),
+                  tint: line.type === 'tailscale' ? $r('app.color.warning') : $r('app.color.accent'),
                   enabled: line.enabled, disclosure: true })
-              }.width('100%').padding(0).backgroundColor(Color.Transparent).enabled(!this.busy)
-                .onClick(() => { this.openAccount(line.id); })
+              }.width('100%').padding(0).backgroundColor(Color.Transparent).enabled(this.canEditResources())
+                .onClick(() => { this.openResourceEditor(line.id); })
             } else {
               this.resourceRow({ title: line.type === 'direct' && line.name === 'direct' ? this.tr('直连', 'Direct') : line.name,
-                subtitle: this.lineType(line.type), glyph: line.type === 'direct' ? '→' : '◎',
+                subtitle: this.lineType(line.type), icon: this.lineIcon(line.type),
                 tint: $r('app.color.accent'), enabled: line.enabled })
             }
           }, (line: ProfileResource) => JSON.stringify(line))
         }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(22)
       } else {
-        this.resourceEmpty('⇄', this.tr('暂无线路', 'No lines'))
+        this.resourceEmpty($r('sys.symbol.arrowshape_3_triangle_path'), this.tr('暂无线路', 'No lines'))
       }
-      if (this.notice) { Text(this.notice).width('100%') }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -1331,12 +1756,18 @@ struct Index {
         Column() {
           ForEach(this.rules, (rule: RuleSummary, index: number) => {
             if (index) { Divider().margin({ left: 50, right: 16 }) }
-            this.resourceRow({ title: rule.name, subtitle: this.ruleSummary(rule), glyph: rule.enabled ? '●' : '○',
-              tint: rule.enabled ? $r('app.color.success') : $r('app.color.ink_secondary'), enabled: rule.enabled })
+            Button({ type: ButtonType.Normal }) {
+              this.resourceRow({ title: rule.name, subtitle: this.ruleSummary(rule), icon: this.protectedRule(rule.id) ? $r('sys.symbol.lock_shield_fill') :
+                  (rule.enabled ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle')),
+                tint: this.protectedRule(rule.id) ? $r('app.color.accent') :
+                  (rule.enabled ? $r('app.color.success') : $r('app.color.ink_secondary')),
+                enabled: rule.enabled, disclosure: true })
+            }.width('100%').padding(0).backgroundColor(Color.Transparent).enabled(this.canEditResources())
+              .onClick(() => { this.openResourceEditor(rule.id); })
           }, (rule: RuleSummary) => JSON.stringify(rule))
         }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(22)
       } else {
-        this.resourceEmpty('☷', this.tr('暂无规则', 'No rules'))
+        this.resourceEmpty($r('sys.symbol.list_bullet_square'), this.tr('暂无规则', 'No rules'))
       }
       if (this.offlineRules.length) {
         Column({ space: 8 }) {
@@ -1349,7 +1780,6 @@ struct Index {
           }.backgroundColor($r('app.color.surface')).borderRadius(16)
         }.alignItems(HorizontalAlign.Start).width('100%')
       }
-      if (this.notice) { Text(this.notice).width('100%') }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -1361,86 +1791,115 @@ struct Index {
           ForEach(this.choices, (item: RoutingChoice, index: number) => {
             if (index) { Divider().margin({ left: 50, right: 16 }) }
             Button({ type: ButtonType.Normal }) {
-              this.resourceRow({ title: this.sceneName(item), subtitle: this.routingSummary(item), glyph: this.sceneGlyph(item),
-                tint: $r('app.color.accent'), enabled: true, disclosure: true })
+              this.resourceRow({ title: this.sceneName(item), subtitle: this.routingSummary(item), icon: this.selected === item.id ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle'),
+                tint: this.selected === item.id ? $r('app.color.success') : $r('app.color.ink_secondary'), enabled: true, disclosure: true })
             }.width('100%').padding(0).backgroundColor(Color.Transparent).enabled(!this.busy)
+              .accessibilityDescription(this.selected === item.id ? this.tr('当前场景', 'Current Scenario') : '')
               .onClick(() => { this.showScene(item.id); })
           }, (item: RoutingChoice) => JSON.stringify(item))
         }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(22)
       } else {
-        this.resourceEmpty('⊞', this.tr('暂无场景', 'No scenes'))
+        this.resourceEmpty($r('sys.symbol.square_grid_2x2'), this.tr('暂无场景', 'No scenes'))
       }
-      if (this.notice) { Text(this.notice).width('100%') }
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  private unboundRules(): ResourceChoice[] {
+    const view = this.sceneView;
+    if (!view || (this.nameAction !== 'create' && view.scenario.source_order)) return [];
+    return view.rules.filter((rule: ResourceChoice) => !this.protectedRule(rule.id) &&
+      (this.nameAction === 'create' || !view.scenario.bindings.some((binding: SceneBinding) => binding.rule_id === rule.id)));
+  }
+
+  @Builder
+  sceneSettings() {
+    if (this.sceneView) {
+      Column({ space: 8 }) {
+        this.editorHeading({ text: this.tr('基本信息', 'Basics') })
+        Column() {
+          this.resourceField({ label: this.tr('场景名称', 'Scenario name'), value: this.draftName,
+            change: (value: string) => { this.draftName = value; } })
+          this.editorDivider()
+          this.exitRow({ title: this.tr('默认出口', 'Default Exit'),
+            line: this.nameAction === 'create' ? 'direct' : this.sceneView.scenario.line_id, rule: '', active: true })
+        }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        this.editorHeading({ text: this.tr('自动选择', 'Auto Select') })
+        Column() {
+          this.resourceField({ label: this.tr('Wi-Fi 名称，每行一个', 'Wi-Fi names, one per line'),
+            value: this.draftSsids, multiline: true, change: (value: string) => { this.draftSsids = value; } })
+          this.editorDivider()
+          this.resourceField({ label: this.tr('地区代码', 'Region Codes'), value: this.draftCountries,
+            change: (value: string) => { this.draftCountries = value; } })
+          this.editorDivider()
+          this.editorAction({ title: this.tr('加入当前 Wi-Fi', 'Add Current Wi-Fi'), icon: $r('sys.symbol.wifi'), active: this.canEditResources(),
+            action: () => { this.addCurrentSceneWiFi(); } })
+        }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        this.editorNote(this.tr('连上所列 Wi-Fi 或网络出口位于所列地区时自动使用此场景。Wi-Fi 优先。地区使用两位代码，* 表示其他地区。',
+          'Use this scenario on the listed Wi-Fi networks or exit regions. Wi-Fi takes priority. Use two-letter region codes, or * for other regions.'))
+        if (this.notice) { this.editorNote(this.notice) }
+
+        this.editorHeading({ text: this.tr('分流绑定', 'Rule Bindings') })
+        Column() {
+          if ((this.nameAction === 'create' || !this.sceneView.scenario.bindings.length) && !this.unboundRules().length) {
+            this.editorValue({ label: '', value: this.tr('暂无规则绑定', 'No rule bindings') })
+          }
+          ForEach(this.nameAction === 'create' ? [] : this.sceneView.scenario.bindings, (binding: SceneBinding, index: number) => {
+            if (index > 0) { this.editorDivider() }
+            this.exitRow({ title: this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
+              (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), line: binding.line_id, rule: binding.rule_id,
+              active: !this.protectedRule(binding.rule_id) })
+          }, (binding: SceneBinding) => JSON.stringify(binding))
+          ForEach(this.unboundRules(), (rule: ResourceChoice, index: number) => {
+            if (index > 0 || (this.nameAction !== 'create' && !!this.sceneView?.scenario.bindings.length)) { this.editorDivider() }
+            this.exitRow({ title: this.nameFor(this.sceneView?.rules || [], rule.id), line: '', rule: rule.id, active: rule.enabled })
+          }, (rule: ResourceChoice) => JSON.stringify(rule))
+        }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        if (this.nameAction !== 'create' && this.sceneView.scenario.source_order) {
+          this.editorNote(this.tr('匹配顺序沿用导入配置', 'Match order follows the imported configuration'))
+        }
+        if (this.phase !== '未连接') {
+          this.editorNote(this.tr('断开连接后才能修改场景。', 'Disconnect to edit this scenario.'))
+        } else if (this.nameAction !== 'create') {
+          Column() {
+            this.editorAction({ title: this.sceneView.scenario.id === this.selected
+              ? this.tr('当前场景', 'Current Scenario') : this.tr('设为当前场景', 'Use This Scenario'),
+              icon: $r('sys.symbol.checkmark_circle'), active: this.canEditResources() && this.sceneView.scenario.id !== this.selected,
+              action: () => { if (this.sceneView) this.selectScene(this.sceneView.scenario.id); } })
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface')).margin({ top: 16 })
+          Column() {
+            this.editorAction({ title: this.tr('删除场景', 'Delete Scenario'),
+              active: this.canEditResources() && this.sceneView.scenario.id !== this.selected,
+              action: () => { this.confirmDeleteScene(); } }, true)
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface')).margin({ top: 8 })
+        }
+      }.alignItems(HorizontalAlign.Start).width('100%')
+    }
+  }
+
+  private addCurrentSceneWiFi(): void {
+    const now = readSsid().ssid;
+    if (!now) {
+      this.notice = this.tr('当前没有连接 Wi-Fi，或无法读取名称', 'Not on Wi-Fi, or the name cannot be read');
+      return;
+    }
+    if (!this.draftSsids.split('\n').map((line: string) => line.trim()).includes(now)) {
+      this.draftSsids = this.draftSsids.trim() ? this.draftSsids.trim() + '\n' + now : now;
+    }
+  }
+
+  private confirmDeleteScene(): void {
+    this.getUIContext().showAlertDialog({ title: this.tr('删除此场景？', 'Delete this scenario?'),
+      message: this.tr('保留该场景引用的线路和规则。', 'Lines and rules it refers to are kept.'),
+      primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
+      secondaryButton: { value: this.tr('删除', 'Delete'), action: () => { this.saveScene(true); } } });
   }
 
   @Builder
   settingsDetail() {
-    if (this.settingsGroup === 'location') {
+    if (this.sceneView && !this.resourceGroup) {
+      this.sceneSettings()
+    } else if (this.settingsGroup === 'location') {
       this.locationSettings()
-    } else if (this.sceneView) {
-      Column({ space: 12 }) {
-        Text(this.tr('基本信息', 'Basics')).fontWeight(FontWeight.Bold)
-        Button(this.sceneView.scenario.name || this.sceneView.scenario.id).enabled(!this.busy)
-          .bindMenu(this.choices.map((item: ScenarioChoice): MenuElement => ({ value: this.sceneName(item),
-            action: () => { this.showScene(item.id); } } as MenuElement)))
-        if (this.phase === '未连接') {
-          if (this.nameAction) {
-            TextInput({ placeholder: this.tr('场景名称', 'Scenario name'), text: this.draftName }).maxLength(80)
-              .onChange((name: string) => { this.draftName = name; })
-            Row({ space: 8 }) {
-              Button(this.tr('取消', 'Cancel')).enabled(!this.busy).onClick(() => { this.nameAction = ''; this.draftName = ''; })
-              Button(this.nameAction === 'create' ? this.tr('创建场景', 'Create Scenario') : this.tr('保存名称', 'Save Name')).enabled(!this.busy && !!this.draftName.trim())
-                .onClick(() => { this.editScene(this.nameAction, '', this.nameAction === 'create' ? 'direct' : '', this.draftName); })
-            }
-            if (this.nameAction === 'create') { Text(this.tr('新场景默认直连，可在创建后修改出口。', 'A new scenario goes Direct by default; change its exit after creating it.')).fontSize(14) }
-          } else {
-            Row({ space: 8 }) {
-              Button(this.tr('新建场景', 'New Scenario')).onClick(() => { this.draftName = ''; this.nameAction = 'create'; })
-              Button(this.tr('修改名称', 'Rename')).onClick(() => { this.draftName = this.sceneView?.scenario.name || ''; this.nameAction = 'rename'; })
-            }.enabled(!this.busy)
-          }
-        }
-        this.exitRow({ title: this.tr('默认出口', 'Default Exit'), line: this.sceneView.scenario.line_id, rule: '' })
-        Divider()
-        Text(this.tr('规则集出口', 'Rule Set Exits')).fontWeight(FontWeight.Bold)
-        if (this.sceneView.scenario.source_order) { Text(this.tr('匹配顺序沿用导入配置', 'Match order follows the imported configuration')).fontSize(14) }
-        if (!this.sceneView.scenario.bindings.length) { Text(this.tr('暂无规则绑定', 'No rule bindings')).fontColor($r('app.color.ink_secondary')) }
-        ForEach(this.sceneView.scenario.bindings, (binding: SceneBinding) => {
-          this.exitRow({ title: this.nameFor(this.sceneView?.rules || [], binding.rule_id) +
-            (binding.partial ? this.tr('（部分条件）', ' (partial conditions)') : ''), line: binding.line_id, rule: binding.rule_id })
-        }, (binding: SceneBinding) => JSON.stringify(binding))
-        Divider()
-        Text(this.tr('自动选择条件', 'Automatic Selection')).fontWeight(FontWeight.Bold)
-        Text(this.tr('连上下面的 Wi-Fi，或网络出口在下面的地区时，自动使用这个场景。Wi-Fi 优先；地区用两位代码，如 CN、JP，* 表示其他地区。',
-          'Use this scenario on the Wi-Fi networks below, or when the network exits from the regions below. Wi-Fi wins; regions are two-letter codes such as CN or JP, and * means everywhere else.'))
-          .fontSize(14).fontColor($r('app.color.ink_secondary'))
-        TextArea({ placeholder: this.tr('Wi-Fi 名称，每行一个', 'Wi-Fi names, one per line'), text: this.draftSsids }).height(96)
-          .enabled(this.phase === '未连接' && !this.busy).onChange((value: string) => { this.draftSsids = value; })
-        TextInput({ placeholder: this.tr('地区代码，空格或逗号分隔', 'Region codes, separated by spaces or commas'), text: this.draftCountries })
-          .enabled(this.phase === '未连接' && !this.busy).onChange((value: string) => { this.draftCountries = value; })
-        Row({ space: 8 }) {
-          Button(this.tr('加入当前 Wi-Fi', 'Add Current Wi-Fi')).enabled(this.phase === '未连接' && !this.busy)
-            .onClick(() => {
-              const now = readSsid().ssid;
-              if (!now) { this.notice = this.tr('当前没有连接 Wi-Fi，或无法读取名称', 'Not on Wi-Fi, or the name cannot be read'); return; }
-              if (!this.draftSsids.split('\n').map((line: string) => line.trim()).includes(now)) {
-                this.draftSsids = this.draftSsids.trim() ? this.draftSsids.trim() + '\n' + now : now;
-              }
-            })
-          Button(this.tr('保存条件', 'Save Conditions')).enabled(this.phase === '未连接' && !this.busy).onClick(() => { this.saveConditions(); })
-        }
-        if (this.phase === '未连接' && !this.nameAction) {
-          Button(this.tr('删除此场景', 'Delete This Scenario')).enabled(!this.busy && this.sceneView.scenario.id !== this.selected)
-            .onClick(() => {
-              this.getUIContext().showAlertDialog({ title: this.tr('删除此场景？', 'Delete this scenario?'), message: this.tr('保留该场景引用的线路和规则。', 'Lines and rules it refers to are kept.'),
-                primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
-                secondaryButton: { value: this.tr('删除', 'Delete'), action: () => { this.editScene('delete'); } } });
-            })
-        }
-        if (this.phase !== '未连接') { Text(this.tr('断开连接后才能修改出口。', 'Disconnect to change exits.')).fontSize(14) }
-        if (this.notice) { Text(this.notice) }
-      }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
     } else if (this.dataUse) {
       Column({ space: 20 }) {
         Text(dataUseIntro(this.lang === 'en')).fontColor($r('app.color.ink'))
@@ -1454,19 +1913,7 @@ struct Index {
         }, (section: NoticeSection) => section.title)
       }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
     } else if (this.diagnostics) {
-      Column({ space: 16 }) {
-        Button(this.tr('分享诊断', 'Share diagnostics')).type(ButtonType.Capsule)
-          .backgroundColor($r('app.color.surface_muted')).fontColor($r('app.color.accent'))
-          .onClick(() => { this.shareDiagnostics(); })
-        Text(this.diagnosticReport()).fontFamily('monospace').copyOption(CopyOptions.InApp)
-        if (this.notice) { Text(this.notice) }
-      }.alignItems(HorizontalAlign.Start).width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(22)
-    } else if (this.settingsGroup === 'lines') {
-      this.linesSettings()
-    } else if (this.settingsGroup === 'rules') {
-      this.rulesSettings()
-    } else if (this.settingsGroup === 'scenarios') {
-      this.scenariosSettings()
+      this.diagnosticsBody()
     } else { this.settingsContent() }
   }
 
@@ -1631,20 +2078,21 @@ struct Index {
     }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
-  private isResourceGroup(): boolean {
-    return this.settingsGroup === 'lines' || this.settingsGroup === 'rules' || this.settingsGroup === 'scenarios';
-  }
-
   private isSettingsGroupSelected(group: string): boolean {
     if (!this.wide) return false;
-    return group === 'lines' ? this.isResourceGroup() : (this.settingsGroup || 'general') === group;
+    return group === 'lines' ? !!this.resourceGroup : (this.settingsGroup || 'general') === group;
   }
 
   @Builder
   settingsCategory(group: string, glyph: string, label: string) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
-        Text(glyph).width(24).textAlign(TextAlign.Center).fontSize(20).accessibilityLevel('no')
+        if (group === 'lines' || group === 'diag') {
+          this.settingsIcon(group === 'diag' ? $r('sys.symbol.stethoscope') : $r('sys.symbol.slider_horizontal_2'),
+            this.isSettingsGroupSelected(group) ? $r('app.color.surface') : $r('app.color.accent'))
+        } else {
+          Text(glyph).width(24).textAlign(TextAlign.Center).fontSize(20).accessibilityLevel('no')
+        }
         Text(label).layoutWeight(1).fontSize(16)
         if (!this.wide) {
           Text('›').fontSize(20).fontColor($r('app.color.ink_secondary')).accessibilityLevel('no')
@@ -1659,12 +2107,23 @@ struct Index {
   }
 
   private openSettingsGroup(group: string): void {
+    if (group === 'lines') {
+      this.sceneView = undefined;
+      this.notice = '';
+      this.resourceGroup = 'lines';
+      return;
+    }
     this.settingsScroller.scrollEdge(Edge.Top);
     this.cancelSavePlace();
     if (group === 'location') this.refreshLocationPermissions();
     this.sceneView = undefined;
     this.dataUse = false;
     this.diagnostics = group === 'diag';
+    if (this.diagnostics) {
+      this.diagnosticsError = '';
+      if (!this.egressPending) this.egressError = '';
+      this.refreshDiagnostics(true);
+    }
     this.notice = '';
     this.settingsGroup = group === 'general' ? '' : group;
   }
@@ -1691,11 +2150,14 @@ struct Index {
 
   @Builder
   resourceTab(group: string, label: string) {
-    Button(label).type(ButtonType.Normal).height(42).layoutWeight(1).padding(0).borderRadius(8)
-      .backgroundColor(this.settingsGroup === group ? $r('app.color.surface') : Color.Transparent)
-      .fontColor(this.settingsGroup === group ? $r('app.color.accent') : $r('app.color.ink'))
-      .accessibilityDescription(this.settingsGroup === group ? this.tr('已选择', 'Selected') : '')
-      .enabled(!this.busy).onClick(() => { this.openSettingsGroup(group); })
+    Button(label).type(ButtonType.Normal).height(36).layoutWeight(1).padding(0).borderRadius(8)
+      .backgroundColor(this.resourceGroup === group ? $r('app.color.surface') : Color.Transparent)
+      .fontColor(this.resourceGroup === group ? $r('app.color.accent') : $r('app.color.ink'))
+      .fontWeight(this.resourceGroup === group ? FontWeight.Medium : FontWeight.Normal)
+      .accessibilityDescription(this.resourceGroup === group ? this.tr('已选择', 'Selected') : '')
+      .enabled(!this.busy).onClick(() => { this.resourceGroup = group;
+        this.notice = '';
+        this.resourceScroller.scrollEdge(Edge.Top); })
   }
 
   @Builder
@@ -1704,26 +2166,302 @@ struct Index {
       this.resourceTab('lines', this.tr('线路', 'Lines'))
       this.resourceTab('rules', this.tr('规则', 'Rules'))
       this.resourceTab('scenarios', this.tr('场景', 'Scenes'))
-    }.width('100%').padding(3).borderRadius(11).backgroundColor($r('app.color.surface_muted'))
+    }.width('100%').padding(3).borderRadius(11).backgroundColor($r('app.color.hairline'))
+  }
+
+  private resourceTitle(): string {
+    if (this.resourceDraft) {
+      if (this.resourceGroup === 'lines') {
+        return this.resourceDraft.creating ? this.tr('新建线路', 'New Line') : this.tr('编辑线路', 'Edit Line');
+      }
+      return this.resourceDraft.creating ? this.tr('新建规则', 'New Rule') : this.tr('编辑规则', 'Edit Rule');
+    }
+    if (this.sceneView) {
+      return this.nameAction === 'create' ? this.tr('新建场景', 'New Scenario') : this.tr('编辑场景', 'Edit Scenario');
+    }
+    return this.tr('线路与规则', 'Lines & Rules');
+  }
+
+  @Builder
+  resourceHeader(inSettings: boolean = false) {
+    Row() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(16)
+            .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+          Text(inSettings ? this.tr('返回', 'Back') : (this.resourceDraft || this.sceneView ? this.resourceTabTitle() :
+            this.tr('设置', 'Settings'))).fontSize(15)
+        }.foregroundColor($r('app.color.accent'))
+      }.width(84).height(44).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText(this.resourceDraft || this.sceneView ? this.tr('返回列表', 'Back to List') : this.tr('返回设置', 'Back to Settings'))
+        .enabled(!this.busy).onClick(() => { if (inSettings) this.onBackPress(); else this.backFromResources(); })
+      Text(this.resourceTitle()).fontSize(18).fontWeight(FontWeight.Bold)
+        .textAlign(TextAlign.Center).layoutWeight(1).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row() {
+        if (this.resourceDraft || this.sceneView) {
+          Button(this.tr('保存', 'Save'))
+            .type(ButtonType.Capsule).height(36).fontWeight(FontWeight.Medium)
+            .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
+            .enabled(this.resourceDraft ? this.canEditDraft() && !!this.resourceDraft.name.trim() : this.canSaveScene())
+            .onClick(() => { if (this.resourceDraft) this.saveResource(); else this.saveScene(); })
+        } else {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.plus')).fontSize(24).fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+          }.width(44).height(44).backgroundColor(Color.Transparent)
+            .accessibilityText(this.resourceGroup === 'lines' ? this.tr('新建线路', 'New Line') :
+              (this.resourceGroup === 'rules' ? this.tr('新建规则', 'New Rule') : this.tr('新建场景', 'New Scene')))
+            .enabled(this.canEditResources() && (this.resourceGroup !== 'scenarios' || this.choices.length > 0))
+            .onClick(() => {
+              if (this.resourceGroup === 'scenarios') {
+                this.showScene(this.selected || this.choices[0].id, true);
+              } else {
+                this.openResourceEditor();
+              }
+            })
+        }
+      }.width(84).justifyContent(FlexAlign.End)
+    }.width('100%')
+  }
+
+  private resourceTabTitle(): string {
+    switch (this.resourceGroup) {
+      case 'lines': return this.tr('线路', 'Lines');
+      case 'rules': return this.tr('规则', 'Rules');
+      default: return this.tr('场景', 'Scenes');
+    }
+  }
+
+  private resourceTypeLabel(kind: string): string {
+    if (this.resourceGroup === 'lines') return this.lineType(kind);
+    switch (kind) {
+      case 'url': return 'URL';
+      case 'manual': return this.tr('手动', 'Manual');
+      case 'application': return this.tr('应用', 'Application');
+      case 'group': return this.tr('组合', 'Group');
+      case 'native': return this.tr('原生', 'Native');
+      default: return kind;
+    }
+  }
+
+  private resourceTypeOptions(): MenuElement[] {
+    const types = this.resourceGroup === 'lines' ? ['vpn', 'shadowsocks'] : ['manual', 'url'];
+    return types.map((kind: string): MenuElement => ({
+      value: this.resourceTypeLabel(kind),
+      action: () => { if (this.resourceDraft) this.resourceDraft.type = kind; }
+    }));
+  }
+
+  private confirmDeleteResource(): void {
+    const line = this.resourceGroup === 'lines';
+    this.getUIContext().showAlertDialog({
+      title: line ? this.tr('删除线路？', 'Delete Line?') : this.tr('删除规则？', 'Delete Rule?'),
+      message: this.tr('请先解除场景或配置对此条目的引用。', 'Remove references to this item before deleting it.'),
+      primaryButton: { value: this.tr('取消', 'Cancel'), action: () => {} },
+      secondaryButton: { value: this.tr('删除', 'Delete'), action: () => { this.saveResource(true); } }
+    });
+  }
+
+  private canEditDraft(): boolean {
+    return this.canEditResources() && !!this.resourceDraft &&
+      (this.resourceGroup !== 'rules' || !this.protectedRule(this.resourceDraft.id));
+  }
+
+  private ruleFormatLabel(format: string): string {
+    switch (format) {
+      case 'srs':
+      case 'binary': return 'sing-box .srs';
+      case 'json':
+      case 'source': return 'sing-box .json';
+      case 'text': return this.tr('纯文本列表', 'Plain Text List');
+      default: return this.tr('自动', 'Auto');
+    }
+  }
+
+  private ruleFormatOptions(): MenuElement[] {
+    return ['auto', 'srs', 'json', 'text'].map((format: string): MenuElement => ({
+      value: this.ruleFormatLabel(format),
+      action: () => { if (this.resourceDraft) this.resourceDraft.format = format; }
+    }));
+  }
+
+  @Builder
+  editorHeading(args: NoteArgs) {
+    Text(args.text).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink_secondary'))
+      .padding({ left: 14, right: 14 }).margin({ top: 12 })
+  }
+
+  @Builder
+  editorNote(note: string) {
+    Text(note).fontSize(13).fontColor($r('app.color.ink_secondary')).padding({ left: 14, right: 14 })
+  }
+
+  @Builder
+  editorDivider() {
+    Divider().color($r('app.color.hairline')).margin({ left: 16, right: 16 })
+  }
+
+  @Builder
+  editorValue(args: EditorValueArgs) {
+    Row({ space: 8 }) {
+      if (args.label) { Text(args.label).fontSize(16).fontColor($r('app.color.ink')).layoutWeight(1) }
+      Text(args.value).fontSize(15).fontColor($r('app.color.ink_secondary'))
+      if (args.picker) { SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12)
+          .fontColor([$r('app.color.ink_secondary')]).accessibilityLevel('no') }
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+  }
+
+  @Builder
+  editorAction(args: RowArgs, destructive: boolean = false) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 10 }) {
+        if (destructive || args.icon) {
+          SymbolGlyph(destructive ? $r('sys.symbol.trash') : args.icon).fontSize(18)
+            .fontColor([destructive ? $r('app.color.danger') : $r('app.color.accent')]).accessibilityLevel('no')
+        }
+        Text(args.title).fontSize(16).layoutWeight(1).textAlign(TextAlign.Start)
+          .fontColor(destructive ? $r('app.color.danger') : $r('app.color.accent'))
+      }.width('100%')
+    }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: 16, right: 16 })
+      .backgroundColor(Color.Transparent).enabled(args.active).opacity(args.active ? 1 : 0.5).onClick(args.action)
+  }
+
+  @Builder
+  resourceField(field: ResourceField) {
+    if (field.multiline) {
+      TextArea({ text: field.value, placeholder: field.placeholder || field.label }).height(112)
+        .backgroundColor(Color.Transparent).borderRadius(0).padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        .fontSize(15).fontFamily('monospace').fontColor($r('app.color.ink'))
+        .placeholderColor($r('app.color.ink_secondary')).accessibilityText(field.label)
+        .enabled(this.resourceDraft ? this.canEditDraft() : this.canEditResources()).onChange(field.change)
+    } else {
+      Row({ space: 12 }) {
+        Text(field.label).fontSize(16).fontColor($r('app.color.ink')).constraintSize({ maxWidth: '48%' })
+        TextInput({ text: field.value }).type(field.type || InputType.Normal).height(48).layoutWeight(1)
+          .fontSize(16).textAlign(TextAlign.End).fontColor($r('app.color.ink'))
+          .padding(0).borderRadius(0).backgroundColor(Color.Transparent)
+          .accessibilityText(field.label).enabled(this.resourceDraft ? this.canEditDraft() : this.canEditResources()).onChange(field.change)
+      }.width('100%').padding({ left: 16, right: 16 })
+    }
+  }
+
+  @Builder
+  resourceEditor() {
+    if (this.resourceDraft) {
+      Column({ space: 8 }) {
+        this.editorHeading({ text: this.tr('基本信息', 'Basics') })
+        Column() {
+          this.resourceField({ label: this.tr('名称', 'Name'), value: this.resourceDraft.name,
+            change: (value: string) => { if (this.resourceDraft) this.resourceDraft.name = value; } })
+          this.editorDivider()
+          if (this.resourceDraft.creating) {
+            Button({ type: ButtonType.Normal }) {
+              this.editorValue({ label: this.tr('类型', 'Type'), value: this.resourceTypeLabel(this.resourceDraft.type), picker: true })
+            }.width('100%').padding(0).backgroundColor(Color.Transparent)
+              .enabled(this.canEditResources()).bindMenu(this.resourceTypeOptions())
+          } else {
+            this.editorValue({ label: this.tr('类型', 'Type'), value: this.resourceTypeLabel(this.resourceDraft.type) })
+          }
+          this.editorDivider()
+          Column() {
+            this.toggleRow({ title: this.tr('启用', 'Enabled'), on: this.resourceDraft.enabled,
+              change: (enabled: boolean) => { if (this.resourceDraft) this.resourceDraft.enabled = enabled; } })
+          }.width('100%').enabled(this.canEditDraft())
+        }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        if (this.resourceDraft.type === 'vpn' || this.resourceDraft.type === 'shadowsocks') {
+          this.editorHeading({ text: this.lineType(this.resourceDraft.type) })
+          Column() {
+            this.resourceField({ label: this.tr('服务器', 'Server'), value: this.resourceDraft.server,
+              change: (value: string) => { if (this.resourceDraft) this.resourceDraft.server = value; } })
+            this.editorDivider()
+            if (this.resourceDraft.type === 'vpn') {
+              this.resourceField({ label: this.tr('用户名', 'Username'), value: this.resourceDraft.username,
+                change: (value: string) => { if (this.resourceDraft) this.resourceDraft.username = value; } })
+            } else {
+              this.resourceField({ label: this.tr('端口', 'Port'), value: this.resourceDraft.port, type: InputType.Number,
+                change: (value: string) => { if (this.resourceDraft) this.resourceDraft.port = value; } })
+              this.editorDivider()
+              this.resourceField({ label: this.tr('加密方法', 'Method'), value: this.resourceDraft.method,
+                change: (value: string) => { if (this.resourceDraft) this.resourceDraft.method = value; } })
+            }
+            this.editorDivider()
+            this.resourceField({ label: this.tr('密码', 'Password'), value: this.resourceDraft.password, type: InputType.Password,
+              change: (value: string) => { if (this.resourceDraft) this.resourceDraft.password = value; } })
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        } else if (this.resourceDraft.type === 'manual') {
+          this.editorHeading({ text: this.tr('域名（每行一个）', 'Domains (one per line)') })
+          Column() {
+            this.resourceField({ label: this.tr('域名', 'Domains'), placeholder: 'example.com', value: this.resourceDraft.domains,
+              multiline: true, change: (value: string) => { if (this.resourceDraft) this.resourceDraft.domains = value; } })
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+          this.editorHeading({ text: this.tr('IP CIDR（每行一个）', 'IP CIDRs (one per line)') })
+          Column() {
+            this.resourceField({ label: 'IP CIDR', placeholder: '192.0.2.0/24', value: this.resourceDraft.cidrs,
+              multiline: true, change: (value: string) => { if (this.resourceDraft) this.resourceDraft.cidrs = value; } })
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+        } else if (this.resourceDraft.type === 'url') {
+          this.editorHeading({ text: this.tr('远程规则', 'Remote Rule') })
+          Column() {
+            this.resourceField({ label: 'URL', value: this.resourceDraft.url,
+              change: (value: string) => { if (this.resourceDraft) this.resourceDraft.url = value; } })
+            this.editorDivider()
+            Button({ type: ButtonType.Normal }) {
+              this.editorValue({ label: this.tr('格式', 'Format'), value: this.ruleFormatLabel(this.resourceDraft.format), picker: true })
+            }.width('100%').padding(0).backgroundColor(Color.Transparent)
+              .enabled(this.canEditDraft()).bindMenu(this.ruleFormatOptions())
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface'))
+          this.editorNote(this.tr('请输入 HTTPS 地址。', 'Enter an HTTPS URL.'))
+        }
+        if (this.resourceGroup === 'rules' && this.protectedRule(this.resourceDraft.id)) {
+          this.editorNote(this.tr('连接验收规则由系统管理。', 'The app manages this connection acceptance rule.'))
+        } else if (!this.resourceDraft.creating) {
+          Column() {
+            this.editorAction({
+              title: this.resourceGroup === 'lines' ? this.tr('删除线路', 'Delete Line') : this.tr('删除规则', 'Delete Rule'),
+              active: this.canEditDraft(), action: () => { this.confirmDeleteResource(); }
+            }, true)
+          }.width('100%').borderRadius(22).backgroundColor($r('app.color.surface')).margin({ top: 16 })
+        }
+        if (this.notice) { this.editorNote(this.notice) }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }
+  }
+
+  @Builder
+  resourcePage() {
+    Column({ space: 8 }) {
+      this.resourceHeader()
+      if (!this.resourceDraft && !this.sceneView) {
+        this.resourceTabs()
+        if (this.notice) { this.editorNote(this.notice) }
+      }
+      Scroll(this.resourceScroller) {
+        Column() {
+          if (this.resourceDraft) {
+            this.resourceEditor()
+          } else if (this.sceneView) {
+            this.sceneSettings()
+          } else if (this.resourceGroup === 'lines') {
+            this.linesSettings()
+          } else if (this.resourceGroup === 'rules') {
+            this.rulesSettings()
+          } else if (this.resourceGroup === 'scenarios') {
+            this.scenariosSettings()
+          }
+        }.width('100%').padding({ top: 8, bottom: 28 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top)
+    }.width('100%').height('100%').padding({ left: 16, right: 16, top: 8 })
   }
 
   private settingsTitle(): string {
     if (this.accountID) return this.tr('账号', 'Account');
-    if (this.sceneView) return this.tr('场景出口', 'Scenario Exits');
+    if (this.sceneView && !this.resourceGroup) return this.resourceTitle();
     if (this.dataUse) return this.tr('数据使用说明', 'How XDial Uses Data');
     switch (this.settingsGroup) {
       case 'location': return this.tr('地点场景', 'Location Scenarios');
       case 'diag': return this.tr('诊断信息', 'Diagnostics');
-      case 'lines':
-      case 'rules':
-      case 'scenarios':
-        return this.tr('线路与规则', 'Lines & Rules');
       default: return this.tr('设置', 'Settings');
     }
-  }
-
-  private showAddScene(): boolean {
-    return this.settingsGroup === 'scenarios' && !this.sceneView && !this.accountID && this.choices.length > 0;
   }
 
   @Builder
@@ -1736,21 +2474,14 @@ struct Index {
         Divider().vertical(true).color($r('app.color.hairline')).height('100%')
       }
       Column() {
-        if (!this.wide || this.accountID || this.showAddScene()) {
+        if (this.diagnostics && !this.accountID) {
+          this.diagnosticsHeader()
+        } else if (this.sceneView && !this.resourceGroup && !this.accountID) {
+          Column() { this.resourceHeader(true) }.width('100%').padding({ left: 16, right: 16, top: 8 })
+        } else if (!this.wide || this.accountID) {
           Row({ space: 12 }) {
-            if (this.accountID || !this.wide) {
-              Text(this.settingsTitle()).fontSize(18).fontWeight(FontWeight.Bold).layoutWeight(1)
-                .textAlign(this.accountID || this.showAddScene() ? TextAlign.Start : TextAlign.Center)
-            } else {
-              Blank()
-            }
-            if (this.showAddScene()) {
-              Button('+').type(ButtonType.Circle).width(44).height(44)
-                .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
-                .accessibilityText(this.tr('添加场景', 'Add scene'))
-                .enabled(!this.busy && !this.commandPending && this.phase === '未连接')
-                .onClick(() => { this.showScene(this.selected || this.choices[0].id, true); })
-            }
+            Text(this.settingsTitle()).fontSize(18).fontWeight(FontWeight.Bold).layoutWeight(1)
+              .textAlign(this.accountID ? TextAlign.Start : TextAlign.Center)
             if (this.accountID) {
               Button(this.tr('取消', 'Cancel')).type(ButtonType.Capsule).height(44)
                 .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
@@ -1764,10 +2495,6 @@ struct Index {
               .width('100%').padding({ left: 20, right: 20, top: 16, bottom: 28 })
           }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
-          if (this.isResourceGroup() && !this.sceneView) {
-            Column() { this.resourceTabs() }.width('100%')
-              .padding({ left: this.wide ? 20 : 16, right: this.wide ? 20 : 16, top: 12 })
-          }
           this.settingsScroll()
         }
       }.layoutWeight(1).height('100%')
@@ -1836,6 +2563,15 @@ struct Index {
         if (width > 0) this.wide = width >= 700;
         const height = parseFloat(area.height.toString());
         if (height > 0) this.shortSettings = height < 430;
+      })
+      .bindSheet(this.settings && !!this.resourceGroup, this.resourcePage(), {
+        height: '96%',
+        preferType: SheetType.BOTTOM,
+        backgroundColor: $r('app.color.canvas'),
+        maskColor: '#66000000',
+        showClose: false,
+        dragBar: false,
+        onWillDismiss: (action: DismissSheetAction) => { this.dismissResources(action); }
       })
   }
 }
