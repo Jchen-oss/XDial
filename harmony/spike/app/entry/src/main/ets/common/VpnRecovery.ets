@@ -1,4 +1,4 @@
-import { Want } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { process, util } from '@kit.ArkTS';
@@ -7,6 +7,7 @@ import { appendStatus, call, collectNetwork } from './CoreBridge';
 import { clearPendingReconnect, noticeDisconnect } from './Notices';
 import { AUTO_RECONNECT, readFlag } from './Prefs';
 import { clearProbeFiles, ConnectionEventKind, recordConnection, TimelineWriter } from './ConnectionDiagnostics';
+import { ExtensionBinding } from './ExtensionBinding';
 
 function intentPath(dir: string): string { return dir + '/vpn-request'; }
 function ownerPath(dir: string, token: string): string { return dir + '/vpn-owner-' + token; }
@@ -25,6 +26,8 @@ let stoppingToken = '';
 const START_TIMEOUT_MS = 45000;
 export async function stopRequest(dir: string, bundle: string, token: string): Promise<void> {
   stoppingToken = token;
+  // Unbind first so the connection does not hold the extension after the stop.
+  ExtensionBinding.release();
   recordConnection(dir, TimelineWriter.App, ConnectionEventKind.Disconnect);
   try {
     // A request awaiting system authorization may never get a response.
@@ -71,6 +74,11 @@ export function endRequest(dir: string, token: string): void {
 export function trafficPath(dir: string, token: string): string { return dir + '/vpn-traffic-' + token; }
 export class TrafficSample { up: number = 0; down: number = 0; at: number = 0; }
 
+// The extension rewrites the sample every second, so `at` doubles as its heartbeat.
+export function readTraffic(dir: string, token: string): TrafficSample | undefined {
+  try { return JSON.parse(fileIo.readTextSync(trafficPath(dir, token))) as TrafficSample; } catch (e) { return undefined; }
+}
+
 export function acknowledge(dir: string, token: string): void {
   if (requested(dir) === token) write(ownerPath(dir, token), process.pid.toString());
 }
@@ -105,13 +113,23 @@ export function vpnWant(bundle: string, token: string): Want {
 
 // Lives in the application process so reclaiming the VPN extension also
 // releases its PID while the outstanding user request remains observable.
-export function watchRecovery(dir: string, bundle: string): () => void {
+// It also keeps the host bound to the live extension, independent of the
+// reconnect switches.
+export function watchRecovery(ctx: common.UIAbilityContext): () => void {
+  const dir = ctx.filesDir;
+  const bundle = ctx.applicationInfo.name;
+  ExtensionBinding.attach(ctx);
   let closed = false;
   let timer = -1;
   const poll = async (): Promise<void> => {
     let delay = 1000;
     try {
       const token = requested(dir);
+      if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token))) {
+        ExtensionBinding.sync(token, readTraffic(dir, token)?.at ?? 0);
+      } else {
+        ExtensionBinding.release();
+      }
       if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token)) &&
         !readFlag(dir, AUTO_RECONNECT, true)) {
         // Auto reconnect is off: once the extension is gone, end the request so the
@@ -142,5 +160,5 @@ export function watchRecovery(dir: string, bundle: string): () => void {
     }
   };
   timer = setTimeout(poll, 1000);
-  return (): void => { closed = true; clearTimeout(timer); };
+  return (): void => { closed = true; clearTimeout(timer); ExtensionBinding.release(); };
 }
