@@ -2,7 +2,9 @@
 // a status file the UI reads. The extension serializes network and user changes.
 import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
+import { rpc } from '@kit.IPCKit';
 import { appendStatus, call, prepareCore, collectNetwork, interfacesJson, parseResult } from '../common/CoreBridge';
+import { BIND_ONLY_PARAM } from '../common/ExtensionBinding';
 
 import { fileIo } from '@kit.CoreFileKit';
 import { atomicWrite, readProfile, profileAction, ProfileView, RoutingChoice } from '../common/ProfileStore';
@@ -45,6 +47,20 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private probeBusy: boolean = false;
   private completedProbe: string = '';
   private probeEpoch: number = 0;
+
+  // Set when a bind cold-starts this extension; such an instance owns no session.
+  private bindOnly: boolean = false;
+  private bindStub: rpc.RemoteObject | undefined = undefined;
+
+  // The host binds the running extension (ExtensionBinding) so the system counts an
+  // app process as connected to it and lifts it out of the first low-memory-kill tier.
+  // The object carries no calls, but the framework ends the extension without one.
+  onConnect(_want: Want): rpc.RemoteObject {
+    if (this.bindStub === undefined) {
+      this.bindStub = new rpc.RemoteObject('com.xd.xdial.vpn.bind');
+    }
+    return this.bindStub;
+  }
 
   private record(kind: ConnectionEventKind): void {
     recordConnection(this.context.filesDir, TimelineWriter.Tunnel, kind);
@@ -212,6 +228,13 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   }
 
   onCreate(want: Want): void {
+    // A bind launches a stopped extension. Build no tunnel; end it at once.
+    if (want.parameters?.[BIND_ONLY_PARAM] === true) {
+      this.bindOnly = true;
+      this.closed = true;
+      vpnExtension.stopVpnExtensionAbility(want).catch((e: Error) => this.log('bind-only stop failed: ' + e.message));
+      return;
+    }
     this.token = String(want.parameters?.['request'] ?? '');
     if (!this.token || requested(this.context.filesDir) !== this.token) {
       vpnExtension.stopVpnExtensionAbility(want).catch((e: Error) => this.log(e.message));
@@ -297,6 +320,9 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   }
 
   onDestroy(): void {
+    this.bindStub = undefined;
+    // A bind-only instance never started a core or a tunnel.
+    if (this.bindOnly) return;
     this.closed = true;
     endRequest(this.context.filesDir, this.token);
     clearTimeout(this.refreshTimer);

@@ -12,7 +12,7 @@
       {
         "name": "EntryAbility",
         "orientation": "auto_rotation",
-        "backgroundModes": ["location"],
+        "backgroundModes": ["dataTransfer", "location"],
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "description": "$string:ability_desc",
         "icon": "$media:icon",

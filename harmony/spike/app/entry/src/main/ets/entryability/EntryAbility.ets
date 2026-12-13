@@ -7,7 +7,7 @@ export default class EntryAbility extends UIAbility {
   private stopWatching?: () => void;
 
   onCreate(): void {
-    this.stopWatching = watchRecovery(this.context.filesDir, this.context.applicationInfo.name);
+    this.stopWatching = watchRecovery(this.context);
   }
 
   onDestroy(): void { this.stopWatching?.(); }
