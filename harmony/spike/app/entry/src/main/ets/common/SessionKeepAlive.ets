@@ -54,6 +54,8 @@ export class SessionKeepAlive {
   private static publishedTitle: string = '';
   private static publishFailed: boolean = false;
   private static listening: boolean = false;
+  // The system may suspend the task; its live view cannot be updated until it resumes.
+  private static suspended: boolean = false;
 
   private static readonly onCancel = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
     const task = SessionKeepAlive.task;
@@ -75,14 +77,32 @@ export class SessionKeepAlive {
   private static readonly onSuspend = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
     const task = SessionKeepAlive.task;
     if (!task || info.continuousTaskId !== task.continuousTaskId) return;
-    SessionKeepAlive.log('session task ' + (info.suspendState ? 'suspended' : 'resumed') +
-      '; reason=' + info.suspendReason);
+    if (!info.suspendState) {
+      SessionKeepAlive.resumed('resumed');
+      return;
+    }
+    SessionKeepAlive.suspended = true;
+    // From API 26 the reason is carried in suspendMessage; suspendReason may read -1.
+    const message = info.suspendMessage;
+    const reason = message ? Number(message.reason) : Number(info.suspendReason);
+    SessionKeepAlive.log('session task suspended; reason=' + reason +
+      (message && message.message ? ' (' + message.message + ')' : '') + ', live view paused');
   };
 
   private static readonly onActive = (info: backgroundTaskManager.ContinuousTaskActiveInfo): void => {
     const task = SessionKeepAlive.task;
-    if (task && info.id === task.continuousTaskId) SessionKeepAlive.log('session task active again');
+    if (task && info.id === task.continuousTaskId) SessionKeepAlive.resumed('active again');
   };
+
+  // The live view lapsed while suspended; publish it on the next poll.
+  private static resumed(how: string): void {
+    if (!SessionKeepAlive.suspended) return;
+    SessionKeepAlive.suspended = false;
+    SessionKeepAlive.publishedAtMs = 0;
+    SessionKeepAlive.publishedTitle = '';
+    SessionKeepAlive.publishFailed = false;
+    SessionKeepAlive.log('session task ' + how + ', republishing live view');
+  }
 
   static attach(ctx: common.UIAbilityContext): void {
     SessionKeepAlive.ctx = ctx;
@@ -111,6 +131,7 @@ export class SessionKeepAlive {
     SessionKeepAlive.generation++;
     SessionKeepAlive.token = '';
     SessionKeepAlive.nextAttemptAtMs = 0;
+    SessionKeepAlive.suspended = false;
     const task = SessionKeepAlive.task;
     SessionKeepAlive.task = undefined;
     const ctx = SessionKeepAlive.ctx;
@@ -162,6 +183,7 @@ export class SessionKeepAlive {
         return;
       }
       SessionKeepAlive.task = task;
+      SessionKeepAlive.suspended = false;
       SessionKeepAlive.publishedAtMs = 0;
       SessionKeepAlive.publishFailed = false;
       SessionKeepAlive.log('session task held; id=' + task.continuousTaskId + ' notification=' + task.notificationId);
@@ -195,7 +217,7 @@ export class SessionKeepAlive {
   private static refresh(status: SessionStatus): void {
     const task = SessionKeepAlive.task;
     const ctx = SessionKeepAlive.ctx;
-    if (!task || !ctx) return;
+    if (!task || !ctx || SessionKeepAlive.suspended) return;
     const zh = readLanguage(ctx.filesDir) !== 'en';
     const title = status.connected ? (zh ? 'XDial 已连接' : 'XDial connected') :
       (zh ? 'XDial 正在连接' : 'XDial connecting');
