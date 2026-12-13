@@ -8,6 +8,7 @@ import { clearPendingReconnect, noticeDisconnect } from './Notices';
 import { AUTO_RECONNECT, readFlag } from './Prefs';
 import { clearProbeFiles, ConnectionEventKind, recordConnection, TimelineWriter } from './ConnectionDiagnostics';
 import { ExtensionBinding } from './ExtensionBinding';
+import { SessionKeepAlive, SessionStatus } from './SessionKeepAlive';
 
 function intentPath(dir: string): string { return dir + '/vpn-request'; }
 function ownerPath(dir: string, token: string): string { return dir + '/vpn-owner-' + token; }
@@ -28,6 +29,7 @@ export async function stopRequest(dir: string, bundle: string, token: string): P
   stoppingToken = token;
   // Unbind first so the connection does not hold the extension after the stop.
   ExtensionBinding.release();
+  SessionKeepAlive.release();
   recordConnection(dir, TimelineWriter.App, ConnectionEventKind.Disconnect);
   try {
     // A request awaiting system authorization may never get a response.
@@ -113,20 +115,32 @@ export function vpnWant(bundle: string, token: string): Want {
 
 // Lives in the application process so reclaiming the VPN extension also
 // releases its PID while the outstanding user request remains observable.
-// It also keeps the host bound to the live extension, independent of the
-// reconnect switches.
+// It also keeps the host bound to the live extension and holds the session's
+// continuous task, independent of the reconnect switches, so the watcher keeps
+// running while the app is in the background.
 export function watchRecovery(ctx: common.UIAbilityContext): () => void {
   const dir = ctx.filesDir;
   const bundle = ctx.applicationInfo.name;
   ExtensionBinding.attach(ctx);
+  SessionKeepAlive.attach(ctx);
   let closed = false;
   let timer = -1;
   const poll = async (): Promise<void> => {
     let delay = 1000;
     try {
       const token = requested(dir);
-      if (token && stoppingToken !== token && fileIo.accessSync(ownerPath(dir, token))) {
-        ExtensionBinding.sync(token, readTraffic(dir, token)?.at ?? 0);
+      const live = token && stoppingToken !== token ? token : '';
+      const status = new SessionStatus();
+      status.connected = live !== '' && fileIo.accessSync(ownerPath(dir, live));
+      const traffic = status.connected ? readTraffic(dir, live) : undefined;
+      if (traffic) {
+        status.up = traffic.up;
+        status.down = traffic.down;
+      }
+      // Every connection entry goes through the request file, so this covers all of them.
+      SessionKeepAlive.sync(live, status);
+      if (status.connected) {
+        ExtensionBinding.sync(live, traffic?.at ?? 0);
       } else {
         ExtensionBinding.release();
       }
@@ -160,5 +174,5 @@ export function watchRecovery(ctx: common.UIAbilityContext): () => void {
     }
   };
   timer = setTimeout(poll, 1000);
-  return (): void => { closed = true; clearTimeout(timer); ExtensionBinding.release(); };
+  return (): void => { closed = true; clearTimeout(timer); ExtensionBinding.release(); SessionKeepAlive.detach(); };
 }

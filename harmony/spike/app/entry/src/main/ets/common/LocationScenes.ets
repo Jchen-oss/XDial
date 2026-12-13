@@ -97,6 +97,8 @@ export class LocationMonitor {
   private renewalTimer: number = -1;
   private starting: boolean = false;
   private backgroundStarted: boolean = false;
+  // Id of this monitor's own task; the VPN session holds a separate one.
+  private taskId: number = -1;
   private revision: number = 0;
   private stopping: Promise<void> = Promise.resolve();
   private onCancel?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
@@ -135,16 +137,24 @@ export class LocationMonitor {
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });
       if (revision !== this.revision) return;
-      await backgroundTaskManager.startBackgroundRunning(ctx, backgroundTaskManager.BackgroundMode.LOCATION, agent);
+      const request = new backgroundTaskManager.ContinuousTaskRequest();
+      request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_LOCATION];
+      request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_NORMAL_NOTIFICATION];
+      request.wantAgent = agent;
+      const task = await backgroundTaskManager.startBackgroundRunning(ctx, request);
+      const taskId = task.continuousTaskId ?? -1;
       if (revision !== this.revision) {
-        await backgroundTaskManager.stopBackgroundRunning(ctx);
+        if (taskId >= 0) await backgroundTaskManager.stopBackgroundRunning(ctx, taskId);
         return;
       }
       this.backgroundStarted = true;
+      this.taskId = taskId;
       try {
-        const listener = (): void => {
+        const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+          if (info.id !== this.taskId) return;
           this.unlistenCancel();
           this.backgroundStarted = false;
+          this.taskId = -1;
           onCancel();
         };
         backgroundTaskManager.on('continuousTaskCancel', listener);
@@ -171,7 +181,10 @@ export class LocationMonitor {
     if (this.backgroundStarted) {
       this.backgroundStarted = false;
       this.unlistenCancel();
-      this.stopping = backgroundTaskManager.stopBackgroundRunning(ctx).catch(() => {});
+      const taskId = this.taskId;
+      this.taskId = -1;
+      // Stop by id: the id-less form would also end the VPN session's task.
+      if (taskId >= 0) this.stopping = backgroundTaskManager.stopBackgroundRunning(ctx, taskId).catch(() => {});
     }
   }
 }
