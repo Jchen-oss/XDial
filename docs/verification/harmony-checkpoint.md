@@ -57,3 +57,20 @@ Android 构建对照仍按计划执行。共享代码、依赖、公共脚本、
 
 在基线 `bcbcdc3` 上本地执行工作流的路径判断。03（`e6dab53`）、04（`9f77e6d`）分别及叠加时均命中轻量检查。
 混入核心、go.mod、其他端、公共脚本、工作流或无关文档，跨目录重命名，或目标提交不符时均保留全量检查。
+
+## 03 · 工具链与模拟器（2026-12-16）
+
+基线 `bcbcdc3`，macOS arm64，DevEco Studio / SDK 26.0.1，OpenHarmony 7.0.0.130 arm64 模拟器。
+按[构建清单](../../harmony/README.md)在干净基线副本加入本次源码，执行 `bash harmony/scripts/check-compat.sh 127.0.0.1:5555`。
+
+- Go 1.27.1 生成 AArch64 ELF 共享库，未改 Runtime。改用 Go 1.26.5 构建鸿蒙库或传入错误 SDK 版本时均在编译前拒绝。
+- 宿主 config、mobile、libbox 筛选测试通过。模拟器动态加载后 4 个原生线程各创建、检查并停止 20 个未连接实例，返回 XDIAL_CHECK_OK。
+- Go 1.26.5、NDK 27.1.12297006：鸿蒙构建前后 Android arm64 libbox 测试程序逐字节一致，本轮 SHA-256 为
+  `7036daa4f66cb79668bb829048f0c08d378ef2d02cf46cd0a448b25af04ce717`。未运行 Android 设备测试。
+
+### 实验 HAP（2026-12-15，非本次构建产物）
+
+独立实验基于 `0234bd8`，探针未入仓。Shell 中部分 Socket 操作被拒；带网络权限的模拟器 HAP 中，
+Go 原生 DNS、TCP 和 HTTPS 成功。系统提供默认网络与 DNS，ioctl 在查询 DNS 前取得接口索引。
+经本地 SOCKS5 入站和 Direct 出站完成 HTTPS 200、UDP 回环与 DNS 转发。停止核心后代理端口拒绝连接。
+网络订阅收到系统回调；断网为注入，重新订阅后手动断开意愿阻止了重连。真实切网、真机和系统 VPN 均未验收。
