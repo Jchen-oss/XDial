@@ -161,6 +161,25 @@ apply_tree_patch() {
 }
 case "${1:-}" in
 	"") ;;
+	--harmony)
+		# Only the disposable Harmony workspace receives the packet-device patches.
+		work="${2:?missing Harmony workspace}"
+		[[ "$(cd "$work" && pwd -P)" == "$repo_root"/build/harmony/compat.?????? ]] || exit 2
+		cd "$repo_root"
+		gvisor=github.com/sagernet/gvisor
+		version=v0.0.0-20250811.0-sing-box-mod.1
+		[[ "$(go list -mod=readonly -m -f '{{.Version}}' "$gvisor")" == "$version" ]] || exit 1
+		go mod download -modfile="$output_dir/xdial.mod" "$gvisor@$version"
+		cp -R "$(go env GOMODCACHE)/$gvisor@$version" "$work/gvisor"
+		cp -R "$output_dir/sing-tun" "$work/sing-tun"
+		for dep in gvisor sing-tun; do
+			chmod -R u+w "$work/$dep"
+			apply_tree_patch "$work/$dep" "$repo_root/patches/harmony/$dep.patch" exact
+		done
+		cd "$work"
+		go work init ../../.. ./gvisor ./sing-tun ../../patched-go/{tailscale,sing-box,sslcon}
+		exit 0
+		;;
 	--check)
 		if [[ \
 			-f "${output_dir}/xdial.work" &&
@@ -177,7 +196,7 @@ case "${1:-}" in
 		exit 1
 		;;
 	*)
-		echo "usage: $0 [--check]" >&2
+		echo "usage: $0 [--check | --harmony workspace]" >&2
 		exit 2
 		;;
 esac

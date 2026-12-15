@@ -15,3 +15,15 @@ for (let i = 0; i < 80; i++) {
   assert.throws(() => native.network(id, snapshot));
 }
 console.log('NODE_ABI_OK 80');
+const id = native.create();
+assert.deepEqual(JSON.parse(native.traffic(id)), {upload_bytes: 0, download_bytes: 0});
+for (const bad of [-1, 0, 0.5, NaN, Infinity, 2147483648, '1']) {
+  assert.throws(() => native.start(id, bad), /invalid TUN fd/);
+}
+assert.throws(() => native.start(id, 1), /invalid prepared/);
+assert.throws(() => native.prepare(id, '{}'), /invalid VPN parameters/);
+assert.throws(() => native.prepare(id, '{'), /invalid VPN request/);
+native.release(id);
+assert.throws(() => native.traffic(id));
+assert.throws(() => native.prepare(id, '{}'));
+console.log('VPN_ABI_OK');

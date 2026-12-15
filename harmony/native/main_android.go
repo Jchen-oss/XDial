@@ -75,6 +75,7 @@ func XDialRelease(handle C.uint) *C.char {
 		return result(errors.New("invalid core handle"))
 	}
 	delete(registry.cores, id)
+	delete(pending, id)
 	return result(core.Stop())
 }
 

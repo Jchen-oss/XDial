@@ -1,0 +1,36 @@
+--- a/pkg/tcpip/link/fdbased/endpoint.go
++++ b/pkg/tcpip/link/fdbased/endpoint.go
+@@ -182,4 +182,7 @@
+ // +stateify savable
+ type Options struct {
++	// KnownPacketDevice identifies a system-provided, non-socket TUN.
++	KnownPacketDevice bool
++
+ 	// FDs is a set of FDs used to read/write packets.
+ 	FDs []int
+@@ -318,5 +321,5 @@
+ 		}
+ 
+-		isSocket, err := isSocketFD(fd)
++		isSocket, err := isSocketFD(fd, opts.KnownPacketDevice)
+ 		if err != nil {
+ 			return nil, err
+@@ -408,7 +411,10 @@
+ }
+ 
+-func isSocketFD(fd int) (bool, error) {
++func isSocketFD(fd int, knownPacketDevice bool) (bool, error) {
+ 	var stat unix.Stat_t
+ 	if err := unix.Fstat(fd, &stat); err != nil {
++		if knownPacketDevice && err == unix.EACCES {
++			return false, nil
++		}
+ 		return false, fmt.Errorf("unix.Fstat(%v,...) failed: %v", fd, err)
+ 	}
+@@ -893,5 +899,5 @@
+ func NewInjectable(fd int, mtu uint32, capabilities stack.LinkEndpointCapabilities) (*InjectableEndpoint, error) {
+ 	unix.SetNonblock(fd, true)
+-	isSocket, err := isSocketFD(fd)
++	isSocket, err := isSocketFD(fd, false)
+ 	if err != nil {
+ 		return nil, err

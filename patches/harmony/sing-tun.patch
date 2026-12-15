@@ -1,0 +1,22 @@
+--- a/tun.go
++++ b/tun.go
+@@ -108,4 +108,5 @@
+ 	InterfaceMonitor                      DefaultInterfaceMonitor
+ 	FileDescriptor                        int
++	KnownPacketDevice                     bool
+ 	Logger                                logger.Logger
+ 
+--- a/tun_linux_gvisor.go
++++ b/tun_linux_gvisor.go
+@@ -76,4 +76,5 @@
+ 		ep, err := fdbased.New(&fdbased.Options{
+ 			FDs:                  []int{t.tunFd},
++			KnownPacketDevice:    t.options.KnownPacketDevice,
+ 			MTU:                  t.options.MTU,
+ 			ProcessorsPerChannel: 1,
+@@ -90,4 +91,5 @@
+ 		ep, err := fdbased.New(&fdbased.Options{
+ 			FDs:                  []int{t.tunFd},
++			KnownPacketDevice:    t.options.KnownPacketDevice,
+ 			MTU:                  t.options.MTU,
+ 			ProcessorsPerChannel: 1,

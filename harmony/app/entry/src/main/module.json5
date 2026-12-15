@@ -32,6 +32,14 @@
         ]
       }
     ],
+    "extensionAbilities": [
+      {
+        "name": "XDialVpnAbility",
+        "srcEntry": "./ets/vpn/XDialVpnAbility.ets",
+        "type": "vpn",
+        "exported": false
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
