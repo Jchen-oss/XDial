@@ -37,13 +37,13 @@ Apple Silicon 上执行 `bash harmony/scripts/check-host.sh`，使用 DevEco 自
 ## 系统 VPN 与 Direct（05）
 
 使用 Debug HAP 和已授权的测试手机。当前扩展需要 API 22 起提供的进程保护能力。
-本阶段仅接受一个 Direct Line、无规则集的验收 Profile。Profile 由验收环境提供，
+复测 05 时使用仅含 Direct Line、无规则集的验收 Profile。Profile 由验收环境提供，
 包内无默认配置。先用本地签名构建并安装，再将配置放到 entry 模块的私有目录。
 
 ```sh
 bash harmony/scripts/build-hap.sh
 hdc -t "$target" install -r harmony/app/entry/build/default/outputs/default/entry-default-signed.hap
-hdc -t "$target" file send -b com.xd.xdial.debug "$profile" /data/storage/el2/base/haps/entry/files/pr05-direct.json
+hdc -t "$target" file send -b com.xd.xdial.debug "$profile" /data/storage/el2/base/haps/entry/files/vpn-profile.json
 hdc -t "$target" shell aa start -b com.xd.xdial.debug -a EntryAbility
 ```
 
@@ -60,3 +60,40 @@ hdc -t "$target" shell aa start -b com.xd.xdial.debug -a EntryAbility
 在独立临时工作区内，sing-tun 将设备标识传给 gVisor，后者只对标识明确且 Fstat 返回
 EACCES 的设备按非套接字处理。其他描述符与其他错误按原路径处理。鸿蒙以外的构建
 不应用 `patches/harmony`。系统开放这两项查询或依赖提供等效能力后，分别撤去对应适配并复测。
+
+## Direct 与 Shadowsocks 双出口（06）
+
+沿用 05 的安装与授权步骤。06 起统一读取 `vpn-profile.json`，旧的 `pr05-direct.json` 不再使用。
+验收只使用临时配置，支持 Direct、Shadowsocks 和手动规则。配置文件包含明文测试密钥，
+请使用独立测试设备，不要导入业务账号。域名和 CIDR 的绑定、DNS 和转发均由共享核心编译和执行。
+
+在同一 Wi-Fi 下设置 `lan` 为 Mac 的局域网 IPv4 地址，`target` 为手机的 hdc 目标。
+在仓库根目录构建普通包后，启动只允许测试目的地的服务。服务运行 15 分钟，退出时移除临时配置。
+
+```sh
+GOWORK="$PWD/build/patched-go/xdial.work" GOTOOLCHAIN=go1.26.5 go build -tags harmony -o build/harmony/egress ./harmony/tests/egress
+build/harmony/egress "$lan" build/harmony/split.json
+```
+
+在另一终端用 05 的 file send 命令下发 `profile=build/harmony/split.json`，再连接 VPN。
+
+- 用系统浏览器依次打开 `http://<Mac 的局域网 IP>:18086/probe` 和 `http://192.0.2.6:18086/probe`。
+  后者是文档保留地址，只有测试代理把它转到同一个接收端。核对 HTTP Host 和 TCP 对端，
+  分别为手机和 Mac。每页还会用两个 WebRTC 连接发送 STUN 探测，核对 UDP 对端、
+  事务编号和页面上的两条成功提示。代理端同时应记录解密后的 TCP 和 UDP 目标。
+- DNS 核验使用 `bash harmony/scripts/build-hap.sh egress`，签名产物在
+  `build/harmony/egress-test/app/entry/build/default/outputs/default/`。断开后覆盖安装并重连。
+  独立 Go overlay 观察 sing-box 同步和异步 DNS 交换，只记录测试后缀代号、时间、类型、
+  传输和返回码。普通包和 04 验收包均检查不含该追踪入口。
+- 用浏览器访问 `http://xdial06-<新编号>.example.org/` 和 `http://xdial06-<新编号>.example.net/`。
+  用下方命令取回追加日志，按本轮时间核对 org 经 UDP、net 经 HTTPS 且代理端出现
+  1.1.1.1:443。仅核对查询和应答，不要求这些合成域名有网页。返回码 -1 表示交换失败。
+
+```sh
+hdc -t "$target" file recv -b com.xd.xdial.debug /data/storage/el2/base/haps/entry/files/xdial06-dns.log build/harmony/dns.log
+```
+
+断开后把临时副本中的 ss_port 改为未监听端口，重新下发并重连。更换测试编号，
+确认 net 失败且未改走 UDP，org 仍可解析。最后断开、停止服务、覆盖安装普通包，
+并以无密钥的 Direct Profile 覆盖设备上的配置。接收端证据区分局域网内的两条路径，
+不能据此推断两个不同的公网 NAT 地址。

@@ -25,6 +25,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"syscall"
 
 	"github.com/kafeifei/xdial/core/config"
@@ -84,24 +86,56 @@ func tunnelMTU(data string, mtu int) (string, error) {
 	return string(out), err
 }
 
+// Limit the acceptance build to offline manual rules. Only the shared
+// compiler decides which lines are active and how DNS and traffic are routed.
+func validateAcceptanceProfile(raw string) error {
+	profile, err := config.ParseProfile([]byte(raw))
+	if err != nil || config.ValidateDocumentProfile(profile) != nil {
+		return errors.New("invalid acceptance profile")
+	}
+	for _, line := range profile.Lines {
+		switch line.Type {
+		case config.LineTypeDirect:
+		case config.LineTypeShadowsocks:
+			if line.SSServer == "" || line.SSPort < 1 || line.SSPort > 65535 || line.SSMethod == "" || line.SSPass == "" {
+				return errors.New("incomplete Shadowsocks line")
+			}
+		default:
+			return errors.New("unsupported acceptance line")
+		}
+	}
+	for _, rule := range profile.RuleSets {
+		if rule.Type != config.RuleSetTypeManual {
+			return errors.New("expected manual acceptance rules")
+		}
+	}
+	if _, err = config.BuildConnectionPlan(profile); err != nil {
+		return errors.New("invalid connection plan")
+	}
+	return nil
+}
+
 func prepare(core *libbox.Libbox, p preparation) (session, error) {
 	if p.NetID <= 0 || p.MTU < 1280 || p.MTU > 65535 || p.Base == "" || len(p.DNS) == 0 {
 		return session{}, errors.New("invalid VPN parameters")
 	}
-	profile, err := config.ParseRuntimeProfile([]byte(p.Profile))
-	if err != nil || len(profile.Lines) != 1 || profile.Lines[0].Type != config.LineTypeDirect || len(profile.RuleSets) != 0 {
-		return session{}, errors.New("expected Direct acceptance profile without rule sets")
+	if err := validateAcceptanceProfile(p.Profile); err != nil {
+		return session{}, err
 	}
-	if _, err = config.BuildConnectionPlan(profile); err != nil {
-		return session{}, errors.New("invalid connection plan")
+	// The OHOS app process has no inherited SSL_CERT_DIR. Use the system roots
+	// for TLS (including the compiler-selected DoH transport).
+	if runtime.GOOS == "android" {
+		if err := os.Setenv("SSL_CERT_DIR", "/etc/security/certificates"); err != nil {
+			return session{}, err
+		}
 	}
-	if err = core.SetSocketProtector(p.NetID); err != nil {
+	if err := core.SetSocketProtector(p.NetID); err != nil {
 		return session{}, err
 	}
 	dns, _ := json.Marshal(p.DNS)
 	compiled, err := core.PrepareAndroidConfig(p.Profile, string(dns), p.Base, nil)
 	if err != nil {
-		return session{}, err
+		return session{}, errors.New("VPN configuration preparation failed")
 	}
 	compiled, err = tunnelMTU(compiled, p.MTU)
 	if err != nil {
@@ -188,7 +222,10 @@ func XDialStart(handle C.uint, fd C.int) *C.char {
 	// Libbox duplicates this borrowed fd. The VPN extension owns the original.
 	core.SetTunFD(int(fd))
 	core.SetTunOpener(systemTunnel(int(fd)))
-	return result(core.StartAndroidSession(s.profile, s.compiled, nil))
+	if err := core.StartAndroidSession(s.profile, s.compiled, nil); err != nil {
+		return result(errors.New("VPN session start failed"))
+	}
+	return nil
 }
 
 //export XDialTraffic
