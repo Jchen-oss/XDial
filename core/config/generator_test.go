@@ -1016,6 +1016,9 @@ func TestGenerateMacOSModeUnchanged(t *testing.T) {
 		t.Errorf("macOS cache_file path should stay relative, got %v", cache["path"])
 	}
 	tun := cfg.Inbounds[0]
+	if got := tun["mtu"]; got != float64(9000) {
+		t.Errorf("macOS tun MTU = %v, want 9000", got)
+	}
 	if tun["auto_route"] != true || tun["stack"] != "system" {
 		t.Error("macOS tun should keep auto_route/stack")
 	}
