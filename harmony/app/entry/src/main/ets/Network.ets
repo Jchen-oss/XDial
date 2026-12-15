@@ -13,6 +13,7 @@ export class Network {
   dns: string[] = [];
   index: number = 0;
   netId: number = 0;
+  validated: boolean = false;
 }
 
 export function refresh(handle: number): Network {
@@ -23,7 +24,9 @@ export function refresh(handle: number): Network {
   }
   const net = connection.getDefaultNetSync();
   const p = connection.getConnectionPropertiesSync(net);
-  const types = connection.getNetCapabilitiesSync(net).bearerTypes;
+  const caps = connection.getNetCapabilitiesSync(net);
+  const types = caps.bearerTypes;
+  s.validated = caps.networkCap?.includes(connection.NetCap.NET_CAPABILITY_VALIDATED) ?? false;
   s.netId = net.netId;
   s.name = p.interfaceName;
   if (types.includes(connection.NetBearType.BEARER_WIFI)) {
@@ -40,45 +43,28 @@ export function refresh(handle: number): Network {
   return s;
 }
 
-export class Monitor {
+// A notification is only a reason to sample. Its payload may belong to a
+// network that is no longer the system default.
+export class NetworkEvents {
   private listener = connection.createNetConnection();
-  private handle: number = 0;
   private registered: boolean = false;
+  private closed: boolean = false;
 
-  start(update: (event: string, net: Network) => void, fail: (message: string) => void): void {
-    this.handle = bridge.create();
-    const read = (event: string): void => {
-      if (!this.handle) return;
-      try {
-        update(event, refresh(this.handle));
-      } catch (e) {
-        bridge.network(this.handle, '');
-        fail(String(e));
-      }
-    };
-    try {
-      this.subscribe(read, fail);
-    } catch (e) {
-      this.stop();
-      fail(String(e));
-    }
-  }
-
-  private subscribe(read: (event: string) => void, fail: (message: string) => void): void {
+  subscribe(read: (event: string) => void, fail: (message: string) => void): void {
     this.listener.on('netAvailable', () => read('available'));
     this.listener.on('netLost', () => read('lost'));
     this.listener.on('netCapabilitiesChange', () => read('capabilities'));
     this.listener.on('netConnectionPropertiesChange', () => read('properties'));
     this.listener.register(err => {
       if (err) {
-        if (this.handle) {
+        if (!this.closed) {
           this.stop();
           fail(err.message);
         }
         return;
       }
       this.registered = true;
-      if (!this.handle) {
+      if (this.closed) {
         this.unregister();
         return;
       }
@@ -92,10 +78,41 @@ export class Monitor {
   }
 
   stop(): void {
+    this.closed = true;
+    if (this.registered) this.unregister();
+  }
+}
+
+export class Monitor {
+  private events: NetworkEvents = new NetworkEvents();
+  private handle: number = 0;
+
+  start(update: (event: string, net: Network) => void, fail: (message: string) => void): void {
+    this.handle = bridge.create();
+    try {
+      this.events.subscribe(event => {
+        if (!this.handle) return;
+        try {
+          update(event, refresh(this.handle));
+        } catch (e) {
+          bridge.network(this.handle, '');
+          fail(String(e));
+        }
+      }, message => {
+        this.stop();
+        fail(message);
+      });
+    } catch (e) {
+      this.stop();
+      fail(String(e));
+    }
+  }
+
+  stop(): void {
     const id = this.handle;
     this.handle = 0;
     try {
-      if (this.registered) this.unregister();
+      this.events.stop();
     } finally {
       if (id) bridge.release(id);
     }

@@ -75,15 +75,22 @@ func XDialRelease(handle C.uint) *C.char {
 		return result(errors.New("invalid core handle"))
 	}
 	delete(registry.cores, id)
-	delete(pending, id)
+	delete(links, id)
+	if r := runs[id]; r != nil {
+		r.intent.RequestConnection(false)
+		delete(runs, id)
+	}
 	return result(core.Stop())
 }
 
 type snapshot struct {
-	Name  string `json:"name"`
-	Index uint32 `json:"index"`
-	Type  string `json:"type"`
-	Facts struct {
+	NetID     underlay `json:"netId"`
+	DNS       []string `json:"dns"`
+	Validated bool     `json:"validated"`
+	Name      string   `json:"name"`
+	Index     uint32   `json:"index"`
+	Type      string   `json:"type"`
+	Facts     struct {
 		MTU       int      `json:"mtu"`
 		Addresses []string `json:"addresses"`
 		Flags     uint32   `json:"flags"`
@@ -103,6 +110,7 @@ func XDialNetwork(handle C.uint, raw *C.char, index *C.uint) *C.char {
 	}
 	*index = 0
 	if *raw == 0 {
+		delete(links, uint32(handle))
 		core.SetDefaultInterface("", 0)
 		return result(core.SetNetworkInterfaces("[]"))
 	}
@@ -145,6 +153,7 @@ func XDialNetwork(handle C.uint, raw *C.char, index *C.uint) *C.char {
 		return result(err)
 	}
 	core.SetDefaultInterface(s.Name, int(s.Index))
+	links[uint32(handle)] = s
 	*index = C.uint(s.Index)
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -140,5 +141,107 @@ func TestDualEgressCompilation(t *testing.T) {
 		if doc.Route.Final != "direct" || !direct || proxy != split || rule != split || domain != split || ip != split {
 			t.Fatalf("%s final=%q DNS direct=%v proxy=%v bound=%v route domain=%v ip=%v", active, doc.Route.Final, direct, proxy, rule, domain, ip)
 		}
+	}
+}
+
+func testLink(id underlay) snapshot {
+	s := snapshot{NetID: id, Name: "test", Index: 7, DNS: []string{"192.0.2.53"}}
+	s.Facts.Addresses = []string{"192.0.2.1/24"}
+	s.Facts.MTU = 1500
+	return s
+}
+
+func TestRecoverySwitchAndLoss(t *testing.T) {
+	wifi, cell := testLink(1), testLink(2)
+	r := newRun(preparation{}, session{compiled: "initial"}, wifi)
+	var starts []underlay
+	stops := 0
+	apply := func(s snapshot) {
+		t.Helper()
+		err := r.reconcile(s, func() int64 { return 100 }, func() error { stops++; return nil }, func(p preparation, ready session) error {
+			if (len(starts) == 0) != (ready.compiled == "initial") || p.NetID != s.NetID || p.DNS[0] != s.DNS[0] {
+				t.Fatal("stale preparation")
+			}
+			starts = append(starts, p.NetID)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(wifi)
+	wifi.Validated = true
+	apply(wifi)
+	apply(cell)
+	apply(snapshot{})
+	apply(snapshot{})
+	if !strings.Contains(r.intent.Snapshot(), "waiting_network") {
+		t.Fatal(r.intent.Snapshot())
+	}
+	apply(wifi)
+	wifi.DNS = []string{"192.0.2.54"}
+	apply(wifi)
+	if !slices.Equal(starts, []underlay{1, 2, 1, 1}) || stops != 4 {
+		t.Fatalf("starts=%v stops=%d", starts, stops)
+	}
+}
+
+func TestRecoveryBackoffAndManualStop(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		link := testLink(1)
+		r := newRun(preparation{}, session{}, link)
+		var now int64
+		attempts := 0
+		drive := func() {
+			t.Helper()
+			err := r.reconcile(link, func() int64 { return now }, func() error { return nil }, func(preparation, session) error {
+				attempts++
+				if attempts == 1 {
+					return syscall.ENETUNREACH
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		drive()
+		delay := r.intent.RetryAfter(now)
+		if delay <= 0 {
+			t.Fatal("missing retry")
+		}
+		now += delay - 1
+		drive()
+		if attempts != 1 {
+			t.Fatal("early retry")
+		}
+		now++
+		if cancel {
+			r.intent.RequestConnection(false)
+			drive()
+			link = testLink(2)
+			drive()
+			if attempts != 1 || r.intent.RetryAfter(now) != -1 {
+				t.Fatal("late callback restarted VPN")
+			}
+		} else {
+			drive()
+			if attempts != 2 || !strings.Contains(r.intent.Snapshot(), "connected") {
+				t.Fatal(r.intent.Snapshot())
+			}
+		}
+	}
+}
+
+func TestRecoveryRejectsStaleHandoffAndTerminalError(t *testing.T) {
+	r := newRun(preparation{}, session{compiled: "obsolete"}, testLink(1))
+	err := r.reconcile(testLink(2), monotonicMS, func() error { return nil }, func(_ preparation, s session) error {
+		if s.compiled != "" {
+			t.Fatal("reused configuration after TUN handoff race")
+		}
+		return syscall.EACCES
+	})
+	if err == nil || !strings.Contains(r.intent.Snapshot(), "failed") {
+		t.Fatal(r.intent.Snapshot())
 	}
 }

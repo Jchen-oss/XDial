@@ -3,7 +3,18 @@ import { Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import bridge from 'libxdialbridge.so';
-import { refresh } from '../Network';
+import { Network, NetworkEvents, refresh } from '../Network';
+import { record } from './RecoveryLog';
+
+interface Lease {
+  epoch: number;
+  phase: string;
+}
+
+interface Recovery {
+  state: Lease;
+  delay: number;
+}
 
 class Preparation {
   profile: string = '';
@@ -29,17 +40,59 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private handle: number = 0;
   private closed: boolean = false;
 
+  private events: NetworkEvents = new NetworkEvents();
+  private timer: number = -1;
+  private tick: number = -1;
+  private generation: number = 0;
+  private last: string = '';
+  private want?: Want;
+
   onCreate(want: Want): void {
-    this.connect().catch(async (e: Error) => {
-      if (this.closed) return;
-      hilog.error(0, 'XDialVPN', 'start failed %{public}s', e.message);
-      await this.close().catch(() => hilog.error(0, 'XDialVPN', 'release failed'));
-      try {
-        await vpnExtension.stopVpnExtensionAbility(want);
-      } catch {
-        hilog.error(0, 'XDialVPN', 'extension stop failed');
+    this.want = want;
+    this.connect().catch(() => this.fail());
+  }
+
+  private async fail(): Promise<void> {
+    if (this.closed) return;
+    record(this.context.filesDir, 'failed');
+    await this.close().catch(() => hilog.error(0, 'XDialVPN', 'release failed'));
+    try {
+      if (this.want) await vpnExtension.stopVpnExtensionAbility(this.want);
+    } catch {
+      hilog.error(0, 'XDialVPN', 'extension stop failed');
+    }
+  }
+
+  private sample(): Network {
+    try {
+      return refresh(this.handle);
+    } catch {
+      // A disappearing interface can invalidate a snapshot between SDK calls.
+      bridge.network(this.handle, '');
+      return new Network();
+    }
+  }
+
+  private reconcile(event: string): void {
+    if (this.closed) return;
+    const generation = ++this.generation;
+    clearTimeout(this.timer);
+    try {
+      const net = this.sample();
+      const result = JSON.parse(bridge.recover(this.handle)) as Recovery;
+      const state = result.state.phase + ' #' + result.state.epoch + ' ' + net.type;
+      if (state !== this.last || event === 'check') {
+        record(this.context.filesDir, event + ' ' + state + ' ' + bridge.traffic(this.handle));
+        this.last = state;
       }
-    });
+      if (result.delay >= 0) {
+        this.timer = setTimeout(() => {
+          if (!this.closed && generation === this.generation) this.reconcile('retry');
+        }, result.delay);
+      }
+    } catch {
+      this.fail();
+    }
   }
 
   private async connect(): Promise<void> {
@@ -69,19 +122,31 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       await vpn.destroy();
       return;
     }
+    // Creation is asynchronous. Re-sample before handing the TUN to the core.
+    this.sample();
     bridge.start(this.handle, fd);
-    hilog.info(0, 'XDialVPN', 'VPN started MTU %{public}d', request.mtu);
+    this.events.subscribe(event => this.reconcile(event), () => this.fail());
+    this.tick = setInterval(() => this.reconcile('check'), 30000);
+    this.reconcile('start');
   }
 
   private async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    ++this.generation;
+    clearTimeout(this.timer);
+    clearInterval(this.tick);
+    try {
+      this.events.stop();
+    } catch {
+      hilog.warn(0, 'XDialVPN', 'listener cleanup failed');
+    }
     const id = this.handle;
     this.handle = 0;
     try {
       if (id) {
         try {
-          hilog.info(0, 'XDialVPN', 'traffic %{public}s', bridge.traffic(id));
+          record(this.context.filesDir, 'stop ' + bridge.traffic(id));
         } finally {
           bridge.release(id);
         }

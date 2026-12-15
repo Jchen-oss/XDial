@@ -10,7 +10,7 @@ out=build/harmony
 app=harmony/app
 case "$mode" in
     app) ;;
-    device|egress)
+    device|egress|recovery)
         dest="$out/$mode"
         if [[ "$mode" == egress ]]; then dest="$out/egress-test"; fi
         out="$dest"
@@ -19,6 +19,9 @@ case "$mode" in
             --exclude=oh_modules --exclude=.idea --exclude=.sign "$app/" "$dest/app/"
         app="$dest/app"
         cp harmony/bridge/module.cpp "$dest/bridge/"
+        if [[ "$mode" == recovery ]]; then
+            cp harmony/tests/recovery/RecoveryLog.ets "$app/entry/src/main/ets/vpn/"
+        fi
         if [[ "$mode" == device ]]; then
             cp harmony/tests/device/Index.ets "$app/entry/src/main/ets/pages/"
             cat harmony/tests/device/probe.d.ts >> "$app/entry/src/main/cpp/types/libxdialbridge/Index.d.ts"
@@ -26,7 +29,7 @@ case "$mode" in
         fi
         if [[ -d harmony/app/.sign ]]; then ln -sfn "$PWD/harmony/app/.sign" "$app/.sign"; fi
         ;;
-    *) echo 'expected app, egress or device' >&2; exit 2 ;;
+    *) echo 'expected app, egress, recovery or device' >&2; exit 2 ;;
 esac
 bash harmony/scripts/build-core.sh "$mode"
 mkdir -p "$app/entry/libs/arm64-v8a"
@@ -39,8 +42,12 @@ hap=entry/build/default/outputs/default/entry-default-unsigned.hap
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 unzip -q "$hap" module.json 'libs/arm64-v8a/*.so' -d "$tmp"
-python3 - "$tmp/module.json" <<'PYTHON'
-import json, sys
+python3 - "$tmp/module.json" "$hap" "$mode" <<'PYTHON'
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[2]) as package:
+    observer = b'recovery07.log' in package.read('ets/modules.abc')
+    if observer != (sys.argv[3] == 'recovery'):
+        sys.exit('unexpected recovery observer configuration')
 with open(sys.argv[1]) as f:
     if json.load(f)['app']['bundleName'] != 'com.xd.xdial.debug':
         sys.exit('unexpected debug bundle name')
@@ -49,7 +56,7 @@ libs="$tmp/libs/arm64-v8a"
 "$OHOS_SDK/native/llvm/bin/llvm-readelf" -d "$libs/libxdialbridge.so" > "$tmp/deps"
 grep -Fq '[libxdialcore.so]' "$tmp/deps"
 symbols=$("$OHOS_SDK/native/llvm/bin/llvm-nm" -D --defined-only "$libs/libxdialcore.so")
-for api in XDialCreate XDialRelease XDialNetwork XDialPrepare XDialStart XDialTraffic; do
+for api in XDialCreate XDialRelease XDialNetwork XDialPrepare XDialStart XDialTraffic XDialRecover; do
     grep -q " T $api$" <<< "$symbols"
 done
 if [[ "$mode" == device ]]; then
