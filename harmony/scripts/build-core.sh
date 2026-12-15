@@ -21,12 +21,9 @@ mkdir -p "$out"
 work=$(mktemp -d "$out/compat.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp "$jni" "$work/"
-(
-    cd "$work"
-    GOTOOLCHAIN=go1.26.5 go work init ../../.. ../../patched-go/{tailscale,sing-box,sing-tun,sslcon}
-)
+GOTOOLCHAIN=go1.26.5 bash scripts/prepare-patched-go-mod.sh --harmony "$work"
 export CC="$llvm/aarch64-unknown-linux-ohos-clang"
-export CGO_CFLAGS="-I$root/harmony/native/include -I$work" CGO_LDFLAGS="-L$work"
+export CGO_CFLAGS="-I$root/harmony/native/include -I$work" CGO_LDFLAGS="-L$work -lnet_connection"
 "$CC" -fPIC -Iharmony/native/include -c harmony/native/log.c -o "$work/log.o"
 "$llvm/llvm-ar" rcs "$work/liblog.a" "$work/log.o"
 export GOOS=android GOARCH=arm64 CGO_ENABLED=1 GOWORK="$work/go.work"
@@ -39,7 +36,7 @@ case ${1:-check} in
         name=libxdialcore
         mkdir -p "$out"
         mkdir -p "$work/device"
-        cp harmony/native/main_android.go harmony/tests/device/{probe,export_android}.go "$work/device/"
+        cp harmony/native/*_android.go harmony/tests/device/{probe,export_android}.go "$work/device/"
         package="$work/device"
         ;;
     *) echo "expected check, app or device" >&2; exit 2 ;;

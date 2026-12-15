@@ -18,7 +18,7 @@ macOS 环境：Go 1.27.1、Go 1.26.5（依赖准备与对照）、OpenHarmony SD
 `.sign/` 下。不要提交 DevEco 写入的个人 signingConfigs。没有签名时可构建 unsigned HAP。
 
 - `bash harmony/scripts/build-hap.sh` 构建最小应用，产物在 `harmony/app/entry/build/default/outputs/default/`。
-  仅申请 INTERNET 和 GET_NETWORK_INFO，显示系统默认网络。未接入系统 VPN。
+  仅申请 INTERNET 和 GET_NETWORK_INFO，显示系统默认网络。05 起增加系统 VPN 入口，见下文。
 - `bash harmony/scripts/build-hap.sh device` 在 `build/harmony/device/app/` 独立组装验收包，输出相对目录同上。
   复用正式桥和网络监听，另加验收页及专用导出。两包使用同一个包名，会相互覆盖。
 - 先用 `hdc list targets -v` 确认设备。无线调试可用 `hdc tconn <手机显示的地址和端口>`。
@@ -33,3 +33,30 @@ macOS 环境：Go 1.27.1、Go 1.26.5（依赖准备与对照）、OpenHarmony SD
 再次验证转发。恢复原网络，重连无线调试，覆盖安装不含验收入口的最小包，确认正常启动。
 
 Apple Silicon 上执行 `bash harmony/scripts/check-host.sh`，使用 DevEco 自带 Node 测试桥接和句柄，另以本地 DNS 与 HTTPS 服务验证 Direct 回环。
+
+## 系统 VPN 与 Direct（05）
+
+使用 Debug HAP 和已授权的测试手机。当前扩展需要 API 22 起提供的进程保护能力。
+本阶段仅接受一个 Direct Line、无规则集的验收 Profile。Profile 由验收环境提供，
+包内无默认配置。先用本地签名构建并安装，再将配置放到 entry 模块的私有目录。
+
+```sh
+bash harmony/scripts/build-hap.sh
+hdc -t "$target" install -r harmony/app/entry/build/default/outputs/default/entry-default-signed.hap
+hdc -t "$target" file send -b com.xd.xdial.debug "$profile" /data/storage/el2/base/haps/entry/files/pr05-direct.json
+hdc -t "$target" shell aa start -b com.xd.xdial.debug -a EntryAbility
+```
+
+1. 记录默认网络和已有 VPN。点连接后取消授权，检查没有新增 vpn-tun。再次连接并允许。
+2. 用 `hdc -t "$target" shell hilog -T XDialVPN -z 20` 核对启动结果。主应用只显示请求结果。
+   用 `hdc -t "$target" shell ifconfig vpn-tun` 核对地址、MTU 1500 和收发计数。
+3. 在其他应用打开新网址，对照收发计数。断开，检查核心流量增量、接口消失和另一个新网址可用。
+   复测重复连接与断开。扩展进程可能在 destroy 的异步回调之前退出，应以系统接口和实际联网为准。
+4. 仅在独立验收副本中把准备参数 netId 改成与实际网络不同的正数。
+   核对绑定报错、未创建隧道，再覆盖安装原始 Debug 包。不要在业务设备上注入故障。
+
+扩展先保护进程并采集默认网络，再经共享核心准备配置和验证绑定。系统保留原始 FD，
+适配器为 sing-tun 复制 FD。仅来自系统 VPN 的设备允许 TUNGETIFF 返回 EACCES。
+在独立临时工作区内，sing-tun 将设备标识传给 gVisor，后者只对标识明确且 Fstat 返回
+EACCES 的设备按非套接字处理。其他描述符与其他错误按原路径处理。鸿蒙以外的构建
+不应用 `patches/harmony`。系统开放这两项查询或依赖提供等效能力后，分别撤去对应适配并复测。
