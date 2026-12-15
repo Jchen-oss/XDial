@@ -31,4 +31,17 @@ export CGO_CFLAGS="-I$root/harmony/native/include -I$work" CGO_LDFLAGS="-L$work"
 "$llvm/llvm-ar" rcs "$work/liblog.a" "$work/log.o"
 export GOOS=android GOARCH=arm64 CGO_ENABLED=1 GOWORK="$work/go.work"
 flags=(-trimpath -buildvcs=false -tags harmony,with_gvisor,with_utls,mobile_no_tailscale,http2legacy,netgo,osusergo)
-go build "${flags[@]}" -buildmode=c-shared -o "$out/libcheck.so" ./harmony/tests/core
+case ${1:-check} in
+    check) name=libcheck; package=./harmony/tests/core ;;
+    app) name=libxdialcore; package=./harmony/native ;;
+    device)
+        out="$out/device"
+        name=libxdialcore
+        mkdir -p "$out"
+        mkdir -p "$work/device"
+        cp harmony/native/main_android.go harmony/tests/device/{probe,export_android}.go "$work/device/"
+        package="$work/device"
+        ;;
+    *) echo "expected check, app or device" >&2; exit 2 ;;
+esac
+go build "${flags[@]}" -buildmode=c-shared -o "$out/$name.so" "$package"

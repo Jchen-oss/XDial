@@ -64,3 +64,37 @@
 Go 原生 DNS、TCP 和 HTTPS 成功。系统提供默认网络与 DNS，ioctl 在查询 DNS 前取得接口索引。
 经本地 SOCKS5 入站和 Direct 出站完成 HTTPS 200、UDP 回环与 DNS 转发。停止核心后代理端口拒绝连接。
 网络订阅收到系统回调；断网为注入，重新订阅后手动断开意愿阻止了重连。真实切网、真机和系统 VPN 均未验收。
+
+## 04 最小 HAP 与真机（2026-12-16，设备本地时间）
+
+基于集成线 `bcbcdc3` 和待合入的 03 `e6dab53`。Go 1.27.1、DevEco SDK 26.0.1，
+ALN-AL00、OpenHarmony 7.0.0.111（API 26），开发者模式无线调试。构建与复测见[操作清单](../../harmony/README.md)。
+
+- `bash harmony/scripts/check-host.sh` 通过。Go 1.26.5 的本地 DNS 和 HTTPS 服务验证 SOCKS5 → Direct。
+  DevEco Node 在 Apple Silicon 上执行 80 轮桥接，覆盖非法 JSON、嵌入 NUL、非整数句柄、离线清空、重复释放和已释放句柄。
+- SDK 测试签名安装返回 9568257，改用 DevEco 自动调试签名。默认产品改名后重新生成匹配
+  `com.xd.xdial.debug` 和手机的描述文件。签名材料在仓库之外或忽略目录内。
+- 两个签名 HAP 均只申请 INTERNET、GET_NETWORK_INFO。解包验证 ARM64 核心和桥接库，
+  最小包的 XDial 导出仅 Create、Network、Release，验收包额外导出 Verify。
+  最小包 SHA-256 为 `df9ca9638552de0089e02c54b5f1e1606f8006838b08b5c935fe708e7ef40906`，
+  验收包为 `4c05f843db873a37a0f5a42b9159c7ad90fa0011c5093fd4911b056d928227af`。
+- 00:39:36 验收包在手机上经 ArkTS → Node-API → C ABI 完成 80 轮创建、非法 JSON、释放与重复释放检查。
+  00:39:37 收到 initial、available、capabilities、properties，Wi-Fi 为 wlan0、索引 43、MTU 1500、两个 DNS，
+  地址和 MTU 与 ifconfig 一致。00:39:44 经 Direct 完成 UDP DNS 查询和 TCP/TLS 校验，HTTPS 200。
+- 00:40:17 Wi-Fi 断开收到 lost，00:40:18 收到蜂窝 available（rmnet0、索引 10）。
+  00:40:29 蜂窝 Direct 的 UDP DNS 和 TCP/HTTPS 通过，HTTP 200。
+- 00:40:38 关闭移动数据收到 lost 并显示离线。00:40:50 蜂窝 available，
+  00:40:59 恢复 Wi-Fi 收到 available，00:41:01 收到地址变更 properties。
+  00:41:22 重新验证 Wi-Fi Direct，DNS/UDP 和 TCP/HTTPS 200。切换前后进程号一致，
+  无线调试断开期间由手机端保留记录，未注入事件。
+- 00:42:11 至 00:42:45 第二次离线后，系统保留了原进程和历史记录。此段只计断网恢复，
+  不计冷启动。随后通过 `aa force-stop com.xd.xdial.debug` 确认进程已退出。
+
+- 00:43:37 新进程在无网络时完成 80 轮生命周期检查，记录 initial 离线。
+  00:43:51 收到蜂窝 available，00:43:52 收到 Wi-Fi available，00:44:18 Direct 再次返回 HTTPS 200。
+- 覆盖安装最小 Debug 包并启动，页面显示系统默认网络 wifi、wlan0 (#43)、MTU 1500、DNS 2，
+  无验收按钮。复跑 03 默认构建入口，libcheck.so 仍只导出 XDialCheckCore 这一项 XDial 接口。
+  `make public-content-gate` 与 `git diff --check` 通过。
+
+本轮仅涉及鸿蒙客户端和独立测试。共享核心与其他平台未变。回退可移除本阶段改动并恢复 03 构建入口，
+手机上只涉及新 Debug 包，不改旧实验包。应用内验证不涵盖系统 VPN。

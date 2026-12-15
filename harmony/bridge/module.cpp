@@ -1,0 +1,94 @@
+#include <napi/native_api.h>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+#include "libxdialcore.h"
+
+namespace {
+napi_value Fail(napi_env env, const char *message) {
+    napi_throw_error(env, nullptr, message);
+    return nullptr;
+}
+
+napi_value Number(napi_env env, uint32_t value) {
+    napi_value out;
+    if (napi_create_uint32(env, value, &out) != napi_ok) return Fail(env, "cannot create number");
+    return out;
+}
+
+napi_value Create(napi_env env, napi_callback_info) {
+    return Number(env, XDialCreate());
+}
+
+napi_value Invoke(napi_env env, napi_callback_info info) {
+    napi_value args[3];
+    size_t argc = 3;
+    void *data = nullptr;
+    double id;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, &data) != napi_ok ||
+        argc != (data ? 2 : 1) || napi_get_value_double(env, args[0], &id) != napi_ok ||
+        !(id >= 1 && id <= UINT32_MAX && id == std::floor(id))) {
+        return Fail(env, "invalid core arguments");
+    }
+    uint32_t index = 0;
+    char *error;
+    if (data) {
+        size_t size;
+        if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &size) != napi_ok || size > 65536)
+            return Fail(env, "invalid network snapshot");
+        std::string raw(size, '\0');
+        if (napi_get_value_string_utf8(env, args[1], raw.data(), size + 1, &size) != napi_ok ||
+            raw.find('\0') != std::string::npos) return Fail(env, "invalid snapshot encoding");
+        error = XDialNetwork(id, raw.data(), &index);
+    } else {
+        error = XDialRelease(id);
+    }
+    if (error) {
+        Fail(env, error);
+        std::free(error);
+        return nullptr;
+    }
+    return Number(env, index);
+}
+
+#ifdef XDIAL_DEVICE_TEST
+// Called only from an ArkTS task pool worker in the separate acceptance build.
+napi_value Verify(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t argc = 1, size;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || !argc ||
+        napi_get_value_string_utf8(env, arg, nullptr, 0, &size) != napi_ok || size > 65536)
+        return Fail(env, "invalid device snapshot");
+    std::string raw(size, '\0');
+    if (napi_get_value_string_utf8(env, arg, raw.data(), size + 1, &size) != napi_ok)
+        return Fail(env, "invalid encoding");
+    char *error = XDialVerify(raw.data());
+    if (error) {
+        Fail(env, error);
+        std::free(error);
+        return nullptr;
+    }
+    return Number(env, 0);
+}
+#endif
+
+napi_value Init(napi_env env, napi_value exports) {
+    static int network;
+    napi_property_descriptor methods[] = {
+#ifdef XDIAL_DEVICE_TEST
+        {"verify", nullptr, Verify, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
+        {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"release", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"network", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &network},
+    };
+    if (napi_define_properties(env, exports, sizeof(methods) / sizeof(*methods), methods) != napi_ok)
+        return Fail(env, "cannot register XDial");
+    return exports;
+}
+napi_module module = {1, 0, nullptr, Init, "xdialbridge", nullptr, {nullptr}};
+}
+
+extern "C" __attribute__((constructor)) void RegisterXDial() {
+    napi_module_register(&module);
+}

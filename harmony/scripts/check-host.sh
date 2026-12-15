@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Apple Silicon host check. No phone, network access or signing identity needed.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+studio=${DEVECO:-/Applications/DevEco-Studio.app/Contents}
+node="$studio/tools/node"
+export GOTOOLCHAIN=go1.26.5 GOWORK=off
+bash scripts/prepare-patched-go-mod.sh --check || bash scripts/prepare-patched-go-mod.sh
+export GOWORK="$PWD/build/patched-go/xdial.work"
+tags=harmony,with_gvisor,with_utls,mobile_no_tailscale,http2legacy,netgo,osusergo
+go test -count=1 -tags "$tags" ./harmony/tests/device
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+mkdir "$out/napi"
+echo '#include <node_api.h>' > "$out/napi/native_api.h"
+# Darwin has no SOCK_CLOEXEC. Use the same source with this flag omitted.
+CGO_CFLAGS=-DSOCK_CLOEXEC=0 go build -tags "$tags" -buildmode=c-shared \
+    -o "$out/libxdialcore.dylib" harmony/native/main_android.go
+clang++ -std=c++17 -DSOCK_CLOEXEC=0 -bundle -undefined dynamic_lookup -I"$out" -I"$node/include/node" \
+    harmony/bridge/module.cpp "$out/libxdialcore.dylib" -o "$out/bridge.node"
+DYLD_LIBRARY_PATH="$out" "$node/bin/node" harmony/tests/device/bridge.cjs "$out/bridge.node"
