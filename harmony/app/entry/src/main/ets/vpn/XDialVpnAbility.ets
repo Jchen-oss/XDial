@@ -53,7 +53,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.closed) return;
     const request = new Preparation();
     request.base = this.context.filesDir;
-    request.profile = fileIo.readTextSync(request.base + '/pr05-direct.json');
+    request.profile = fileIo.readTextSync(request.base + '/vpn-profile.json');
     this.handle = bridge.create();
     const net = refresh(this.handle);
     request.dns = net.dns;
@@ -70,7 +70,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       return;
     }
     bridge.start(this.handle, fd);
-    hilog.info(0, 'XDialVPN', 'Direct started MTU %{public}d', request.mtu);
+    hilog.info(0, 'XDialVPN', 'VPN started MTU %{public}d', request.mtu);
   }
 
   private async close(): Promise<void> {

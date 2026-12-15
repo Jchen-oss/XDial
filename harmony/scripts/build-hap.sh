@@ -10,20 +10,23 @@ out=build/harmony
 app=harmony/app
 case "$mode" in
     app) ;;
-    device)
-        dest="$out/device"
+    device|egress)
+        dest="$out/$mode"
+        if [[ "$mode" == egress ]]; then dest="$out/egress-test"; fi
         out="$dest"
         mkdir -p "$dest/app" "$dest/bridge"
         rsync -a --delete --exclude=build --exclude=.hvigor --exclude=.cxx --exclude=libs \
             --exclude=oh_modules --exclude=.idea --exclude=.sign "$app/" "$dest/app/"
         app="$dest/app"
         cp harmony/bridge/module.cpp "$dest/bridge/"
-        cp harmony/tests/device/Index.ets "$app/entry/src/main/ets/pages/"
-        cat harmony/tests/device/probe.d.ts >> "$app/entry/src/main/cpp/types/libxdialbridge/Index.d.ts"
-        echo 'target_compile_definitions(xdialbridge PRIVATE XDIAL_DEVICE_TEST)' >> "$app/entry/src/main/cpp/CMakeLists.txt"
+        if [[ "$mode" == device ]]; then
+            cp harmony/tests/device/Index.ets "$app/entry/src/main/ets/pages/"
+            cat harmony/tests/device/probe.d.ts >> "$app/entry/src/main/cpp/types/libxdialbridge/Index.d.ts"
+            echo 'target_compile_definitions(xdialbridge PRIVATE XDIAL_DEVICE_TEST)' >> "$app/entry/src/main/cpp/CMakeLists.txt"
+        fi
         if [[ -d harmony/app/.sign ]]; then ln -sfn "$PWD/harmony/app/.sign" "$app/.sign"; fi
         ;;
-    *) echo 'expected app or device' >&2; exit 2 ;;
+    *) echo 'expected app, egress or device' >&2; exit 2 ;;
 esac
 bash harmony/scripts/build-core.sh "$mode"
 mkdir -p "$app/entry/libs/arm64-v8a"
@@ -54,4 +57,11 @@ if [[ "$mode" == device ]]; then
 elif grep -q ' T XDialVerify$' <<< "$symbols"; then
     echo 'unexpected verification entry in app' >&2
     exit 1
+fi
+trace=0
+if LC_ALL=C grep -aq 'xdial06-dns.log' "$libs/libxdialcore.so"; then trace=1; fi
+if [[ "$mode" == egress ]]; then
+    [[ "$trace" == 1 ]]
+else
+    [[ "$trace" == 0 ]]
 fi

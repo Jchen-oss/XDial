@@ -31,6 +31,14 @@ flags=(-trimpath -buildvcs=false -tags harmony,with_gvisor,with_utls,mobile_no_t
 case ${1:-check} in
     check) name=libcheck; package=./harmony/tests/core ;;
     app) name=libxdialcore; package=./harmony/native ;;
+    egress)
+        out="$out/egress-test"
+        mkdir -p "$out"
+        name=libxdialcore
+        package=./harmony/native
+        python3 harmony/tests/egress/trace.py "$work"
+        flags+=("-overlay=$work/trace.json")
+        ;;
     device)
         out="$out/device"
         name=libxdialcore
@@ -39,6 +47,6 @@ case ${1:-check} in
         cp harmony/native/*_android.go harmony/tests/device/{probe,export_android}.go "$work/device/"
         package="$work/device"
         ;;
-    *) echo "expected check, app or device" >&2; exit 2 ;;
+    *) echo "expected check, app, egress or device" >&2; exit 2 ;;
 esac
 go build "${flags[@]}" -buildmode=c-shared -o "$out/$name.so" "$package"
