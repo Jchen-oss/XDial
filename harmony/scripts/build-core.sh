@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+root=$PWD
+sdk="${OHOS_SDK:-/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony}"
+llvm="$sdk/native/llvm/bin"
+ndk="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/27.1.12297006}"
+jni="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include/jni.h"
+export GOFLAGS= GOTOOLCHAIN=local GOWORK=off
+[[ $(go env GOVERSION) == go1.27.1 ]] || { echo 'HarmonyOS requires Go 1.27.1' >&2; exit 1; }
+python3 - "$sdk/native/oh-uni-package.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as manifest:
+    if json.load(manifest)['platformVersion'] != '26.0.1':
+        sys.exit('HarmonyOS requires SDK 26.0.1')
+PY
+[[ -f "$jni" ]] || { echo 'Set ANDROID_NDK_HOME to an NDK with jni.h' >&2; exit 1; }
+bash scripts/prepare-patched-go-mod.sh --check || GOTOOLCHAIN=go1.26.5 bash scripts/prepare-patched-go-mod.sh
+out="$root/build/harmony"
+mkdir -p "$out"
+work=$(mktemp -d "$out/compat.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp "$jni" "$work/"
+(
+    cd "$work"
+    GOTOOLCHAIN=go1.26.5 go work init ../../.. ../../patched-go/{tailscale,sing-box,sing-tun,sslcon}
+)
+export CC="$llvm/aarch64-unknown-linux-ohos-clang"
+export CGO_CFLAGS="-I$root/harmony/native/include -I$work" CGO_LDFLAGS="-L$work"
+"$CC" -fPIC -Iharmony/native/include -c harmony/native/log.c -o "$work/log.o"
+"$llvm/llvm-ar" rcs "$work/liblog.a" "$work/log.o"
+export GOOS=android GOARCH=arm64 CGO_ENABLED=1 GOWORK="$work/go.work"
+flags=(-trimpath -buildvcs=false -tags harmony,with_gvisor,with_utls,mobile_no_tailscale,http2legacy,netgo,osusergo)
+go build "${flags[@]}" -buildmode=c-shared -o "$out/libcheck.so" ./harmony/tests/core
