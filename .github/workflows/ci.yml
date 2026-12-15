@@ -10,7 +10,39 @@ permissions:
   actions: read
 
 jobs:
+  harmony-scope:
+    name: HarmonyOS change scope
+    if: github.event_name == 'pull_request' && github.base_ref == 'cindy/HarmonyOS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only: ${{ steps.scope.outputs.only }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # PR checkout is the test merge. Its first parent is the target branch.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Check both sides of renames. Any other path or diff error keeps full CI.
+          if [[ "$(git rev-parse HEAD^1)" == "$BASE" ]] &&
+             git diff --quiet --no-renames "$BASE" HEAD -- . \
+               ':(exclude)harmony/**' \
+               ':(exclude)docs/plans/harmony-client.md' \
+               ':(exclude)docs/plans/harmony-roadmap.md' \
+               ':(exclude)docs/verification/harmony-checkpoint.md'; then
+            echo "only=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: public content gate
+        if: steps.scope.outputs.only == 'true'
+        run: make public-content-gate
+
   android:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: Android (dual ABI + inspected APK artifacts)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -83,6 +115,8 @@ jobs:
           scripts/check-beta-shared-formats.sh origin/main HEAD
 
   go:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: Go (lint + vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -123,6 +157,8 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -p test_tvos_store_app.py -v
 
   macos:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: macOS (swift compile + tests)
     runs-on: macos-15
     timeout-minutes: 30
@@ -162,6 +198,8 @@ jobs:
           paths: build/macos-xcode-ci/Build/Products/Release/XDial.app
 
   apple-store-size:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: Store package size (${{ matrix.platform }})
     # Xcode 26.6 crashes emitting tvOS Swift IR; Xcode 27 matches local archives.
     runs-on: xcode-27
@@ -201,6 +239,8 @@ jobs:
           paths: build/Store.xcarchive/Products/Applications/${{ matrix.app }}.app
 
   linux-size:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: Linux service package size
     runs-on: ubuntu-latest
     steps:
@@ -220,6 +260,8 @@ jobs:
       - run: echo "Windows service control plane and the WFP ingress transaction are built by the Windows job. This revision has no signed callout, no distributable client, and no transparent ingress." >> "$GITHUB_STEP_SUMMARY"
 
   windows:
+    needs: harmony-scope
+    if: ${{ !cancelled() && needs.harmony-scope.outputs.only != 'true' }}
     name: Windows (service control plane)
     runs-on: windows-latest
     timeout-minutes: 30
