@@ -14,6 +14,17 @@ macOS 菜单栏网络分流工具；iOS / tvOS 共用 Go 核心。
 - 企业专属的预置 Profile、随包规则和私有签名覆盖配置保存在企业私有仓库，打包时注入，不进本仓库。
   证书私钥、API 密钥、公证凭据和描述文件不进本仓库。提交前跑 `make public-content-gate`。
 
+## HarmonyOS 产品线
+
+以下规则仅对 HarmonyOS 产品线生效，优先于默认的仓库、分支与 Debug 安装约定。
+
+- 从 `Jchen-oss/XDial:cindy/HarmonyOS` 拉独立工作分支，只向该集成分支提 PR。
+  单向同步 `xindong/XDial:main`；旧 `harmony` 仅供回归参考，不向任一 main 或上游提 PR。
+- 按[技术路线](docs/plans/harmony-client.md)和[交付计划](docs/plans/harmony-roadmap.md)开发。
+  评审前清理过渡实现，合入时压成一个提交，同步验收记录。
+- 纯文档改动检查链接和公开内容；仅涉及鸿蒙的实现用鸿蒙 SDK 和对应设备验收，不重启 macOS Debug。
+  修改共享核心时追加受影响平台的回归验证。
+
 ## 分支
 
 | 分支 | 用途 | 规则 |
