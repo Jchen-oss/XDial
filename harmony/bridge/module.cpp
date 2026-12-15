@@ -20,7 +20,7 @@ napi_value Create(napi_env env, napi_callback_info) {
     return Number(env, XDialCreate());
 }
 
-enum Operation { Release, Network, Prepare, Start, Traffic };
+enum Operation { Release, Network, Prepare, Start, Traffic, Recover };
 
 napi_value Invoke(napi_env env, napi_callback_info info) {
     napi_value args[3];
@@ -30,19 +30,25 @@ napi_value Invoke(napi_env env, napi_callback_info info) {
     if (napi_get_cb_info(env, info, &argc, args, nullptr, &data) != napi_ok || !data)
         return Fail(env, "missing operation");
     auto op = *static_cast<Operation *>(data);
-    if (argc != (op == Release || op == Traffic ? 1 : 2) || napi_get_value_double(env, args[0], &id) != napi_ok ||
+    if (argc != (op == Release || op == Traffic || op == Recover ? 1 : 2) || napi_get_value_double(env, args[0], &id) != napi_ok ||
         !(id >= 1 && id <= UINT32_MAX && id == std::floor(id))) {
         return Fail(env, "invalid core arguments");
     }
     uint32_t index = 0;
     char *error;
-    if (op == Traffic) {
-        char *raw = XDialTraffic(id);
+    if (op == Traffic || op == Recover) {
+        char *raw = nullptr;
+        if (op == Traffic) raw = XDialTraffic(id);
+        else if (char *failure = XDialRecover(id, &raw)) {
+            Fail(env, failure);
+            std::free(failure);
+            return nullptr;
+        }
         if (!raw) return Fail(env, "invalid core handle");
         napi_value out;
         auto rc = napi_create_string_utf8(env, raw, NAPI_AUTO_LENGTH, &out);
         std::free(raw);
-        return rc == napi_ok ? out : Fail(env, "cannot return traffic");
+        return rc == napi_ok ? out : Fail(env, "cannot return VPN status");
     }
     if (op == Start) {
         double fd;
@@ -91,7 +97,7 @@ napi_value Verify(napi_env env, napi_callback_info info) {
 #endif
 
 napi_value Init(napi_env env, napi_value exports) {
-    static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic;
+    static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic, recover = Recover;
     napi_property_descriptor methods[] = {
 #ifdef XDIAL_DEVICE_TEST
         {"verify", nullptr, Verify, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -100,6 +106,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"release", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &release},
         {"prepare", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &prepare},
         {"start", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &start},
+        {"recover", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &recover},
         {"traffic", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &traffic},
         {"network", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &network},
     };

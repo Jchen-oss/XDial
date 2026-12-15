@@ -97,3 +97,34 @@ hdc -t "$target" file recv -b com.xd.xdial.debug /data/storage/el2/base/haps/ent
 确认 net 失败且未改走 UDP，org 仍可解析。最后断开、停止服务、覆盖安装普通包，
 并以无密钥的 Direct Profile 覆盖设备上的配置。接收端证据区分局域网内的两条路径，
 不能据此推断两个不同的公网 NAT 地址。
+
+## 系统网络恢复（07）
+
+扩展收到默认网络事件后重读系统快照，每 30 秒核对一次以补漏。网络标识包含系统网络 ID、
+接口、地址、MTU 和有序 DNS。仅可达性变化时，通知共享控制器，健康连接保持原状。
+切网时保留系统 TUN，停止旧读端并从新的网络事实准备会话。完全离线时等待可用网络。
+系统启动授权、进程保护和首次创建 TUN 前的配置检查失败仍直接结束本次请求。
+
+`core/recovery.ConnectionController` 管理连接意图、尝试代次和重试预算。
+ArkTS 只按返回的剩余时间调度。手动断开清除监听和定时器，释放句柄时取消连接意图。
+延迟到达的系统通知只触发新快照读取，不把通知携带的旧网络当成当前网络。
+
+### 真机复测
+
+1. 使用本地 Debug 签名执行 `bash harmony/scripts/build-hap.sh recovery`。
+   安装 `build/harmony/recovery/app/entry/build/default/outputs/default/entry-default-signed.hap`，
+   按 05 的步骤下发 Direct 配置，连接 VPN。
+2. 在外部浏览器打开新网址，分别验证 Wi-Fi → 蜂窝 → Wi-Fi。关闭两种网络至少 10 秒，
+   只开启移动数据，再尝试加载新网页。恢复原网络后手动断开。
+3. 无线调试恢复后，使用手机当前显示的地址和端口重连。验收记录只包含时间、事件、
+   网络类型、状态、代次和流量总量。按本次启动时间截取，逐段核对流量和浏览器结果。
+
+```sh
+hdc tconn "$target"
+hdc -t "$target" file recv -b com.xd.xdial.debug /data/storage/el2/base/haps/entry/files/recovery07.log build/harmony/recovery07.log
+hdc -t "$target" shell 'ifconfig | grep vpn-tun; pidof com.xd.xdial.debug:vpn'
+```
+
+4. 覆盖安装普通 Debug 包。普通包不写验收文件。执行 `bash harmony/scripts/check-host.sh`，
+   核对相同事实去重、DNS 变化、重试期限、手动断开后迟到的事件与失效句柄。
+   扩展退出后的跨进程恢复由 08 验证。

@@ -20,10 +20,12 @@ assert.deepEqual(JSON.parse(native.traffic(id)), {upload_bytes: 0, download_byte
 for (const bad of [-1, 0, 0.5, NaN, Infinity, 2147483648, '1']) {
   assert.throws(() => native.start(id, bad), /invalid TUN fd/);
 }
+assert.throws(() => native.recover(id), /invalid active VPN handle/);
 assert.throws(() => native.start(id, 1), /invalid prepared/);
 assert.throws(() => native.prepare(id, '{}'), /invalid VPN parameters/);
 assert.throws(() => native.prepare(id, '{'), /invalid VPN request/);
 native.release(id);
 assert.throws(() => native.traffic(id));
+assert.throws(() => native.recover(id), /invalid active VPN handle/);
 assert.throws(() => native.prepare(id, '{}'));
 console.log('VPN_ABI_OK');

@@ -42,6 +42,9 @@ type underlay int32
 
 func (n underlay) ProtectSocket(fd int) error {
 	if rc := C.bindSocket(C.int(fd), C.int(n)); rc != 0 {
+		if syscall.Errno(rc) == syscall.ENETUNREACH {
+			return syscall.ENETUNREACH
+		}
 		return fmt.Errorf("underlay bind failed (%d)", int(rc))
 	}
 	return nil
@@ -56,9 +59,6 @@ type preparation struct {
 }
 
 type session struct{ profile, compiled string }
-
-// Guarded by registry. Only the handle that prepared a session can start it.
-var pending = make(map[uint32]session)
 
 // Override only the system-owned TUN parameter, preserving all other compiler
 // output (including integer values) and the shared generator's platform defaults.
@@ -115,8 +115,12 @@ func validateAcceptanceProfile(raw string) error {
 	return nil
 }
 
+func (p preparation) valid() bool {
+	return p.NetID > 0 && p.MTU >= 1280 && p.MTU <= 65535 && p.Base != "" && len(p.DNS) > 0
+}
+
 func prepare(core *libbox.Libbox, p preparation) (session, error) {
-	if p.NetID <= 0 || p.MTU < 1280 || p.MTU > 65535 || p.Base == "" || len(p.DNS) == 0 {
+	if !p.valid() {
 		return session{}, errors.New("invalid VPN parameters")
 	}
 	if err := validateAcceptanceProfile(p.Profile); err != nil {
@@ -135,7 +139,7 @@ func prepare(core *libbox.Libbox, p preparation) (session, error) {
 	dns, _ := json.Marshal(p.DNS)
 	compiled, err := core.PrepareAndroidConfig(p.Profile, string(dns), p.Base, nil)
 	if err != nil {
-		return session{}, errors.New("VPN configuration preparation failed")
+		return session{}, err
 	}
 	compiled, err = tunnelMTU(compiled, p.MTU)
 	if err != nil {
@@ -162,18 +166,22 @@ func XDialPrepare(handle C.uint, raw *C.char) *C.char {
 	if core == nil || raw == nil {
 		return result(errors.New("invalid VPN handle or request"))
 	}
-	if _, ok := pending[id]; ok {
+	if runs[id] != nil {
 		return result(errors.New("already prepared"))
 	}
 	var p preparation
 	if err := json.Unmarshal([]byte(C.GoString(raw)), &p); err != nil {
 		return result(errors.New("invalid VPN request"))
 	}
-	s, err := prepare(core, p)
-	if err == nil {
-		pending[id] = s
+	if !p.valid() {
+		return result(errors.New("invalid VPN parameters"))
 	}
-	return result(err)
+	s, err := prepare(core, p)
+	if err != nil {
+		return result(errors.New("VPN configuration preparation failed"))
+	}
+	runs[id] = newRun(p, s, links[id])
+	return nil
 }
 
 // Only VpnConnection.create hands us this packet device. The sandbox denies
@@ -214,18 +222,12 @@ func XDialStart(handle C.uint, fd C.int) *C.char {
 	defer registry.Unlock()
 	id := uint32(handle)
 	core := registry.cores[id]
-	s, ok := pending[id]
-	if core == nil || !ok || fd <= 0 {
+	r := runs[id]
+	if core == nil || r == nil || r.fd != 0 || fd <= 0 {
 		return result(errors.New("invalid prepared session or TUN"))
 	}
-	delete(pending, id)
-	// Libbox duplicates this borrowed fd. The VPN extension owns the original.
-	core.SetTunFD(int(fd))
-	core.SetTunOpener(systemTunnel(int(fd)))
-	if err := core.StartAndroidSession(s.profile, s.compiled, nil); err != nil {
-		return result(errors.New("VPN session start failed"))
-	}
-	return nil
+	r.fd = int(fd)
+	return result(r.drive(core, links[id]))
 }
 
 //export XDialTraffic
