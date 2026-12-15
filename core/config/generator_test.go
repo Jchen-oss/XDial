@@ -921,6 +921,48 @@ func TestVPNServerExcluded(t *testing.T) {
 	}
 }
 
+func TestTUNCompatibilityDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		platform  Platform
+		mtu       float64
+		stack     string
+		autoRoute bool
+	}{
+		{"desktop", PlatformMacOS, 9000, "system", true},
+		{"network-extension", PlatformNE, 4064, "gvisor", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data, err := GenerateSingBoxFor(testProfile(), 10800, "192.0.2.1", test.platform, t.TempDir(), "en0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg SingBoxConfig
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Inbounds) == 0 || cfg.Inbounds[0]["type"] != "tun" {
+				t.Fatal("missing TUN inbound")
+			}
+			inbound := cfg.Inbounds[0]
+			if inbound["mtu"] != test.mtu || inbound["stack"] != test.stack {
+				t.Errorf("TUN mtu/stack = %v/%v, want %v/%v", inbound["mtu"], inbound["stack"], test.mtu, test.stack)
+			}
+			if test.autoRoute {
+				if inbound["auto_route"] != true || inbound["strict_route"] != false {
+					t.Error("desktop must manage routes without strict routing")
+				}
+			} else {
+				for _, key := range []string{"auto_route", "strict_route", "route_exclude_address"} {
+					if _, exists := inbound[key]; exists {
+						t.Errorf("unexpected system route field %s", key)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestGenerateNEMode(t *testing.T) {
 	p := testProfile()
 	p.ActiveScenarioID = "overseas"

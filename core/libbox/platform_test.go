@@ -5,12 +5,43 @@ package libbox
 import (
 	"encoding/json"
 	"net"
+	"os"
 	"reflect"
 	"testing"
 
+	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 )
+
+func TestTUNCompatibilityRejectsMissingFD(t *testing.T) {
+	for _, fd := range []int{-1, 0} {
+		library := New(nil)
+		library.SetTunFD(fd)
+		device, err := library.platform.OpenInterface(&tun.Options{}, option.TunPlatformOptions{})
+		if device != nil || err == nil {
+			t.Fatalf("invalid fd %d accepted: %v", fd, err)
+		}
+	}
+}
+
+func TestTUNCompatibilityRejectsPipeAndPreservesOwner(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	library := New(nil)
+	library.SetTunFD(int(reader.Fd()))
+	device, err := library.platform.OpenInterface(&tun.Options{}, option.TunPlatformOptions{})
+	if device != nil || err == nil {
+		t.Fatalf("non-TUN descriptor accepted: %v", err)
+	}
+	if _, err := reader.Stat(); err != nil {
+		t.Fatalf("failed open closed caller's descriptor: %v", err)
+	}
+}
 
 func TestDiagnosticsReportsCompiledStackAndInterfaces(t *testing.T) {
 	library := New(nil)
