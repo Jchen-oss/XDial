@@ -1,3 +1,5 @@
+import { Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
+import { SessionChannel } from '../SessionChannel';
 import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -5,6 +7,11 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import bridge from 'libxdialbridge.so';
 import { Network, NetworkEvents, refresh } from '../Network';
 import { record } from './RecoveryLog';
+
+interface Traffic {
+  upload_bytes: number;
+  download_bytes: number;
+}
 
 interface Lease {
   epoch: number;
@@ -47,9 +54,52 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private last: string = '';
   private want?: Want;
 
+  private session: string = '';
+  private intent?: Intent;
+  private bus?: SessionChannel;
+  private lease: Lease = { phase: 'connecting', epoch: 0 };
+  private network: string = '';
+  private confirmed: boolean = false;
+
   onCreate(want: Want): void {
+    if (this.want || this.closed) return;
     this.want = want;
-    this.connect().catch(() => this.fail());
+    this.open(want).catch(() => this.fail());
+  }
+
+  private async open(want: Want): Promise<void> {
+    this.intent = new Intent(this.context.filesDir);
+    const id = String(want.parameters?.['generation'] ?? '');
+    if (!id || !want.parameters?.['request'] || id !== this.intent.current()) {
+      throw new Error('invalid session');
+    }
+    this.session = id;
+    this.bus = new SessionChannel(this.context.applicationInfo.name);
+    await this.bus.listen(QUERY, raw => this.answer(raw));
+    if (this.closed) return;
+    this.changed();
+    await this.connect();
+  }
+
+  private changed(): void {
+    const notice: Request = { generation: this.session, request: '' };
+    this.bus?.send(REPLY, JSON.stringify(notice));
+  }
+
+  private answer(raw: string): void {
+    if (this.closed) return;
+    try {
+      const cmd = JSON.parse(raw) as Request;
+      if (cmd.generation !== this.session || !cmd.request) return;
+      const traffic: Traffic = this.handle ? JSON.parse(bridge.traffic(this.handle)) as Traffic :
+        { upload_bytes: 0, download_bytes: 0 };
+      const reply: Snapshot = { generation: this.session, request: cmd.request,
+        phase: this.lease.phase, epoch: this.lease.epoch, network: this.network,
+        upload: traffic.upload_bytes, download: traffic.download_bytes };
+      this.bus?.send(REPLY, JSON.stringify(reply));
+    } catch {
+      hilog.warn(0, 'XDialVPN', 'snapshot unavailable');
+    }
   }
 
   private async fail(): Promise<void> {
@@ -57,7 +107,9 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     record(this.context.filesDir, 'failed');
     await this.close().catch(() => hilog.error(0, 'XDialVPN', 'release failed'));
     try {
-      if (this.want) await vpnExtension.stopVpnExtensionAbility(this.want);
+      if (this.want && (!this.session || this.intent?.current() === this.session)) {
+        await vpnExtension.stopVpnExtensionAbility(this.want);
+      }
     } catch {
       hilog.error(0, 'XDialVPN', 'extension stop failed');
     }
@@ -81,6 +133,13 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       const net = this.sample();
       const result = JSON.parse(bridge.recover(this.handle)) as Recovery;
       const state = result.state.phase + ' #' + result.state.epoch + ' ' + net.type;
+      this.lease = result.state;
+      this.network = net.type;
+      if (!this.confirmed && result.state.phase === 'connected') {
+        this.intent?.confirm(this.session);
+        this.confirmed = true;
+      }
+      if (state !== this.last) this.changed();
       if (state !== this.last || event === 'check') {
         record(this.context.filesDir, event + ' ' + state + ' ' + bridge.traffic(this.handle));
         this.last = state;
@@ -104,6 +163,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       throw new Error('VPN process protection unavailable');
     }
     if (this.closed) return;
+    if (this.intent?.current() !== this.session) throw new Error('session cancelled');
     const request = new Preparation();
     request.base = this.context.filesDir;
     request.profile = fileIo.readTextSync(request.base + '/vpn-profile.json');
@@ -123,6 +183,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       return;
     }
     // Creation is asynchronous. Re-sample before handing the TUN to the core.
+    if (this.intent?.current() !== this.session) throw new Error('session cancelled');
     this.sample();
     bridge.start(this.handle, fd);
     this.events.subscribe(event => this.reconcile(event), () => this.fail());
@@ -133,6 +194,13 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.changed();
+    this.bus?.close();
+    try {
+      this.intent?.retire(this.session);
+    } catch {
+      hilog.warn(0, 'XDialVPN', 'receipt cleanup failed');
+    }
     ++this.generation;
     clearTimeout(this.timer);
     clearInterval(this.tick);
