@@ -1,5 +1,7 @@
 # HarmonyOS 分阶段交付计划
 
+[原生支持 RFC](harmony-rfc.md) 记录接入方案与兼容性约定，讨论见 [xindong/XDial#154](https://github.com/xindong/XDial/issues/154)。
+
 [技术审查](harmony-client.md)确定产品边界，[验收记录](../verification/harmony-checkpoint.md)保存证据。
 编号表示交付顺序，不是 GitHub PR 号。合入时附实际 PR 和验收链接，按依赖推进。
 **03 在模拟器验证工具链，04 在真机验证正式最小客户端。04 通过后，05 开始系统 VPN 核心功能开发。**

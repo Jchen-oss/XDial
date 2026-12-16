@@ -1,5 +1,7 @@
 # HarmonyOS 原生客户端技术审查
 
+[原生支持 RFC](harmony-rfc.md) 记录接入方案与兼容性约定，讨论见 [xindong/XDial#154](https://github.com/xindong/XDial/issues/154)。
+
 2026-12-15。产品基线为 `xindong/XDial:main@0234bd8`，审查对象为
 [Jchen-oss/XDial:harmony@36d72ce](https://github.com/Jchen-oss/XDial/tree/36d72ceb8fe20742e3ed8b8479fcb8bf0d5c5404)。
 
