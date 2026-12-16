@@ -71,7 +71,10 @@ struct Index {
         .onClick(() => this.selectProfile())
       if (this.notice) { Text(this.notice) }
       Button('连接 VPN').enabled(this.saved && !this.importing && this.session.canStart && this.net.index > 0)
-        .onClick(() => this.host?.start())
+        .onClick(() => {
+          this.notice = '';
+          this.host?.start();
+        })
       Button('断开 VPN').enabled(this.session.canStop).onClick(() => this.host?.stop())
       Text(this.session.title)
       Text(this.session.detail)
