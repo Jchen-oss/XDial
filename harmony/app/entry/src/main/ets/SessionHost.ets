@@ -129,6 +129,8 @@ export class SessionHost {
   private async missing(request: string): Promise<void> {
     if (this.pending !== request) return;
     this.render('正在核对会话');
+    // A slow process query cannot prove that the extension exited.
+    this.deadline = setTimeout(() => this.uncertain(request), 2000);
     try {
       const list = await appManager.getRunningProcessInformation();
       if (this.pending !== request || this.disposed) return;
@@ -148,8 +150,13 @@ export class SessionHost {
         return;
       }
     } catch {
-      if (this.pending !== request) return;
+      // Failed enumeration is inconclusive, just like a timeout.
     }
+    this.uncertain(request);
+  }
+
+  private uncertain(request: string): void {
+    if (this.pending !== request) return;
     this.invalidate();
     this.render('会话状态待确认');
     this.check = setTimeout(() => this.query(), 5000);

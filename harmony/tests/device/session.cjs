@@ -32,10 +32,11 @@ const js = ts.transpileModule(source, {
 }).outputText;
 const api = {};
 new Function('exports', 'require', 'setTimeout', 'clearTimeout', js)(
-  api, () => kit, fn => { timers.set(++serial, fn); return serial; }, id => timers.delete(id));
-function tick() {
+  api, () => kit, (fn, delay) => { timers.set(++serial, { fn, delay }); return serial; }, id => timers.delete(id));
+function tick(expectedDelay) {
   assert.equal(timers.size, 1);
-  const [id, fn] = timers.entries().next().value;
+  const [id, { fn, delay }] = timers.entries().next().value;
+  if (expectedDelay !== undefined) assert.equal(delay, expectedDelay);
   timers.delete(id);
   return fn();
 }
@@ -71,6 +72,33 @@ async function open() {
   await tick();
   assert.equal(view.title, '会话状态待确认');
   assert.equal(starts, 1);
+  // A stalled OS lookup must not block foreground reconciliation indefinitely.
+  const enumerate = kit.appManager.getRunningProcessInformation;
+  let resolveLookup;
+  kit.appManager.getRunningProcessInformation = () => new Promise(resolve => { resolveLookup = resolve; });
+  await tick();
+  const stalled = tick(2000);
+  await tick(2000);
+  assert.equal(view.title, '会话状态待确认');
+  assert.equal(view.canStop, true);
+  await tick(5000);
+  answer(query);
+  resolveLookup([{ processName: 'app' }]);
+  await stalled;
+  assert.equal(view.title, '已连接');
+  assert.equal(starts, 1);
+
+  // Hiding cancels the lookup deadline and discards its eventual result.
+  await tick();
+  const hidden = tick();
+  host.hide();
+  assert.equal(timers.size, 0);
+  resolveLookup([{ processName: 'app' }]);
+  await hidden;
+  assert.equal(starts, 1);
+  kit.appManager.getRunningProcessInformation = enumerate;
+  host.show();
+  answer(query);
   processes.pop();
   await tick();
   await tick();
@@ -78,7 +106,15 @@ async function open() {
   answer({ ...query, generation: first.generation });
   assert.equal(view.title, '正在核对会话');
   answer(query);
+  // A manual stop wins even if the process list arrives after it.
+  kit.appManager.getRunningProcessInformation = () => new Promise(resolve => { resolveLookup = resolve; });
+  await tick();
+  const stopping = tick();
   await Promise.all([host.stop(), host.stop()]);
+  resolveLookup([{ processName: 'app' }]);
+  await stopping;
+  kit.appManager.getRunningProcessInformation = enumerate;
+  assert.equal(starts, 2);
   assert.equal(stops, 1);
   assert.equal(timers.size, 0);
   answer(query);
