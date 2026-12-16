@@ -6,14 +6,54 @@ import { SessionChannel } from './SessionChannel';
 
 export class ViewState {
   title: string = '正在核对会话';
-  detail: string = '';
+  connected: boolean = false;
+  switching: number = 0;
+  duration: string = '';
+  down: string = '—';
+  up: string = '—';
   scenarios: Scenarios = new Scenarios();
   notice: string = '';
   canStart: boolean = false;
   canStop: boolean = false;
 }
 
+function rate(bytes: number, millis: number): string {
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  let value = bytes * 1000 / millis;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return value.toFixed(1) + ' ' + units[unit];
+}
+
+function clockPart(n: number): string {
+  return Math.floor(n).toString().padStart(2, '0');
+}
+
 export class SessionHost {
+  private previous?: Snapshot;
+
+  private traffic(view: ViewState, state: Snapshot): void {
+    const last = this.previous;
+    this.previous = undefined;
+    if (!Number.isSafeInteger(state.sampledAt) || !Number.isSafeInteger(state.connectedAt) ||
+        state.connectedAt < 0 || state.sampledAt < state.connectedAt) return;
+    const seconds = Math.floor((state.sampledAt - state.connectedAt) / 1000);
+    view.duration = clockPart(seconds / 3600) + ':' + clockPart(seconds / 60 % 60) + ':' + clockPart(seconds % 60);
+    if (!Number.isSafeInteger(state.upload) || !Number.isSafeInteger(state.download) ||
+        state.upload < 0 || state.download < 0) return;
+    this.previous = state;
+    if (!last || last.epoch !== state.epoch || last.connectedAt !== state.connectedAt ||
+        last.network !== state.network || last.ticket !== state.ticket ||
+        state.upload < last.upload || state.download < last.download) return;
+    const elapsed = state.sampledAt - last.sampledAt;
+    if (elapsed < 250 || elapsed > 5000) return;
+    view.down = rate(state.download - last.download, elapsed);
+    view.up = rate(state.upload - last.upload, elapsed);
+  }
+
   private bundle: string;
   private intent: Intent;
   private bus: SessionChannel;
@@ -27,6 +67,7 @@ export class SessionHost {
   private deadline: number = -1;
   private check: number = -1;
   private ticket: string = '';
+  private view: ViewState = new ViewState();
   private epoch: number = -1;
   private stopping: boolean = false;
   private restarted: boolean = false;
@@ -52,7 +93,7 @@ export class SessionHost {
     }
   }
 
-  private render(title: string, detail: string = '', state?: Snapshot): void {
+  private render(title: string, state?: Snapshot): void {
     if (this.disposed) return;
     const view = new ViewState();
     this.ticket = '';
@@ -61,10 +102,13 @@ export class SessionHost {
       view.notice = state.notice;
       this.ticket = state.ticket;
     }
+    if (state?.phase === 'connected') this.traffic(view, state);
+    else this.previous = undefined;
     view.title = title;
-    view.detail = detail;
+    view.connected = state?.phase === 'connected';
     view.canStart = this.ready && !this.busy && !this.generation;
     view.canStop = !this.busy && !!this.generation;
+    this.view = view;
     this.update(view);
   }
 
@@ -100,10 +144,21 @@ export class SessionHost {
   }
 
   select(index: number): void {
-    if (!this.ticket || !this.visible || this.busy || this.disposed) return;
+    const active = this.view;
+    if (!this.ticket || !this.visible || this.busy || this.disposed ||
+        !Number.isSafeInteger(index) || index < 1 || index > active.scenarios.labels.length ||
+        index === active.scenarios.selected) return;
     this.invalidate();
     this.query(index);
-    this.render('正在切换场景');
+    this.ticket = '';
+    const pending = new ViewState();
+    pending.title = '正在切换场景';
+    pending.connected = true;
+    pending.duration = active.duration;
+    pending.scenarios = active.scenarios;
+    pending.switching = index;
+    pending.canStop = true;
+    this.update(pending);
   }
 
   private query(index?: number): void {
@@ -144,11 +199,12 @@ export class SessionHost {
       case 'closing': title = '正在断开'; break;
       case 'failed': title = '连接失败'; break;
     }
-    const detail = state.phase === 'connected' ?
-      state.network + ' · 上行 ' + state.upload + ' B · 下行 ' + state.download + ' B' : '';
-    this.render(title, detail, state);
-    hilog.info(0, 'XDialIPC', 'snapshot %{public}s #%{public}d', state.phase, state.epoch);
-    this.check = setTimeout(() => this.query(), state.phase === 'closing' || state.phase === 'failed' ? 1000 : 10000);
+    if (this.previous?.epoch !== state.epoch || state.phase !== 'connected') {
+      hilog.info(0, 'XDialIPC', 'snapshot %{public}s #%{public}d', state.phase, state.epoch);
+    }
+    this.render(title, state);
+    const fast = state.phase === 'connected' || state.phase === 'closing' || state.phase === 'failed';
+    this.check = setTimeout(() => this.query(), fast ? 1000 : 10000);
   }
 
   private async missing(request: string): Promise<void> {

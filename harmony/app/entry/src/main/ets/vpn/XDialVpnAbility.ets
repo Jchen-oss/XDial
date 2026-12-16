@@ -1,3 +1,4 @@
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { ScenarioSession } from './ScenarioSession';
 import { Scenarios, Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
 import { SessionChannel } from '../SessionChannel';
@@ -63,7 +64,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private lease: Lease = { phase: 'connecting', epoch: 0 };
   private network: string = '';
   private scenes: ScenarioSession = new ScenarioSession();
-  private confirmed: boolean = false;
+  private connectedAt: number = -1;
 
   onCreate(want: Want): void {
     if (this.want || this.closed) return;
@@ -106,6 +107,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       const reply: Snapshot = { generation: this.session, request: cmd.request,
         scenarios: this.scenes.view, ticket: this.scenes.ticket, notice: this.scenes.status(),
         phase: this.lease.phase, epoch: this.lease.epoch, network: this.network,
+        sampledAt: systemDateTime.getUptime(systemDateTime.TimeType.STARTUP), connectedAt: this.connectedAt,
         upload: traffic.upload_bytes, download: traffic.download_bytes };
       this.bus?.send(REPLY, JSON.stringify(reply));
     } catch {
@@ -147,9 +149,9 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       this.lease = result.state;
       this.scenes.view = result.scenarios;
       this.network = net.type;
-      if (!this.confirmed && result.state.phase === 'connected') {
+      if (this.connectedAt < 0 && result.state.phase === 'connected') {
         this.intent?.confirm(this.session);
-        this.confirmed = true;
+        this.connectedAt = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
       }
       if (state !== this.last) this.changed();
       if (state !== this.last || event === 'check') {
