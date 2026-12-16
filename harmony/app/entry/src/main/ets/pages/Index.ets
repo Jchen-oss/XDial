@@ -1,3 +1,6 @@
+import { SpeedMode, readMode, saveMode } from '../DisplaySettings';
+import { networkName } from '../Diagnostics';
+import { SettingsCard } from './SettingsCard';
 import { ProfileCard } from './ProfileCard';
 import { hasProfile } from '../Profile';
 import { SessionHost, ViewState } from '../SessionHost';
@@ -9,6 +12,19 @@ struct Index {
   @State saved: boolean = false;
   @State importing: boolean = false;
   @State notice: string = '';
+
+  @State mode: SpeedMode = SpeedMode.Bytes;
+  @State settingsError: string = '';
+
+  private changeMode(mode: SpeedMode): void {
+    try {
+      saveMode(this.getUIContext().getHostContext()!.filesDir, mode);
+      this.mode = mode;
+      this.settingsError = '';
+    } catch {
+      this.settingsError = '保存失败，已保留原设置，请重试';
+    }
+  }
 
   private monitor: Monitor = new Monitor();
   @State net: Network = new Network();
@@ -22,6 +38,11 @@ struct Index {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext()!;
+    try {
+      this.mode = readMode(ctx.filesDir);
+    } catch {
+      this.settingsError = '读取失败，暂用默认单位。重新选择即可保存';
+    }
     this.saved = hasProfile(ctx.filesDir);
     this.host = new SessionHost(ctx.filesDir, ctx.applicationInfo.name, state => this.session = state);
     this.host.open();
@@ -42,12 +63,7 @@ struct Index {
   private networkLabel(): string {
     if (this.error) return '无法读取网络状态';
     if (this.net.index <= 0) return '暂无默认网络';
-    switch (this.net.type) {
-      case 'wifi': return 'Wi-Fi';
-      case 'cellular': return '蜂窝网络';
-      case 'ethernet': return '以太网';
-      default: return '其他网络';
-    }
+    return networkName(this.net.type);
   }
 
   private canDial(): boolean {
@@ -81,11 +97,13 @@ struct Index {
         .textAlign(TextAlign.Center)
       if (this.session.connected) {
         Text(this.session.duration).fontFamily('monospace').fontSize(16).fontColor('#BED4D8')
-        Row() {
-          this.speed(true)
-          Divider().vertical(true).height(36).color('#436069')
-          this.speed(false)
-        }.width('100%').padding({ top: 12, bottom: 12 }).borderRadius(18).backgroundColor('#21444C')
+        if (this.mode !== SpeedMode.Hidden) {
+          Row() {
+            this.speed(true)
+            Divider().vertical(true).height(36).color('#436069')
+            this.speed(false)
+          }.width('100%').padding({ top: 12, bottom: 12 }).borderRadius(18).backgroundColor('#21444C')
+        }
       }
       Text(this.canDial() ? (this.session.canStop ? '轻触拨盘断开' : '轻触拨盘连接') :
         (this.session.canStart && !this.saved ? '请先导入 Profile' : this.networkLabel()))
@@ -98,7 +116,8 @@ struct Index {
   speed(download: boolean) {
     Column({ space: 6 }) {
       Text(download ? '↓ 下载' : '↑ 上传').fontSize(13).fontColor('#BED4D8')
-      Text(download ? this.session.down : this.session.up).fontFamily('monospace').fontColor(Color.White)
+      Text(this.mode === SpeedMode.Bits ? (download ? this.session.downBits : this.session.upBits) :
+          (download ? this.session.down : this.session.up)).fontFamily('monospace').fontColor(Color.White)
         .maxLines(1).minFontSize(11).maxFontSize(17)
     }.layoutWeight(1)
   }
@@ -136,6 +155,8 @@ struct Index {
         this.scenarioCard()
       }
       ProfileCard({ saved: $saved, importing: $importing, notice: $notice })
+      SettingsCard({ session: this.session, mode: this.mode, error: this.settingsError,
+        choose: (mode: SpeedMode) => this.changeMode(mode) })
     }.width('100%')
   }
 

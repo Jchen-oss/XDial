@@ -148,14 +148,14 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       const state = result.state.phase + ' #' + result.state.epoch + ' ' + net.type;
       this.lease = result.state;
       this.scenes.view = result.scenarios;
-      this.network = net.type;
+      this.network = net.index > 0 ? net.type : '';
       if (this.connectedAt < 0 && result.state.phase === 'connected') {
         this.intent?.confirm(this.session);
         this.connectedAt = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
       }
       if (state !== this.last) this.changed();
       if (state !== this.last || event === 'check') {
-        record(this.context.filesDir, event + ' ' + state + ' ' + bridge.traffic(this.handle));
+        record(this.context.filesDir, event, this.handle, result.state.phase, result.state.epoch, net.type);
         this.last = state;
       }
       if (result.delay >= 0) {
@@ -233,7 +233,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     try {
       if (id) {
         try {
-          record(this.context.filesDir, 'stop ' + bridge.traffic(id));
+          record(this.context.filesDir, 'stop', id);
         } finally {
           bridge.release(id);
         }

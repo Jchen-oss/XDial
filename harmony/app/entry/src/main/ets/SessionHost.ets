@@ -1,6 +1,6 @@
 import { appManager } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { Diagnostics, trafficTotal } from './Diagnostics';
 import { Scenarios, command, Intent, QUERY, REPLY, Snapshot, vpnWant } from './Session';
 import { SessionChannel } from './SessionChannel';
 
@@ -11,18 +11,22 @@ export class ViewState {
   duration: string = '';
   down: string = '—';
   up: string = '—';
+  downBits: string = '—';
+  upBits: string = '—';
+  diagnostics?: Diagnostics;
   scenarios: Scenarios = new Scenarios();
   notice: string = '';
   canStart: boolean = false;
   canStop: boolean = false;
 }
 
-function rate(bytes: number, millis: number): string {
-  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
-  let value = bytes * 1000 / millis;
+function rate(bytes: number, millis: number, bits: boolean = false): string {
+  const base = bits ? 1000 : 1024;
+  const units = bits ? ['bit/s', 'kbit/s', 'Mbit/s', 'Gbit/s'] : ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  let value = bytes * (bits ? 8000 : 1000) / millis;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
+  while (value >= base && unit < units.length - 1) {
+    value /= base;
     unit++;
   }
   return value.toFixed(1) + ' ' + units[unit];
@@ -52,6 +56,8 @@ export class SessionHost {
     if (elapsed < 250 || elapsed > 5000) return;
     view.down = rate(state.download - last.download, elapsed);
     view.up = rate(state.upload - last.upload, elapsed);
+    view.downBits = rate(state.download - last.download, elapsed, true);
+    view.upBits = rate(state.upload - last.upload, elapsed, true);
   }
 
   private bundle: string;
@@ -102,8 +108,16 @@ export class SessionHost {
       view.notice = state.notice;
       this.ticket = state.ticket;
     }
-    if (state?.phase === 'connected') this.traffic(view, state);
-    else this.previous = undefined;
+    if (state) {
+      const info = new Diagnostics(state.network, state.epoch);
+      if (state.phase === 'connected') {
+        info.uploaded = trafficTotal(state.upload);
+        info.downloaded = trafficTotal(state.download);
+        this.traffic(view, state);
+      }
+      view.diagnostics = info;
+    }
+    if (state?.phase !== 'connected') this.previous = undefined;
     view.title = title;
     view.connected = state?.phase === 'connected';
     view.canStart = this.ready && !this.busy && !this.generation;
@@ -188,20 +202,20 @@ export class SessionHost {
       return;
     }
     if (!this.pending || state.request !== this.pending ||
-        !Number.isSafeInteger(state.epoch) || state.epoch < this.epoch) return;
-    this.invalidate();
-    this.epoch = state.epoch;
-    let title = '正在连接';
+        !Number.isSafeInteger(state.epoch) || state.epoch < 0 || state.epoch < this.epoch) return;
+    let title: string;
     switch (state.phase) {
+      case 'connecting': title = '正在连接'; break;
+      case 'disconnected': title = '未连接'; break;
       case 'connected': title = '已连接'; break;
       case 'waiting_network': title = '等待网络'; break;
       case 'backoff': title = '正在重试'; break;
       case 'closing': title = '正在断开'; break;
       case 'failed': title = '连接失败'; break;
+      default: return;
     }
-    if (this.previous?.epoch !== state.epoch || state.phase !== 'connected') {
-      hilog.info(0, 'XDialIPC', 'snapshot %{public}s #%{public}d', state.phase, state.epoch);
-    }
+    this.invalidate();
+    this.epoch = state.epoch;
     this.render(title, state);
     const fast = state.phase === 'connected' || state.phase === 'closing' || state.phase === 'failed';
     this.check = setTimeout(() => this.query(), fast ? 1000 : 10000);

@@ -150,7 +150,7 @@ hdc -t "$target" shell 'ifconfig | grep vpn-tun; pidof com.xd.xdial.debug:vpn'
 
 ```sh
 hdc -t "$target" shell 'for n in com.xd.xdial.debug com.xd.xdial.debug:vpn; do p=$(pidof "$n"); echo "$n $p"; if [ -n "$p" ]; then grep freezer /proc/$p/cgroup; fi; done'
-hdc -t "$target" shell 'ifconfig vpn-tun; hilog -T XDialVPN -z 5; hilog -T XDialIPC -z 5'
+hdc -t "$target" shell 'ifconfig vpn-tun; hilog -T XDialVPN -z 5'
 ```
 
 3. 只在独立验收副本中，通过测试按钮让扩展延迟 12 秒在本进程执行 `_exit(0)`，立即回桌面。
@@ -204,3 +204,21 @@ Go 校验通过后，应用使用 HUKS 的 AES-256-GCM 密钥、随机 12 字节
 3. 真机按 06 连接，打开外部网页或进行持续传输，核对下载和上传变化。锁屏再回前台、重开主应用，
    核对同一扩展的连接时长和场景，首个样本不应将后台流量计入当前速率。
 4. 按 10 验证切换，连续轻触同一候选只提交一次。断开后核对场景和速率消失，重开仍为未连接。
+
+## 设置与基础诊断（12）
+
+首页「设置」可选择按字节或比特显示实时速率，也可隐藏速率。默认沿用字节显示，比特单位按 1000 进位。
+选择保存在应用私有目录，与 Profile 分开。保存失败保留原选择。更改显示和展开诊断都不发起连接或切换。
+
+「基础诊断」复用首页已核对的扩展回包，显示扩展采样的网络类型和连接代次。连接后显示场景序号、
+时长和当前核心累计转发的字节数。场景序号按首页顺序从 1 开始。核对中、切换中和超时不显示旧计数。
+普通包不保存诊断文件，系统日志只记录固定事件、允许的状态和连接代次。07 的独立验收包保留流量记录。
+
+1. 执行 `bash harmony/scripts/check-host.sh`，再分别执行 `bash harmony/scripts/build-hap.sh` 和
+   `bash harmony/scripts/build-hap.sh recovery`，检查普通包和验收包的日志入口隔离。
+2. 在真机安装已签名的普通包，连接后切换单位和隐藏速率，核对连接时长连续。关闭并重开主应用，
+   核对选择保留。替换 Profile 不应重置显示偏好。
+3. 展开诊断，按 07 切网、按 10 切换场景。核对场景序号和首页一致，传输期间计数增长，
+   回前台重新核对期间无旧值。断开后确认诊断仅显示会话状态和缺少数据的提示。
+4. 用 `hdc -t "$target" shell hilog -T XDialVPN -z 30` 对照状态和代次，检查无地址、场景名、
+   配置、凭据、会话标识或流量回包。

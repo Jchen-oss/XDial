@@ -24,7 +24,7 @@ class SessionChannel {
   close() {}
 }
 const kit = {
-  Intent, SessionChannel, Scenarios: class {}, hilog: { info() {} },
+  Intent, SessionChannel, Scenarios: class { labels = []; selected = 0; },
   command: generation => ({ generation, request: String(++serial) }),
   vpnWant: (_, cmd) => cmd,
   appManager: { getRunningProcessInformation: async () => processes.map(processName => ({ processName })) },
@@ -33,6 +33,16 @@ const kit = {
     async stopVpnExtensionAbility() { assert.equal(current, ''); stops++; }
   }
 };
+function loadModule(name, imports) {
+  const source = fs.readFileSync('harmony/app/entry/src/main/ets/' + name + '.ets', 'utf8');
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const output = {};
+  new Function('exports', 'require', js)(output, () => imports);
+  return output;
+}
+Object.assign(kit, loadModule('Diagnostics', {}));
 const source = fs.readFileSync('harmony/app/entry/src/main/ets/SessionHost.ets', 'utf8');
 const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -80,6 +90,8 @@ async function open() {
       scenarios: { labels: ['A', 'B'], selected: 1 }, ...extra }));
   }
   tick(1000);
+  sample(3662000, 100, 100, { phase: 'private-value', epoch: 9 });
+  assert.equal(view.diagnostics.downloaded, '2 B');
   sample(3662000, 100, 100);
   assert.equal(view.duration, '01:01:01');
   assert.equal(view.down, '—');
@@ -87,6 +99,12 @@ async function open() {
   sample(3663500, 1636, 1572964);
   assert.equal(view.down, '1.0 MB/s');
   assert.equal(view.up, '1.0 KB/s');
+  assert.equal(view.upBits, '8.2 kbit/s');
+  assert.equal(view.downBits, '8.4 Mbit/s');
+  assert.equal(view.diagnostics.network, 'Wi-Fi');
+  assert.equal(view.diagnostics.epoch, 3);
+  assert.equal(view.diagnostics.downloaded, '1.5 MiB');
+  assert.equal(view.diagnostics.uploaded, '1.6 KiB');
   tick(1000);
   sample(3664500, 0, 0);
   assert.equal(view.up, '—');
@@ -96,6 +114,7 @@ async function open() {
   host.hide();
   assert.equal(timers.size, 0);
   assert.equal(view.connected, false);
+  assert.equal(view.diagnostics, undefined);
   host.show();
   sample(3666500, 20, 30);
   assert.equal(view.down, '—');
@@ -108,6 +127,7 @@ async function open() {
   assert.equal(query.selection, 2);
   assert.equal(query.ticket, 'one');
   assert.equal(view.switching, 2);
+  assert.equal(view.diagnostics, undefined);
   assert.equal(view.scenarios.selected, 1);
   host.select(2);
   assert.equal(query, pickRequest);
@@ -121,6 +141,7 @@ async function open() {
   assert.equal(view.up, '—');
   tick(1000);
   sample(3669500, 200, 400, { network: 'cellular', ticket: 'three' });
+  assert.equal(view.diagnostics.network, '蜂窝网络');
   assert.equal(view.down, '—');
   tick(1000);
   sample(3675500, 300, 500, { network: 'cellular', ticket: 'three' });
@@ -129,12 +150,22 @@ async function open() {
   sample(3676500, 350, 900, { network: 'cellular', ticket: 'three' });
   assert.equal(view.down, '400.0 B/s');
   assert.equal(view.up, '50.0 B/s');
+  tick(1000);
+  sample(3677500, 350, 900, { phase: 'waiting_network', network: 'private-value' });
+  assert.equal(view.title, '等待网络');
+  assert.equal(view.diagnostics.network, '—');
+  assert.equal(view.diagnostics.downloaded, '—');
+  assert.equal(view.scenarios.selected, 0);
+  tick(10000);
+  sample(3678500, 350, 900);
+  assert.equal(view.downBits, '—');
   console.log('Harmony home traffic and selection passed');
   processes.push('app:vpn');
   await tick();
   answer(query, 2);
   await tick();
   assert.equal(view.title, '会话状态待确认');
+  assert.equal(view.diagnostics, undefined);
   assert.equal(starts, 1);
   // A stalled OS lookup must not block foreground reconciliation indefinitely.
   const enumerate = kit.appManager.getRunningProcessInformation;
@@ -248,3 +279,60 @@ async function open() {
   assert.equal(timers.size, 0);
   console.log('Harmony scenario persistence passed');
 })().catch(err => { console.error(err); process.exitCode = 1; });
+
+// Reload the module against the same directory, as on a cold UI restart.
+function testSettings() {
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'xdial-display-'));
+  const fileIo = {
+    OpenMode: fs.constants, accessSync: fs.existsSync, readTextSync: path => fs.readFileSync(path, 'utf8'),
+    openSync: path => ({ fd: fs.openSync(path, 'w') }), writeSync: fs.writeSync, fsyncSync: fs.fsyncSync,
+    closeSync: file => fs.closeSync(file.fd), renameSync: fs.renameSync, unlinkSync: fs.unlinkSync
+  };
+  const reload = () => loadModule('DisplaySettings', { fileIo });
+  try {
+    const settings = reload();
+    assert.equal(settings.readMode(dir), 'bytes');
+    for (const value of ['hidden', 'bits', 'bytes']) {
+      settings.saveMode(dir, value);
+      assert.equal(reload().readMode(dir), value);
+    }
+    for (const op of ['writeSync', 'fsyncSync', 'renameSync']) {
+      const original = fileIo[op];
+      fileIo[op] = () => {
+        if (op === 'writeSync') return 1;
+        throw new Error('storage unavailable');
+      };
+      assert.throws(() => settings.saveMode(dir, 'bits'));
+      fileIo[op] = original;
+      assert.deepEqual(fs.readdirSync(dir), ['speed-mode.v1']);
+      assert.equal(settings.readMode(dir), 'bytes');
+    }
+    fs.writeFileSync(dir + '/speed-mode.v1', 'unknown');
+    assert.throws(() => settings.readMode(dir));
+    settings.saveMode(dir, 'bits');
+    assert.equal(reload().readMode(dir), 'bits');
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+}
+
+function testRedaction() {
+  const logs = [];
+  const logger = loadModule('vpn/RecoveryLog', { hilog: { info: (...args) => logs.push(args) } });
+  const secret = 'private-value';
+  logger.record(secret, secret, 42, secret, 3, secret);
+  logger.record(secret, 'check', 42, 'connected', secret, secret);
+  assert.equal(logs.length, 0);
+  logger.record(secret, secret, 42, 'connected', 3, secret);
+  logger.record(secret, 'stop', 42);
+  assert.equal(logs.length, 2);
+  assert.deepEqual(logs[0].slice(3), ['connected', 3]);
+  assert.deepEqual(logs[1].slice(3), ['stop']);
+  assert.ok(!JSON.stringify(logs).includes(secret));
+  for (const invalid of [secret, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(kit.trafficTotal(invalid), '—');
+  }
+}
+testSettings();
+testRedaction();
+console.log('Harmony settings persistence and diagnostic redaction passed');
