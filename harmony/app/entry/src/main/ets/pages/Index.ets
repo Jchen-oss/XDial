@@ -1,5 +1,4 @@
-import { vpnExtension } from '@kit.NetworkKit';
-import { Want } from '@kit.AbilityKit';
+import { SessionHost, ViewState } from '../SessionHost';
 import { Monitor, Network } from '../Network';
 
 @Entry
@@ -9,31 +8,16 @@ struct Index {
   @State net: Network = new Network();
   @State error: string = '';
 
-  @State notice: string = '';
-  @State requesting: boolean = false;
+  @State session: ViewState = new ViewState();
+  private host?: SessionHost;
 
-  private async request(start: boolean): Promise<void> {
-    const want: Want = {
-      bundleName: this.getUIContext().getHostContext()!.applicationInfo.name,
-      abilityName: 'XDialVpnAbility'
-    };
-    try {
-      if (start) {
-        this.requesting = true;
-        await vpnExtension.startVpnExtensionAbility(want);
-        this.notice = '已提交连接请求';
-      } else {
-        await vpnExtension.stopVpnExtensionAbility(want);
-        this.notice = '已提交断开请求';
-      }
-    } catch (e) {
-      this.notice = start ? '未获得 VPN 授权或启动失败' : '断开请求失败';
-    } finally {
-      this.requesting = false;
-    }
-  }
+  onPageShow(): void { this.host?.show(); }
+  onPageHide(): void { this.host?.hide(); }
 
   aboutToAppear(): void {
+    const ctx = this.getUIContext().getHostContext()!;
+    this.host = new SessionHost(ctx.filesDir, ctx.applicationInfo.name, state => this.session = state);
+    this.host.open();
     this.monitor = new Monitor();
     this.monitor.start((_event, net) => {
       this.net = net;
@@ -42,6 +26,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.host?.close();
     this.monitor.stop();
   }
 
@@ -57,10 +42,11 @@ struct Index {
       } else {
         Text('暂无默认网络')
       }
-      Button('连接 VPN').enabled(!this.requesting && this.net.index > 0)
-        .onClick(() => this.request(true))
-      Button('断开 VPN').onClick(() => this.request(false))
-      Text(this.notice)
+      Button('连接 VPN').enabled(this.session.canStart && this.net.index > 0)
+        .onClick(() => this.host?.start())
+      Button('断开 VPN').enabled(this.session.canStop).onClick(() => this.host?.stop())
+      Text(this.session.title)
+      Text(this.session.detail)
     }.alignItems(HorizontalAlign.Start).padding(32).width('100%')
   }
 }
