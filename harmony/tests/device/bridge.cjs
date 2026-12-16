@@ -29,3 +29,9 @@ assert.throws(() => native.traffic(id));
 assert.throws(() => native.recover(id), /invalid active VPN handle/);
 assert.throws(() => native.prepare(id, '{}'));
 console.log('VPN_ABI_OK');
+const profile = '{"lines":[{"id":"direct","type":"direct","enabled":true}],"scenarios":[{"id":"d","default_line_id":"direct"}],"active_scenario_id":"d"}';
+native.validateProfile(profile);
+for (const input of [profile + '\0', 'secret', profile + ' '.repeat(65536),
+  profile.replace('"active_scenario_id":"d"', '"active_scenario_id":"missing"')]) {
+  assert.throws(() => native.validateProfile(input), error => !error.message.includes('secret'));
+}

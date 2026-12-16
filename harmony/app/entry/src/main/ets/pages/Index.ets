@@ -1,9 +1,33 @@
+import { picker } from '@kit.CoreFileKit';
+import { hasProfile, importProfile } from '../Profile';
 import { SessionHost, ViewState } from '../SessionHost';
 import { Monitor, Network } from '../Network';
 
 @Entry
 @Component
 struct Index {
+  @State saved: boolean = false;
+  @State importing: boolean = false;
+  @State notice: string = '';
+
+  private async selectProfile(): Promise<void> {
+    if (this.importing) return;
+    this.importing = true;
+    this.notice = '';
+    try {
+      const ctx = this.getUIContext().getHostContext()!;
+      const files = await new picker.DocumentViewPicker(ctx).select({ maxSelectNumber: 1 });
+      if (!files.length) return;
+      await importProfile(ctx.filesDir, files[0]);
+      this.saved = true;
+      this.notice = '已加密保存，下次连接生效';
+    } catch {
+      this.notice = '导入失败，请检查文件、配置格式和大小（最多 64 KiB）';
+    } finally {
+      this.importing = false;
+    }
+  }
+
   private monitor: Monitor = new Monitor();
   @State net: Network = new Network();
   @State error: string = '';
@@ -16,6 +40,7 @@ struct Index {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext()!;
+    this.saved = hasProfile(ctx.filesDir);
     this.host = new SessionHost(ctx.filesDir, ctx.applicationInfo.name, state => this.session = state);
     this.host.open();
     this.monitor = new Monitor();
@@ -42,8 +67,14 @@ struct Index {
       } else {
         Text('暂无默认网络')
       }
-      Button('连接 VPN').enabled(this.session.canStart && this.net.index > 0)
-        .onClick(() => this.host?.start())
+      Button(this.saved ? '替换 Profile' : '导入 Profile').enabled(!this.importing)
+        .onClick(() => this.selectProfile())
+      if (this.notice) { Text(this.notice) }
+      Button('连接 VPN').enabled(this.saved && !this.importing && this.session.canStart && this.net.index > 0)
+        .onClick(() => {
+          this.notice = '';
+          this.host?.start();
+        })
       Button('断开 VPN').enabled(this.session.canStop).onClick(() => this.host?.stop())
       Text(this.session.title)
       Text(this.session.detail)

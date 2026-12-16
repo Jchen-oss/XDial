@@ -38,16 +38,15 @@ Apple Silicon 上执行 `bash harmony/scripts/check-host.sh`，使用 DevEco 自
 
 使用 Debug HAP 和已授权的测试手机。当前扩展需要 API 22 起提供的进程保护能力。
 复测 05 时使用仅含 Direct Line、无规则集的验收 Profile。Profile 由验收环境提供，
-包内无默认配置。先用本地签名构建并安装，再将配置放到 entry 模块的私有目录。
+包内无默认配置。先用本地签名构建并安装，再通过系统文件选择器导入本地 JSON。
 
 ```sh
 bash harmony/scripts/build-hap.sh
 hdc -t "$target" install -r harmony/app/entry/build/default/outputs/default/entry-default-signed.hap
-hdc -t "$target" file send -b com.xd.xdial.debug "$profile" /data/storage/el2/base/haps/entry/files/vpn-profile.json
 hdc -t "$target" shell aa start -b com.xd.xdial.debug -a EntryAbility
 ```
 
-1. 记录默认网络和已有 VPN。点连接后取消授权，检查没有新增 vpn-tun。再次连接并允许。
+1. 点「导入 Profile」选择配置。记录默认网络和已有 VPN。点连接后取消授权，检查没有新增 vpn-tun。再次连接并允许。
 2. 用 `hdc -t "$target" shell hilog -T XDialVPN -z 20` 核对启动结果。主应用只显示请求结果。
    用 `hdc -t "$target" shell ifconfig vpn-tun` 核对地址、MTU 1500 和收发计数。
 3. 在其他应用打开新网址，对照收发计数。断开，检查核心流量增量、接口消失和另一个新网址可用。
@@ -63,7 +62,7 @@ EACCES 的设备按非套接字处理。其他描述符与其他错误按原路�
 
 ## Direct 与 Shadowsocks 双出口（06）
 
-沿用 05 的安装与授权步骤。06 起统一读取 `vpn-profile.json`，旧的 `pr05-direct.json` 不再使用。
+沿用 05 的安装与授权步骤。09 起通过「导入 Profile」或「替换 Profile」加载配置。
 验收只使用临时配置，支持 Direct、Shadowsocks 和手动规则。配置文件包含明文测试密钥，
 请使用独立测试设备，不要导入业务账号。域名和 CIDR 的绑定、DNS 和转发均由共享核心编译和执行。
 
@@ -75,7 +74,7 @@ GOWORK="$PWD/build/patched-go/xdial.work" GOTOOLCHAIN=go1.26.5 go build -tags ha
 build/harmony/egress "$lan" build/harmony/split.json
 ```
 
-在另一终端用 05 的 file send 命令下发 `profile=build/harmony/split.json`，再连接 VPN。
+将 `build/harmony/split.json` 临时传到测试手机，按 05 的步骤导入，删除手机上的源文件后连接 VPN。
 
 - 用系统浏览器依次打开 `http://<Mac 的局域网 IP>:18086/probe` 和 `http://192.0.2.6:18086/probe`。
   后者是文档保留地址，只有测试代理把它转到同一个接收端。核对 HTTP Host 和 TCP 对端，
@@ -93,7 +92,7 @@ build/harmony/egress "$lan" build/harmony/split.json
 hdc -t "$target" file recv -b com.xd.xdial.debug /data/storage/el2/base/haps/entry/files/xdial06-dns.log build/harmony/dns.log
 ```
 
-断开后把临时副本中的 ss_port 改为未监听端口，重新下发并重连。更换测试编号，
+断开后把临时副本中的 ss_port 改为未监听端口，重新导入并重连。更换测试编号，
 确认 net 失败且未改走 UDP，org 仍可解析。最后断开、停止服务、覆盖安装普通包，
 并以无密钥的 Direct Profile 覆盖设备上的配置。接收端证据区分局域网内的两条路径，
 不能据此推断两个不同的公网 NAT 地址。
@@ -113,7 +112,7 @@ ArkTS 只按返回的剩余时间调度。手动断开清除监听和定时器�
 
 1. 使用本地 Debug 签名执行 `bash harmony/scripts/build-hap.sh recovery`。
    安装 `build/harmony/recovery/app/entry/build/default/outputs/default/entry-default-signed.hap`，
-   按 05 的步骤下发 Direct 配置，连接 VPN。
+   按 05 的步骤导入 Direct 配置，连接 VPN。
 2. 在外部浏览器打开新网址，分别验证 Wi-Fi → 蜂窝 → Wi-Fi。关闭两种网络至少 10 秒，
    只开启移动数据，再尝试加载新网页。恢复原网络后手动断开。
 3. 无线调试恢复后，使用手机当前显示的地址和端口重连。验收记录只包含时间、事件、
@@ -158,3 +157,19 @@ hdc -t "$target" shell 'ifconfig vpn-tun; hilog -T XDialVPN -z 5; hilog -T XDial
    先确认主应用冻结，再确认扩展和 TUN 消失。回前台核对界面顺序、新 PID、TUN、外部网页与流量。
    另测主应用单独退出，记录系统是否联动销毁扩展。整包强停无法代替单进程退出测试。
 4. 覆盖安装普通签名包，双击断开，确认重新打开后仍未连接、无扩展和 TUN。
+
+## 本地 Profile 与 HUKS（09）
+
+通过系统文件选择器导入 UTF-8 JSON，最大 64 KiB。沿用 06 的线路和规则范围，要求活动场景有效。
+Go 校验通过后，应用使用 HUKS 的 AES-256-GCM 密钥、随机 12 字节 nonce 和 16 字节认证标签，
+在模块私有目录原子替换 `profile.v1.gcm`。扩展在新连接时解密并复核，已运行的会话继续使用原配置。
+导入不会删除用户选择的源文件。旧验收用的 `vpn-profile.json` 不再读取，请按测试环境要求单独清理旧明文。
+
+1. 执行 `bash harmony/scripts/check-host.sh`，检查 Go 配置和 Node-API 的错误处理。
+2. 执行 `bash harmony/scripts/build-hap.sh profile`，在测试手机覆盖安装
+   `build/harmony/profile/app/entry/build/default/outputs/default/entry-default-signed.hap`。
+   启动 EntryAbility，查看页面或 `hdc -t "$target" shell hilog -T XDialProfile -z 3` 的本次结果。
+   `PROFILE_OK` 表示 64 KiB 往返、超限和无效替换保护、凭据密文检查与三处篡改拒绝通过。
+   验收包在独立缓存目录使用合成配置，结束时删除该目录，不操作 VPN。
+3. 覆盖安装普通 Debug 包。取消选择应保留原配置，导入后重开并按 05 连接，
+   替换后核对当前会话不变、断开重连使用新配置。源文件、密钥和明文不得出现在会话消息或日志中。
