@@ -73,6 +73,63 @@ async function open() {
   assert.equal(view.title, '正在核对会话');
   answer(query);
   assert.equal(view.title, '已连接');
+  // Sample extension uptime, independent of UI timers and event delivery latency.
+  function sample(sampledAt, upload, download, extra = {}) {
+    reply(JSON.stringify({ ...query, phase: 'connected', network: 'wifi', epoch: 3,
+      sampledAt, connectedAt: 1000, upload, download, ticket: 'one', notice: '',
+      scenarios: { labels: ['A', 'B'], selected: 1 }, ...extra }));
+  }
+  tick(1000);
+  sample(3662000, 100, 100);
+  assert.equal(view.duration, '01:01:01');
+  assert.equal(view.down, '—');
+  tick(1000);
+  sample(3663500, 1636, 1572964);
+  assert.equal(view.down, '1.0 MB/s');
+  assert.equal(view.up, '1.0 KB/s');
+  tick(1000);
+  sample(3664500, 0, 0);
+  assert.equal(view.up, '—');
+  tick(1000);
+  sample(3665500, 0, 0);
+  assert.equal(view.down, '0.0 B/s');
+  host.hide();
+  assert.equal(timers.size, 0);
+  assert.equal(view.connected, false);
+  host.show();
+  sample(3666500, 20, 30);
+  assert.equal(view.down, '—');
+  const old = query;
+  host.select(1);
+  host.select(3);
+  assert.equal(query, old);
+  host.select(2);
+  const pickRequest = query;
+  assert.equal(query.selection, 2);
+  assert.equal(query.ticket, 'one');
+  assert.equal(view.switching, 2);
+  assert.equal(view.scenarios.selected, 1);
+  host.select(2);
+  assert.equal(query, pickRequest);
+  sample(3667500, 100, 200, { ticket: 'two', notice: '切换失败，已保留原场景' });
+  assert.equal(view.scenarios.selected, 1);
+  assert.equal(view.switching, 0);
+  assert.match(view.notice, /切换失败/);
+  host.select(2);
+  sample(3668500, 150, 300, { ticket: 'three', scenarios: { labels: ['A', 'B'], selected: 2 } });
+  assert.equal(view.scenarios.selected, 2);
+  assert.equal(view.up, '—');
+  tick(1000);
+  sample(3669500, 200, 400, { network: 'cellular', ticket: 'three' });
+  assert.equal(view.down, '—');
+  tick(1000);
+  sample(3675500, 300, 500, { network: 'cellular', ticket: 'three' });
+  assert.equal(view.down, '—');
+  tick(1000);
+  sample(3676500, 350, 900, { network: 'cellular', ticket: 'three' });
+  assert.equal(view.down, '400.0 B/s');
+  assert.equal(view.up, '50.0 B/s');
+  console.log('Harmony home traffic and selection passed');
   processes.push('app:vpn');
   await tick();
   answer(query, 2);
