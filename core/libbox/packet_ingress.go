@@ -118,7 +118,12 @@ func (p *packetIngress) close() {
 	if p == nil {
 		return
 	}
-	p.swap(nil).close()
+	// sing-tun holds the lazy TCP handshake lock until gVisor receives
+	// the ACK or the ingress context wakes its waiter. Cancel before
+	// closing tracked connections, which acquire that same lock.
+	current := p.swap(nil)
+	p.cancel()
+	current.close()
 	p.mu.Lock()
 	native := p.nativeListener
 	p.nativeListener = nil
@@ -126,7 +131,6 @@ func (p *packetIngress) close() {
 	if native != nil {
 		native.Close()
 	}
-	p.cancel()
 	if p.box != nil {
 		p.box.Close()
 	}
@@ -330,7 +334,9 @@ func (t *packetFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 
 func newPacketIngress(options option.Inbound, platform *xdPlatformInterface, generation *packetGeneration) (*packetIngress, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	template, err := jsonext.Marshal(options)
+	// Inbound.MarshalJSONContext has a pointer receiver. Marshaling a value
+	// would omit the TUN options (including MTU) from the switch contract.
+	template, err := jsonext.Marshal(&options)
 	if err != nil {
 		cancel()
 		generation.close()

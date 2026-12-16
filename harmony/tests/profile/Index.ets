@@ -1,6 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { importProfile, loadProfile } from '../Profile';
+import { importProfile, loadProfile, loadSessionProfile, saveSelection } from '../Profile';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 let stage = 'init';
@@ -24,6 +24,11 @@ async function check(dir: string): Promise<void> {
     await importProfile(dir, source);
     stage = 'load';
     if (await loadProfile(dir) !== full) throw new Error('roundtrip');
+    stage = 'selection';
+    const version = (await loadSessionProfile(dir)).version;
+    await saveSelection(dir, version, 1, () => true);
+    await saveSelection(dir, version, 2, () => false);
+    if ((await loadSessionProfile(dir)).selection !== 1) throw new Error('selection');
     stage = 'reject';
     for (const bad of [full + ' ', fixture.replace('fixture-only', ''), '{']) {
       write(source, bad);
@@ -36,6 +41,7 @@ async function check(dir: string): Promise<void> {
     await importProfile(dir, source);
     stage = 'load';
     if (await loadProfile(dir) !== fixture) throw new Error('replacement');
+    if ((await loadSessionProfile(dir)).selection !== 0) throw new Error('stale selection');
     stage = 'cipher';
     const bytes = new Uint8Array(fs.statSync(path).size);
     const file = fs.openSync(path);

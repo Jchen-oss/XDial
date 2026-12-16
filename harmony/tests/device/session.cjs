@@ -4,11 +4,18 @@ const fs = require('node:fs');
 const ts = require(process.argv[2]);
 const timers = new Map();
 let serial = 0, current = '', receipt = '', reply, query, view;
+let stoppingID = '';
 let processes = ['app'], starts = 0, stops = 0;
 class Intent {
   current() { return current; }
+  stopping() { return stoppingID; }
+  requestStop(id) {
+    assert.equal(id, current || stoppingID);
+    stoppingID = id;
+    current = '';
+  }
   begin() { return current = String(++serial); }
-  clear(id) { assert.equal(id, current); current = receipt = ''; }
+  clear(id) { assert.equal(id, current || stoppingID); stoppingID = current = receipt = ''; }
   confirmed(id) { return receipt === id; }
 }
 class SessionChannel {
@@ -17,7 +24,7 @@ class SessionChannel {
   close() {}
 }
 const kit = {
-  Intent, SessionChannel, hilog: { info() {} },
+  Intent, SessionChannel, Scenarios: class {}, hilog: { info() {} },
   command: generation => ({ generation, request: String(++serial) }),
   vpnWant: (_, cmd) => cmd,
   appManager: { getRunningProcessInformation: async () => processes.map(processName => ({ processName })) },
@@ -110,12 +117,29 @@ async function open() {
   kit.appManager.getRunningProcessInformation = () => new Promise(resolve => { resolveLookup = resolve; });
   await tick();
   const stopping = tick();
+  const staleLookup = resolveLookup;
   await Promise.all([host.stop(), host.stop()]);
-  resolveLookup([{ processName: 'app' }]);
+  staleLookup([{ processName: 'app' }]);
   await stopping;
+  assert.equal(view.title, '正在断开');
+  await tick(2000);
+  assert.equal(view.title, '断开结果待确认');
+  assert.equal(view.canStart, false);
+  answer(query);
+  assert.equal(view.title, '断开结果待确认');
+  host.close();
+  resolveLookup([{ processName: 'app' }]);
+  processes.push('app:vpn');
   kit.appManager.getRunningProcessInformation = enumerate;
   assert.equal(starts, 2);
   assert.equal(stops, 1);
+  host = await open();
+  assert.equal(view.title, '断开结果待确认');
+  assert.equal(view.canStart, false);
+  assert.equal(view.canStop, true);
+  processes.pop();
+  await tick(1500);
+  assert.equal(stoppingID, '');
   assert.equal(timers.size, 0);
   answer(query);
   assert.equal(view.title, '未连接');
@@ -125,4 +149,45 @@ async function open() {
   assert.equal(starts, 3);
   host.close();
   console.log('Harmony session lifecycle passed');
+
+  const scene = fs.readFileSync('harmony/app/entry/src/main/ets/vpn/ScenarioSession.ets', 'utf8');
+  let attempts = 0, commits = 0, fail = true;
+  kit.util = { generateRandomUUID: () => String(++serial) };
+  kit.default = { selectScenario() {
+    if (fail) throw Error('candidate');
+    commits++;
+  } };
+  kit.saveSelection = async () => {
+    if (++attempts !== 3) throw Error('disk');
+  };
+  const compiled = ts.transpileModule(scene, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  new Function('exports', 'require', 'setTimeout', 'clearTimeout', compiled)(
+    api, () => kit, (fn, delay) => { timers.set(++serial, { fn, delay }); return serial; }, id => timers.delete(id));
+  const session = new api.ScenarioSession();
+  session.view = { selected: 1, labels: ['A', 'B'] };
+  const pick = (selection, ticket = session.ticket) =>
+    session.select({ ticket, selection }, 1, '', () => true, () => {});
+  pick(2);
+  assert.equal(session.view.selected, 1);
+  assert.match(session.status(), /切换失败/);
+  assert.equal(attempts, 0);
+  fail = false;
+  const ticket = session.ticket;
+  pick(2);
+  await Promise.resolve();
+  assert.equal(session.view.selected, 2);
+  assert.match(session.status(), /保存失败/);
+  pick(1, ticket);
+  assert.equal(commits, 1);
+  await tick(5000);
+  await tick(5000);
+  assert.equal(session.status(), '');
+  assert.equal(commits, 1);
+  pick(1);
+  await Promise.resolve();
+  session.close();
+  assert.equal(timers.size, 0);
+  console.log('Harmony scenario persistence passed');
 })().catch(err => { console.error(err); process.exitCode = 1; });

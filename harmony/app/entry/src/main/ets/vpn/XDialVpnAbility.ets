@@ -1,8 +1,9 @@
-import { Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
+import { ScenarioSession } from './ScenarioSession';
+import { Scenarios, Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
 import { SessionChannel } from '../SessionChannel';
 import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
-import { loadProfile } from '../Profile';
+import { loadSessionProfile } from '../Profile';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import bridge from 'libxdialbridge.so';
 import { Network, NetworkEvents, refresh } from '../Network';
@@ -20,11 +21,13 @@ interface Lease {
 
 interface Recovery {
   state: Lease;
+  scenarios: Scenarios;
   delay: number;
 }
 
 class Preparation {
   profile: string = '';
+  selection: number = 0;
   dns: string[] = [];
   netId: number = 0;
   mtu: number = 1500;
@@ -59,6 +62,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private bus?: SessionChannel;
   private lease: Lease = { phase: 'connecting', epoch: 0 };
   private network: string = '';
+  private scenes: ScenarioSession = new ScenarioSession();
   private confirmed: boolean = false;
 
   onCreate(want: Want): void {
@@ -91,9 +95,16 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     try {
       const cmd = JSON.parse(raw) as Request;
       if (cmd.generation !== this.session || !cmd.request) return;
+      if (cmd.selection !== undefined && this.lease.phase === 'connected' && cmd.epoch === this.lease.epoch) {
+        this.reconcile('selection');
+        if (this.closed || this.lease.phase !== 'connected' || cmd.epoch !== this.lease.epoch) return;
+        this.scenes.select(cmd, this.handle, this.context.filesDir,
+          () => !this.closed && this.intent?.current() === this.session, () => this.changed());
+      }
       const traffic: Traffic = this.handle ? JSON.parse(bridge.traffic(this.handle)) as Traffic :
         { upload_bytes: 0, download_bytes: 0 };
       const reply: Snapshot = { generation: this.session, request: cmd.request,
+        scenarios: this.scenes.view, ticket: this.scenes.ticket, notice: this.scenes.status(),
         phase: this.lease.phase, epoch: this.lease.epoch, network: this.network,
         upload: traffic.upload_bytes, download: traffic.download_bytes };
       this.bus?.send(REPLY, JSON.stringify(reply));
@@ -134,6 +145,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       const result = JSON.parse(bridge.recover(this.handle)) as Recovery;
       const state = result.state.phase + ' #' + result.state.epoch + ' ' + net.type;
       this.lease = result.state;
+      this.scenes.view = result.scenarios;
       this.network = net.type;
       if (!this.confirmed && result.state.phase === 'connected') {
         this.intent?.confirm(this.session);
@@ -166,7 +178,10 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.intent?.current() !== this.session) throw new Error('session cancelled');
     const request = new Preparation();
     request.base = this.context.filesDir;
-    request.profile = await loadProfile(request.base);
+    const stored = await loadSessionProfile(request.base);
+    request.profile = stored.profile;
+    request.selection = stored.selection;
+    this.scenes.version = stored.version;
     if (this.closed || this.intent?.current() !== this.session) throw new Error('session cancelled');
     this.handle = bridge.create();
     const net = refresh(this.handle);
@@ -196,6 +211,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.closed) return;
     this.closed = true;
     this.changed();
+    this.scenes.close();
     this.bus?.close();
     try {
       this.intent?.retire(this.session);

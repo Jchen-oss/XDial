@@ -6,3 +6,4 @@ export const start: (handle: number, fd: number) => void;
 export const traffic: (handle: number) => string;
 export const recover: (handle: number) => string;
 export const validateProfile: (profile: string) => void;
+export const selectScenario: (handle: number, selection: number) => void;

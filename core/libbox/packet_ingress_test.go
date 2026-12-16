@@ -306,3 +306,37 @@ func TestPacketIngressNativeAttachRacesRetirement(t *testing.T) {
 		}
 	}
 }
+
+// A network loss can strand a client after SYN-ACK. The lazy TUN connection
+// holds its handshake mutex while sniffing waits for the missing ACK.
+func TestPacketIngressStopDuringTCPHandshake(t *testing.T) {
+	l := New(nil)
+	l.SetNetworkInterfaces(switchNetworkInterfaces)
+	l.SetDefaultInterface("test0", 1)
+	dev := newFakeGVisorTun(1500)
+	l.SetTunOpener(func(*tun.Options, option.TunPlatformOptions) (tun.Tun, error) { return dev, nil })
+	if err := l.SetStablePacketIngress(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.StartStandalone(`{"log":{"disabled":true},"inbounds":[{"type":"tun","tag":"tun-in","stack":"gvisor","address":["198.18.0.1/15"],"mtu":1500}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"action":"sniff"}],"final":"direct"}}`); err != nil {
+		t.Fatal(err)
+	}
+	dev.injectInbound(buildTCPSyn(tcpip.AddrFrom4([4]byte{198, 18, 0, 10}), tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), 43210, 443))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pkt := dev.ep.ReadContext(ctx)
+	if pkt == nil {
+		t.Fatal("no SYN-ACK")
+	}
+	pkt.DecRef()
+	done := make(chan error, 1)
+	go func() { done <- l.Stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown waiting for TCP handshake")
+	}
+}

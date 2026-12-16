@@ -15,6 +15,10 @@ import (
 // stable ingress and source keep serving. All temporary sockets belong to the
 // source's captured protected Underlay; Stop cancels the entire borrower.
 func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, interfacesJSON, defaultName string, defaultIndex int, resolver AndroidServerResolver) error {
+	return l.preparePacketSwitch(profileJSON, systemDNSJSON, basePath, interfacesJSON, defaultName, defaultIndex, resolver, 0)
+}
+
+func (l *Libbox) preparePacketSwitch(profileJSON, systemDNSJSON, basePath, interfacesJSON, defaultName string, defaultIndex int, resolver AndroidServerResolver, mtu uint32) error {
 	l.mu.Lock()
 	if !l.running || l.cleaning || l.packetIngress == nil || l.androidSwitchCancel != nil || l.switchCommitInProgress || l.switchPreparing || l.preparedSwitch != nil || l.retiredSwitch != nil || l.switchRetireInProgress {
 		l.mu.Unlock()
@@ -45,7 +49,15 @@ func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, inte
 	if len(options.Inbounds) != 1 || options.Inbounds[0].Type != "tun" {
 		return fmt.Errorf("candidate must preserve packet ingress")
 	}
-	target, err := jsonext.Marshal(options.Inbounds[0])
+	// Hosts with a system-owned MTU apply the same override as at startup.
+	if mtu != 0 {
+		tun, ok := options.Inbounds[0].Options.(*option.TunInboundOptions)
+		if !ok {
+			return fmt.Errorf("missing packet ingress options")
+		}
+		tun.MTU = mtu
+	}
+	target, err := jsonext.Marshal(&options.Inbounds[0])
 	if err != nil {
 		return err
 	}

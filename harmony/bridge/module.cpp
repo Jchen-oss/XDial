@@ -24,7 +24,7 @@ napi_value Create(napi_env env, napi_callback_info) {
     return Number(env, XDialCreate());
 }
 
-enum Operation { Release, Network, Prepare, Start, Traffic, Recover };
+enum Operation { Release, Network, Prepare, Start, Traffic, Recover, SelectScenario };
 
 napi_value Invoke(napi_env env, napi_callback_info info) {
     napi_value args[3];
@@ -54,12 +54,12 @@ napi_value Invoke(napi_env env, napi_callback_info info) {
         std::free(raw);
         return rc == napi_ok ? out : Fail(env, "cannot return VPN status");
     }
-    if (op == Start) {
-        double fd;
-        if (napi_get_value_double(env, args[1], &fd) != napi_ok ||
-            !(fd > 0 && fd <= INT32_MAX && fd == std::floor(fd)))
-            return Fail(env, "invalid TUN fd");
-        error = XDialStart(id, fd);
+    if (op == Start || op == SelectScenario) {
+        double value;
+        if (napi_get_value_double(env, args[1], &value) != napi_ok ||
+            !(value > 0 && value <= INT32_MAX && value == std::floor(value)))
+            return Fail(env, op == Start ? "invalid TUN fd" : "invalid scenario");
+        error = op == Start ? XDialStart(id, value) : XDialSelectScenario(id, value);
     } else if (op == Network || op == Prepare) {
         size_t size;
         if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &size) != napi_ok || size > (op == Prepare ? MaxPreparation : 65536))
@@ -99,7 +99,7 @@ napi_value Validate(napi_env env, napi_callback_info info) {
 }
 
 napi_value Init(napi_env env, napi_value exports) {
-    static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic, recover = Recover;
+    static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic, recover = Recover, select = SelectScenario;
     napi_property_descriptor methods[] = {
 #ifdef XDIAL_DEVICE_TEST
         {"verify", nullptr, Validate<XDialVerify>, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -109,6 +109,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"release", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &release},
         {"prepare", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &prepare},
         {"start", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &start},
+        {"selectScenario", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &select},
         {"recover", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &recover},
         {"traffic", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &traffic},
         {"network", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &network},
