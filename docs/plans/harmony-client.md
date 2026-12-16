@@ -1,6 +1,70 @@
-# HarmonyOS 原生客户端技术审查
+# HarmonyOS 原生接入架构与技术路线
 
-[原生支持 RFC](harmony-rfc.md) 记录接入方案与兼容性约定，讨论见 [xindong/XDial#154](https://github.com/xindong/XDial/issues/154)。
+[原始 RFC](harmony-rfc.md) 和 [xindong/XDial#154](https://github.com/xindong/XDial/issues/154)
+记录了阶段 08 的提案。本文以 [阶段 11 的实现](https://github.com/Jchen-oss/XDial/tree/d735cf8d718d4eae4a89028393bc9023cf3f55de)
+为准，说明哪些能力由鸿蒙负责、哪些需要共享核心支持，以及进入内测前还需要哪些证据。
+
+建议保留 ArkUI 主应用和独立 VPN 扩展。扩展持有系统隧道，Go 核心管理连接与场景，
+sing-box 处理数据包。这样主应用进入后台时，扩展仍能在存活期间处理切网，页面重开也能查询同一会话。
+
+## 从点击连接到其他应用访问网络
+
+```mermaid
+flowchart TB
+    UI["ArkUI 主应用"] <-->|"命令与会话快照"| VPN["VPN 扩展"]
+    VPN -->|"网络事实与用户意图"| Bridge["Node-API / C ABI"]
+    Bridge --> Host["鸿蒙 Go 适配层"]
+    Host --> Core["共享 Go 核心 · 配置、恢复、引擎托管"]
+    Core -->|"按 Scenario 编译并启动"| Engine["sing-box"]
+    Apps["其他应用"] --> TUN["系统 TUN"]
+    VPN -.->|"创建与销毁"| TUN
+    TUN <-->|"数据包"| Engine
+    Engine -->|"按规则选择 Line"| Exit["Direct / Shadowsocks"]
+```
+
+1. **授权与会话。** [主应用](../../harmony/app/entry/src/main/ets)导入 Profile，使用 HUKS 保护本地配置。
+   用户发起连接并完成系统授权后，[VPN 扩展](../../harmony/app/entry/src/main/ets/vpn/XDialVpnAbility.ets)
+   读取配置、保护扩展进程并创建系统 VPN。主应用通过限定在本包的[公共事件](../../harmony/app/entry/src/main/ets/SessionChannel.ets)
+   查询快照。查询不会拉起已停止的扩展，收不到回复时需要核对会话。
+2. **隧道与出口。** 系统 VPN 持有原始 TUN 描述符。[Go 适配层](../../harmony/native/vpn_android.go)
+   为每次引擎启动复制描述符，将系统 MTU 传给引擎，并把出站套接字绑定到本次连接使用的底层网络。
+   绑定失败时返回错误。Scenario 决定用户流量可用的线路和规则，sing-box 先确定 Line，再经该线路解析和连接。
+3. **切网与断开。** [恢复入口](../../harmony/native/recovery_android.go)将网络变化交给
+   `core/recovery.ConnectionController`。底层网络变更时保留系统 TUN，停止旧引擎，按新网络事实重新启动。
+   用户主动断开后，待执行的恢复失效。扩展被系统回收后能否重新拉起，需要单独验证。
+4. **手动切场景。** [切换入口](../../harmony/native/scenario_android.go)在旧连接继续转发时准备候选。
+   TUN 参数不兼容或准备失败时保留旧连接。提交后新流量按新场景转发，保存失败由
+   [扩展](../../harmony/app/entry/src/main/ets/vpn/ScenarioSession.ets)独立重试，避免重复切换或阻塞切网。
+
+## 与 RFC 相比，哪些变化需要跨端评审
+
+阶段 08 的“共享核心运行代码未修改”只适用于当时的快照。
+[阶段 10](https://github.com/Jchen-oss/XDial/pull/23)复现了两个共享问题。两项修复都在普通构建中生效。
+
+| 变化 | 影响范围与评审重点 |
+|---|---|
+| [启动](../../core/libbox/packet_ingress.go)和[候选准备](../../core/libbox/android_switch.go)均按指针序列化 TUN 配置，避免漏掉 MTU 等选项 | Android 保留原调用签名，参数不兼容的候选现在会被拒绝。应验证正常切换仍成功、拒绝后旧连接仍可用。仅[鸿蒙入口](../../core/libbox/harmony_switch.go)显式覆盖系统 MTU。 |
+| [关闭入口](../../core/libbox/packet_ingress.go)先取消等待，再关闭连接，解除 TCP 握手未完成时的锁等待 | Android 与鸿蒙共用该路径。需覆盖弱网断开和反复切网。Linux、Windows 原生流入口使用空取消函数，Apple 各端未启用该稳定 TUN 入口。 |
+
+鸿蒙复用 Go 的 `android/arm64` 目标，使用 OHOS Clang 和独立的 `harmony` 构建标签。
+[构建脚本](../../harmony/scripts/build-core.sh)通过 `--harmony` 在临时工作区对
+[gVisor](../../patches/harmony/gvisor.patch) 和 [sing-tun](../../patches/harmony/sing-tun.patch)
+的副本打补丁，适配系统 TUN 的访问限制。现有平台无需安装鸿蒙 SDK，Go Runtime、根目录的
+`go.mod` 和 `go.sum` 均未修改。升级依赖时应重新验证补丁，移除已由依赖覆盖的差异。
+
+## 交付顺序与验收缺口
+
+| 阶段 | 已有证据 | 尚需验证或交付 |
+|---|---|---|
+| 01–04 工具链与桥接 | 模拟器加载、真机调用；阶段 03 鸿蒙构建前后 Android arm64 测试程序逐字节一致 | 该对照只验证工具链隔离。阶段 10 后 Android 宿主用例和交叉编译通过，仍需 Android 真机回归及其他受影响入口对照。 |
+| 05–08 系统 VPN | ALN-AL00 真机验证其他应用的 TCP、UDP、DNS 出口、断网恢复和会话同步 | 短时锁屏通过仍无法证明长期保活。需区分扩展存活时切网与扩展退出后恢复。 |
+| 09–11 配置与首页 | 已验证加密导入、手动场景事务、保存故障下切网和首页速率刷新 | 新首页真机仅核对单场景。需补测多场景卡片、断开重连和主应用重开后的选择。 |
+| 12–15 内测准备 | 已定义[交付计划](harmony-roadmap.md) | 先完成设置和基础诊断，再按内测范围推进企业接入与自动场景，最后验证签名、覆盖升级和最低系统版本。 |
+
+评审时建议分别判断共享修复、工具链隔离和客户端能力。各阶段的复现方法、失败记录和设备范围见
+[验收记录](../verification/harmony-checkpoint.md)和[构建与复测说明](../../harmony/README.md)。
+
+## 设计依据与历史基线
 
 2026-12-15。产品基线为 `xindong/XDial:main@0234bd8`，审查对象为
 [Jchen-oss/XDial:harmony@36d72ce](https://github.com/Jchen-oss/XDial/tree/36d72ceb8fe20742e3ed8b8479fcb8bf0d5c5404)。
@@ -23,7 +87,7 @@
 
 01 定义平台边界。02 先记录现有客户端的构建、配置和网络行为，补齐缺失测试，不改运行逻辑。
 
-**既有客户端不改调用、不改构建参数，仍得到与同一主线基线一致的行为。** 分支隔离不能代替验证。
+**既有客户端保持调用和构建参数不变。共享修复引起的行为差异需逐项说明和回归。** 分支隔离不能代替验证。
 先复用现有接口，再尝试平台适配。只有最小用例证明二者都不足，才扩展共享能力；未显式启用时走原路径。
 
 | 风险 | 鸿蒙如何接入 | 如何证明其他端未受影响 |
@@ -39,15 +103,15 @@
 
 ### 职责和目录
 
-遵守[项目架构](../../ARCHITECTURE.md)。以下为目标目录，不提前提交空工程。
+遵守[项目架构](../../ARCHITECTURE.md)。以下按当前目录划分职责。
 
 | 位置 | 职责 | 不承担 |
 |---|---|---|
 | `harmony/app` 主应用 | ArkUI 页面与组件、用户意图、权限、HUKS 加密存储、状态展示 | 根据 PID 或文件存在推断已连接 |
 | `harmony/app` VPN 扩展 | 持有活动会话，管理系统 TUN、出站绑定、网络事件和系统连接事务 | 自建 DNS 或分流策略 |
 | `harmony/bridge`、`harmony/native` | Node-API 与 C ABI、参数和错误转换、句柄释放 | 复制场景或重试策略 |
-| `core/mobile`、`core/config`、`core/libbox` | 共享连接恢复、场景选择、配置编译与引擎托管 | 直接操作系统授权或界面 |
-| `harmony/scripts`、`harmony/patches`、`harmony/tests` | 工具链适配、可复现构建和独立验收入口 | 在发布包中保留故障注入 |
+| `core/recovery`、`core/config`、`core/libbox` | 共享连接恢复、场景选择、配置编译与引擎托管 | 直接操作系统授权或界面 |
+| `harmony/scripts`、`patches/harmony`、`harmony/tests` | 工具链适配、可复现构建和独立验收入口 | 在发布包中保留故障注入 |
 
 Scenario 是用户流量的唯一绑定点。sing-box 独占 DNS、路由和转发裁决；已知目标先确定 Line，
 再经该 Line 解析和连接。平台只上报系统提供的 Underlay 事实，不按产品或接口名猜测优先级。
@@ -93,7 +157,7 @@ Scenario 是用户流量的唯一绑定点。sing-box 独占 DNS、路由和转�
 账号、资源、诊断分别维护。手机参照 iOS，宽屏参照 macOS，先模拟器再真机。
 
 旧版 CI 按整个 `harmony/spike/app/` 判断纯界面改动，会把原生桥、扩展、权限和构建配置一并归类。
-新 CI 只对白名单内的纯展示改动缩小范围；共享核心、补丁和无法分类的改动执行完整相关回归。
+当前 [CI](../../.github/workflows/ci.yml) 仅对目标为 `cindy/HarmonyOS` 且只涉及 `harmony/**` 和指定鸿蒙文档的 PR 缩小检查范围。鸿蒙 SDK 和设备验收另行执行，共享核心、补丁和范围不明的改动保留完整 CI。
 企业配置、签名材料和未脱敏诊断不入库。
 
 ## 五、企业能力、自动场景与内测交付（13–15）
