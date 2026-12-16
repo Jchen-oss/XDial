@@ -68,14 +68,14 @@ const dualProfile = `{
  "scenarios":[{"id":"split","default_line_id":"direct","bindings":[{"rule_set_id":"host","line_id":"ss"},{"rule_set_id":"ip","line_id":"ss"}]},
  {"id":"plain","default_line_id":"direct"}],"active_scenario_id":"split"}`
 
-func TestAcceptanceProfile(t *testing.T) {
+func TestProfile(t *testing.T) {
 	for _, raw := range []string{dualProfile, `{"lines":[{"id":"direct","type":"direct","enabled":true}],"scenarios":[{"id":"d","default_line_id":"direct"}],"active_scenario_id":"d"}`} {
-		if err := validateAcceptanceProfile(raw); err != nil {
+		if err := validateProfile(raw); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, bad := range [][2]string{{"fixture", ""}, {"18085", "65536"}, {"shadowsocks", "vmess"}, {"manual", "url"}, {`"line_id":"ss"`, `"line_id":"missing"`}, {`"active_scenario_id":"split"`, `"active_scenario_id":"missing"`}} {
-		err := validateAcceptanceProfile(strings.Replace(dualProfile, bad[0], bad[1], 1))
+		err := validateProfile(strings.Replace(dualProfile, bad[0], bad[1], 1))
 		if err == nil || strings.Contains(err.Error(), "fixture") {
 			t.Fatalf("bad validation for %q", bad[0])
 		}

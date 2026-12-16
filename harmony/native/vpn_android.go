@@ -86,12 +86,17 @@ func tunnelMTU(data string, mtu int) (string, error) {
 	return string(out), err
 }
 
-// Limit the acceptance build to offline manual rules. Only the shared
+//export XDialValidateProfile
+func XDialValidateProfile(raw *C.char) *C.char {
+	return result(validateProfile(C.GoString(raw)))
+}
+
+// Limit local imports to offline manual rules. Only the shared
 // compiler decides which lines are active and how DNS and traffic are routed.
-func validateAcceptanceProfile(raw string) error {
+func validateProfile(raw string) error {
 	profile, err := config.ParseProfile([]byte(raw))
 	if err != nil || config.ValidateDocumentProfile(profile) != nil {
-		return errors.New("invalid acceptance profile")
+		return errors.New("invalid profile")
 	}
 	for _, line := range profile.Lines {
 		switch line.Type {
@@ -101,12 +106,12 @@ func validateAcceptanceProfile(raw string) error {
 				return errors.New("incomplete Shadowsocks line")
 			}
 		default:
-			return errors.New("unsupported acceptance line")
+			return errors.New("unsupported line")
 		}
 	}
 	for _, rule := range profile.RuleSets {
 		if rule.Type != config.RuleSetTypeManual {
-			return errors.New("expected manual acceptance rules")
+			return errors.New("expected manual rules")
 		}
 	}
 	if _, err = config.BuildConnectionPlan(profile); err != nil {
@@ -123,7 +128,7 @@ func prepare(core *libbox.Libbox, p preparation) (session, error) {
 	if !p.valid() {
 		return session{}, errors.New("invalid VPN parameters")
 	}
-	if err := validateAcceptanceProfile(p.Profile); err != nil {
+	if err := validateProfile(p.Profile); err != nil {
 		return session{}, err
 	}
 	// The OHOS app process has no inherited SSL_CERT_DIR. Use the system roots

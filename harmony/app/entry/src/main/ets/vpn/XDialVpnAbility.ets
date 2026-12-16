@@ -2,7 +2,7 @@ import { Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
 import { SessionChannel } from '../SessionChannel';
 import { VpnExtensionAbility, vpnExtension, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { loadProfile } from '../Profile';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import bridge from 'libxdialbridge.so';
 import { Network, NetworkEvents, refresh } from '../Network';
@@ -166,7 +166,8 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.intent?.current() !== this.session) throw new Error('session cancelled');
     const request = new Preparation();
     request.base = this.context.filesDir;
-    request.profile = fileIo.readTextSync(request.base + '/vpn-profile.json');
+    request.profile = await loadProfile(request.base);
+    if (this.closed || this.intent?.current() !== this.session) throw new Error('session cancelled');
     this.handle = bridge.create();
     const net = refresh(this.handle);
     request.dns = net.dns;

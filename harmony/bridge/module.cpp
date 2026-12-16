@@ -5,6 +5,10 @@
 #include "libxdialcore.h"
 
 namespace {
+constexpr size_t MaxProfile = 64 * 1024;
+// Escaping a profile inside the preparation JSON can expand a byte to six characters.
+constexpr size_t MaxPreparation = 6 * MaxProfile + 65536;
+
 napi_value Fail(napi_env env, const char *message) {
     napi_throw_error(env, nullptr, message);
     return nullptr;
@@ -58,7 +62,7 @@ napi_value Invoke(napi_env env, napi_callback_info info) {
         error = XDialStart(id, fd);
     } else if (op == Network || op == Prepare) {
         size_t size;
-        if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &size) != napi_ok || size > 65536)
+        if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &size) != napi_ok || size > (op == Prepare ? MaxPreparation : 65536))
             return Fail(env, "invalid network snapshot");
         std::string raw(size, '\0');
         if (napi_get_value_string_utf8(env, args[1], raw.data(), size + 1, &size) != napi_ok ||
@@ -75,18 +79,17 @@ napi_value Invoke(napi_env env, napi_callback_info info) {
     return Number(env, index);
 }
 
-#ifdef XDIAL_DEVICE_TEST
-// Called only from an ArkTS task pool worker in the separate acceptance build.
-napi_value Verify(napi_env env, napi_callback_info info) {
+template <char *(*validate)(char *)>
+napi_value Validate(napi_env env, napi_callback_info info) {
     napi_value arg;
     size_t argc = 1, size;
     if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || !argc ||
-        napi_get_value_string_utf8(env, arg, nullptr, 0, &size) != napi_ok || size > 65536)
-        return Fail(env, "invalid device snapshot");
+        napi_get_value_string_utf8(env, arg, nullptr, 0, &size) != napi_ok || size > MaxProfile)
+        return Fail(env, "invalid input");
     std::string raw(size, '\0');
-    if (napi_get_value_string_utf8(env, arg, raw.data(), size + 1, &size) != napi_ok)
-        return Fail(env, "invalid encoding");
-    char *error = XDialVerify(raw.data());
+    if (napi_get_value_string_utf8(env, arg, raw.data(), size + 1, &size) != napi_ok ||
+        raw.find('\0') != std::string::npos) return Fail(env, "invalid encoding");
+    char *error = validate(raw.data());
     if (error) {
         Fail(env, error);
         std::free(error);
@@ -94,14 +97,14 @@ napi_value Verify(napi_env env, napi_callback_info info) {
     }
     return Number(env, 0);
 }
-#endif
 
 napi_value Init(napi_env env, napi_value exports) {
     static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic, recover = Recover;
     napi_property_descriptor methods[] = {
 #ifdef XDIAL_DEVICE_TEST
-        {"verify", nullptr, Verify, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"verify", nullptr, Validate<XDialVerify>, nullptr, nullptr, nullptr, napi_default, nullptr},
 #endif
+        {"validateProfile", nullptr, Validate<XDialValidateProfile>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"release", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &release},
         {"prepare", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &prepare},

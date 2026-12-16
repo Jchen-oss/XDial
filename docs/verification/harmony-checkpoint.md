@@ -326,3 +326,16 @@ ALN-AL00、OpenHarmony 7.0.0.111、API 26，USB 调试，Wi-Fi，沿用设备上
 这是间歇页面加载验证，未测量连续字节流或排除两次访问之间的短暂中断。
 回前台仍显示已连接。12:43:18.934 手动断开，扩展记录 stop，12:43:22 页面显示未连接，
 扩展和 vpn-tun 均已消失。
+
+## 09 · 本地 Profile 和 HUKS
+
+基线 `Jchen-oss/XDial:cindy/HarmonyOS@17ab49a`。仅改鸿蒙适配层，复用共享核心的文档校验和连接计划。
+[复测步骤](../../harmony/README.md#本地-profile-与-huks09)使用普通 Debug 和独立 profile 验收包。
+
+- 宿主执行 `bash harmony/scripts/check-host.sh`，覆盖配置引用、线路与规则限制、Node-API 异常和会话生命周期。
+- Go 1.27.1、OpenHarmony SDK 26.0.1 构建普通包和 profile 包。ALN-AL00 7.0.0.111 真机
+  首次查询不存在的密钥时，`isKeyItemExist` 返回 12000011。改用 `hasKeyItem` 后，
+  14:43:21.809 验收包记录 `PROFILE_OK`。合成 Shadowsocks 配置填充至 65536 字节后完整往返，
+  65537 字节、密码为空及 JSON 不完整均拒绝且旧配置可读。短配置可覆盖，密文中未发现测试密码。
+  分别翻转 nonce、密文和 GCM 标签中的一位，三次解密均失败。
+- 该测试在应用缓存目录直接调用导入和读取函数。未覆盖系统选择器交互、重启后跨进程读取及真实 VPN 重连。
