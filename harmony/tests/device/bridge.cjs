@@ -35,3 +35,6 @@ for (const input of [profile + '\0', 'secret', profile + ' '.repeat(65536),
   profile.replace('"active_scenario_id":"d"', '"active_scenario_id":"missing"')]) {
   assert.throws(() => native.validateProfile(input), error => !error.message.includes('secret'));
 }
+for (const value of [-1, 0, 1.5, NaN, 2147483648, '1', 1]) {
+  assert.throws(() => native.selectScenario(id, value), /scenario/);
+}

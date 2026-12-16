@@ -13,6 +13,7 @@ bash scripts/prepare-patched-go-mod.sh --harmony "$out"
 export GOWORK="$out/go.work"
 tags=harmony,with_gvisor,with_utls,mobile_no_tailscale,http2legacy,netgo,osusergo
 go test -count=1 -tags "$tags" ./harmony/tests/device
+go test -count=1 -tags "$tags" -run '^Test(HarmonySwitch|AndroidSwitch|PacketIngress|PacketSwitch)' ./core/libbox
 CGO_CFLAGS=-DSOCK_CLOEXEC=0 go test -count=1 -tags "$tags" harmony/native/*_android.go harmony/native/vpn_test.go
 mkdir "$out/napi"
 echo '#include <node_api.h>' > "$out/napi/native_api.h"

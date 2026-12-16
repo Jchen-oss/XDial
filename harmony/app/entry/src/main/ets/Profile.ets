@@ -107,12 +107,60 @@ export async function importProfile(dir: string, uri: string): Promise<void> {
 }
 
 export async function loadProfile(dir: string): Promise<string> {
+  return (await loadSessionProfile(dir)).profile;
+}
+
+// The authenticated Profile nonce changes on every import, even when an
+// identical document is imported twice. Never rewrite the user's Profile.
+const CHOICE = '/scenario.v1.gcm';
+const RECORD_SIZE = NONCE + 4;
+
+export class SessionProfile {
+  profile: string = '';
+  version: Uint8Array = new Uint8Array(0);
+  selection: number = 0;
+}
+
+export async function loadSessionProfile(dir: string): Promise<SessionProfile> {
+  const session = new SessionProfile();
   const data = await read(dir + FILE, MAX + NONCE + TAG);
   if (data.length <= NONCE + TAG) throw new Error('Invalid profile');
-  const bytes = await crypt(data.slice(NONCE, -TAG), data.slice(0, NONCE), data.slice(-TAG));
+  session.version = data.slice(0, NONCE);
+  const bytes = await crypt(data.slice(NONCE, -TAG), session.version, data.slice(-TAG));
   try {
-    return validate(bytes);
+    session.profile = validate(bytes);
   } finally {
     bytes.fill(0);
+  }
+  if (fileIo.accessSync(dir + CHOICE)) {
+    const record = await read(dir + CHOICE, NONCE + RECORD_SIZE + TAG);
+    if (record.length !== NONCE + RECORD_SIZE + TAG) throw new Error('Invalid selection');
+    const choice = await crypt(record.slice(NONCE, -TAG), record.slice(0, NONCE), record.slice(-TAG));
+    if (session.version.every((value, index) => value === choice[index])) {
+      session.selection = new DataView(choice.buffer).getUint32(NONCE);
+    }
+  }
+  return session;
+}
+
+export async function saveSelection(dir: string, version: Uint8Array, selection: number,
+  current: () => boolean): Promise<void> {
+  const data = new Uint8Array(RECORD_SIZE);
+  data.set(version);
+  new DataView(data.buffer).setUint32(NONCE, selection);
+  const nonce = await cryptoFramework.createRandom().generateRandom(NONCE);
+  const sealed = await crypt(data, nonce.data);
+  const tmp = dir + CHOICE + '.' + util.generateRandomUUID();
+  try {
+    const file = await fileIo.open(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+    try {
+      if (await fileIo.write(file.fd, sealed.buffer) !== sealed.length) throw new Error('Short selection write');
+      await fileIo.fsync(file.fd);
+    } finally {
+      await fileIo.close(file);
+    }
+    if (current()) fileIo.renameSync(tmp, dir + CHOICE);
+  } finally {
+    if (fileIo.accessSync(tmp)) fileIo.unlinkSync(tmp);
   }
 }

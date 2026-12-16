@@ -8,9 +8,19 @@ export const REPLY = 'xdial.VPN_REPLY';
 export interface Request {
   generation: string;
   request: string;
+  ticket?: string;
+  selection?: number;
+  epoch?: number;
+}
+
+export class Scenarios {
+  labels: string[] = [];
+  selected: number = 0;
 }
 
 export interface Snapshot extends Request {
+  scenarios: Scenarios;
+  notice: string;
   phase: string;
   epoch: number;
   network: string;
@@ -33,8 +43,11 @@ export class Intent {
   private dir: string;
   constructor(dir: string) { this.dir = dir; }
 
-  current(): string {
-    const path = this.dir + '/vpn-intent';
+  current(): string { return this.read('/vpn-intent'); }
+  stopping(): string { return this.read('/vpn-stopping'); }
+
+  private read(name: string): string {
+    const path = this.dir + name;
     if (!fileIo.accessSync(path)) return '';
     const value = fileIo.readTextSync(path);
     return /^[0-9a-fA-F-]{36}$/.test(value) ? value : '';
@@ -57,7 +70,16 @@ export class Intent {
     return id;
   }
 
+  // An accepted stop request can outlive the UI and the system call.
+  // Move the intent atomically so it cannot trigger automatic recovery.
+  requestStop(id: string): void {
+    if (this.stopping() === id) return;
+    if (!id || this.current() !== id) throw new Error('session changed');
+    fileIo.renameSync(this.dir + '/vpn-intent', this.dir + '/vpn-stopping');
+  }
+
   clear(id: string): void {
+    if (id && this.stopping() === id) fileIo.unlinkSync(this.dir + '/vpn-stopping');
     if (id && this.current() === id) fileIo.unlinkSync(this.dir + '/vpn-intent');
     this.retire(id);
   }

@@ -78,6 +78,18 @@ struct Index {
       Button('断开 VPN').enabled(this.session.canStop).onClick(() => this.host?.stop())
       Text(this.session.title)
       Text(this.session.detail)
-    }.alignItems(HorizontalAlign.Start).padding(32).width('100%')
+      if (this.session.scenarios.selected > 0) {
+        Text('当前场景 · ' + this.session.scenarios.labels[this.session.scenarios.selected - 1])
+        List({ space: 8 }) {
+          ForEach(this.session.scenarios.labels, (label: string, index: number) => {
+            ListItem() {
+              Button(label).enabled(index + 1 !== this.session.scenarios.selected)
+                .onClick(() => this.host?.select(index + 1))
+            }
+          }, (label: string, index: number) => index.toString() + label)
+        }.layoutWeight(1).width('100%')
+      }
+      if (this.session.notice) { Text(this.session.notice) }
+    }.alignItems(HorizontalAlign.Start).padding(32).width('100%').height('100%')
   }
 }

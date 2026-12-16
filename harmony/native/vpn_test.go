@@ -245,3 +245,62 @@ func TestRecoveryRejectsStaleHandoffAndTerminalError(t *testing.T) {
 		t.Fatal(r.intent.Snapshot())
 	}
 }
+
+type scenarioEngine struct {
+	fail  string
+	calls []string
+}
+
+func (e *scenarioEngine) step(name string) error {
+	e.calls = append(e.calls, name)
+	if e.fail == name {
+		return errors.New("injected failure")
+	}
+	return nil
+}
+func (e *scenarioEngine) PrepareHarmonySwitch(raw, dns, base, interfaces, name string, index int, mtu uint32) error {
+	if scenarioSummary(raw).Selected != 2 || mtu != 1500 || name != "test" || index != 7 || dns != `["192.0.2.53"]` {
+		return errors.New("wrong candidate")
+	}
+	return e.step("prepare")
+}
+func (e *scenarioEngine) AndroidPreparedSwitchReady(string) (bool, error) {
+	return e.fail != "ready", e.step("ready")
+}
+func (e *scenarioEngine) AbortPreparedSwitch() error   { return e.step("abort") }
+func (e *scenarioEngine) CommitPreparedSwitch() error  { return e.step("commit") }
+func (e *scenarioEngine) RetireCommittedSwitch() error { return e.step("retire") }
+
+func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
+	for _, fail := range []string{"prepare", "ready", "commit", "retire", ""} {
+		t.Run("failure-"+fail, func(t *testing.T) {
+			link := testLink(1)
+			r := newRun(preparation{Profile: dualProfile, MTU: 1500}, session{}, link)
+			engine := &scenarioEngine{fail: fail}
+			if r.selectScenario(engine, testLink(2), 2) == nil || r.selectScenario(engine, link, 3) == nil || len(engine.calls) != 0 {
+				t.Fatal("invalid command reached engine")
+			}
+			err := r.selectScenario(engine, link, 2)
+			committed := fail == "" || fail == "retire"
+			if committed != (err == nil) || slices.Contains(engine.calls, "abort") != (fail == "ready" || fail == "commit") {
+				t.Fatal(engine.calls, err)
+			}
+			want := 1
+			if committed {
+				want = 2
+			}
+			before := len(engine.calls)
+			if err = r.selectScenario(engine, link, want); err != nil || len(engine.calls) != before {
+				t.Fatal("duplicate commit")
+			}
+			var restored int
+			err = r.reconcile(testLink(2), monotonicMS, func() error { return nil }, func(p preparation, _ session) error {
+				restored = scenarioSummary(p.Profile).Selected
+				return nil
+			})
+			if err != nil || restored != want {
+				t.Fatalf("recovered %d want %d: %v", restored, want, err)
+			}
+		})
+	}
+}

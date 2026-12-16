@@ -51,11 +51,12 @@ func (n underlay) ProtectSocket(fd int) error {
 }
 
 type preparation struct {
-	Profile string   `json:"profile"`
-	DNS     []string `json:"dns"`
-	NetID   underlay `json:"netId"`
-	MTU     int      `json:"mtu"`
-	Base    string   `json:"base"`
+	Selection int      `json:"selection"` // one-based, zero uses the imported default
+	Profile   string   `json:"profile"`
+	DNS       []string `json:"dns"`
+	NetID     underlay `json:"netId"`
+	MTU       int      `json:"mtu"`
+	Base      string   `json:"base"`
 }
 
 type session struct{ profile, compiled string }
@@ -180,6 +181,13 @@ func XDialPrepare(handle C.uint, raw *C.char) *C.char {
 	}
 	if !p.valid() {
 		return result(errors.New("invalid VPN parameters"))
+	}
+	if p.Selection != 0 {
+		candidate, err := scenarioProfile(p.Profile, p.Selection)
+		if err != nil {
+			return result(errors.New("invalid saved scenario"))
+		}
+		p.Profile = candidate
 	}
 	s, err := prepare(core, p)
 	if err != nil {

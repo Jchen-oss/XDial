@@ -88,6 +88,9 @@ func (r *vpnRun) drive(core *libbox.Libbox, link snapshot) error {
 				return err
 			}
 		}
+		if err := core.SetStablePacketIngress(true); err != nil {
+			return err
+		}
 		core.SetTunFD(r.fd)
 		core.SetTunOpener(systemTunnel(r.fd))
 		return core.StartAndroidSession(s.profile, s.compiled, nil)
@@ -107,9 +110,10 @@ func XDialRecover(handle C.uint, status **C.char) *C.char {
 		return result(err)
 	}
 	data, _ := json.Marshal(struct {
-		State json.RawMessage `json:"state"`
-		Delay int64           `json:"delay"`
-	}{json.RawMessage(r.intent.Snapshot()), r.intent.RetryAfter(monotonicMS())})
+		State     json.RawMessage `json:"state"`
+		Scenarios scenarioView    `json:"scenarios"`
+		Delay     int64           `json:"delay"`
+	}{json.RawMessage(r.intent.Snapshot()), scenarioSummary(r.request.Profile), r.intent.RetryAfter(monotonicMS())})
 	*status = C.CString(string(data))
 	return nil
 }
