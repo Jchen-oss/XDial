@@ -51,12 +51,13 @@ func (n underlay) ProtectSocket(fd int) error {
 }
 
 type preparation struct {
-	Selection int      `json:"selection"` // one-based, zero uses the imported default
-	Profile   string   `json:"profile"`
-	DNS       []string `json:"dns"`
-	NetID     underlay `json:"netId"`
-	MTU       int      `json:"mtu"`
-	Base      string   `json:"base"`
+	StopOnNetworkChange bool     `json:"stopOnNetworkChange"`
+	Selection           int      `json:"selection"` // one-based, zero uses the imported default
+	Profile             string   `json:"profile"`
+	DNS                 []string `json:"dns"`
+	NetID               underlay `json:"netId"`
+	MTU                 int      `json:"mtu"`
+	Base                string   `json:"base"`
 }
 
 type session struct{ profile, compiled string }
@@ -89,12 +90,12 @@ func tunnelMTU(data string, mtu int) (string, error) {
 
 //export XDialValidateProfile
 func XDialValidateProfile(raw *C.char) *C.char {
-	return result(validateProfile(C.GoString(raw)))
+	return result(validateDocument(C.GoString(raw)))
 }
 
-// Limit local imports to offline manual rules. Only the shared
+// Only the shared
 // compiler decides which lines are active and how DNS and traffic are routed.
-func validateProfile(raw string) error {
+func validateDocument(raw string) error {
 	profile, err := config.ParseProfile([]byte(raw))
 	if err != nil || config.ValidateDocumentProfile(profile) != nil {
 		return errors.New("invalid profile")
@@ -102,6 +103,10 @@ func validateProfile(raw string) error {
 	for _, line := range profile.Lines {
 		switch line.Type {
 		case config.LineTypeDirect:
+		case config.LineTypeVPN:
+			if line.VPNServer == "" {
+				return errors.New("missing VPN server")
+			}
 		case config.LineTypeShadowsocks:
 			if line.SSServer == "" || line.SSPort < 1 || line.SSPort > 65535 || line.SSMethod == "" || line.SSPass == "" {
 				return errors.New("incomplete Shadowsocks line")
@@ -111,12 +116,29 @@ func validateProfile(raw string) error {
 		}
 	}
 	for _, rule := range profile.RuleSets {
-		if rule.Type != config.RuleSetTypeManual {
-			return errors.New("expected manual rules")
+		if rule.Type == config.RuleSetTypeURL {
+			if err := libbox.ValidateProfileSourceURL(rule.URL); err != nil {
+				return err
+			}
+		} else if rule.Type != config.RuleSetTypeManual {
+			return errors.New("unsupported rule set")
 		}
 	}
 	if _, err = config.BuildConnectionPlan(profile); err != nil {
 		return errors.New("invalid connection plan")
+	}
+	return nil
+}
+
+// Account editing is available before enterprise transport is enabled.
+// Never start or switch an enterprise scenario as a standalone tunnel.
+func validateProfile(raw string) error {
+	if err := validateDocument(raw); err != nil {
+		return err
+	}
+	p, err := config.ParseProfile([]byte(raw))
+	if err != nil || p.ActiveVPNLine() != nil {
+		return errors.New("enterprise transport unavailable")
 	}
 	return nil
 }

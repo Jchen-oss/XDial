@@ -83,8 +83,25 @@ export function hasProfile(dir: string): boolean {
 }
 
 export async function importProfile(dir: string, uri: string): Promise<void> {
-  const bytes = await read(uri, MAX);
+  const source = await read(uri, MAX);
   try {
+    const raw = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(source);
+    let profile = raw;
+    try {
+      bridge.validateProfile(raw);
+    } catch {
+      profile = bridge.document(raw, 'import', util.generateRandomUUID(), 0);
+    }
+    await storeProfile(dir, profile);
+  } finally {
+    source.fill(0);
+  }
+}
+
+export async function storeProfile(dir: string, profile: string): Promise<void> {
+  const bytes = new util.TextEncoder().encodeInto(profile);
+  try {
+    if (bytes.length > MAX) throw new Error('Profile too large');
     validate(bytes);
     if (!await huks.hasKeyItem(KEY, { properties: [] })) {
       await huks.generateKeyItem(KEY, { properties: parameters(ENCRYPT | DECRYPT) });

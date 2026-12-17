@@ -1,3 +1,5 @@
+import { notify } from '../Notices';
+import { Preference, readFlag } from '../DisplaySettings';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { ScenarioSession } from './ScenarioSession';
 import { Scenarios, Intent, QUERY, REPLY, Request, Snapshot } from '../Session';
@@ -29,6 +31,7 @@ interface Recovery {
 class Preparation {
   profile: string = '';
   selection: number = 0;
+  stopOnNetworkChange: boolean = false;
   dns: string[] = [];
   netId: number = 0;
   mtu: number = 1500;
@@ -64,6 +67,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
   private lease: Lease = { phase: 'connecting', epoch: 0 };
   private network: string = '';
   private scenes: ScenarioSession = new ScenarioSession();
+  private interrupted: boolean = false;
   private connectedAt: number = -1;
 
   onCreate(want: Want): void {
@@ -99,8 +103,12 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       if (cmd.selection !== undefined && this.lease.phase === 'connected' && cmd.epoch === this.lease.epoch) {
         this.reconcile('selection');
         if (this.closed || this.lease.phase !== 'connected' || cmd.epoch !== this.lease.epoch) return;
+        const before = this.scenes.view.selected;
         this.scenes.select(cmd, this.handle, this.context.filesDir,
           () => !this.closed && this.intent?.current() === this.session, () => this.changed());
+        if (this.scenes.view.selected !== before) {
+          notify(this.context.filesDir, Preference.SceneNotice, '场景已切换');
+        }
       }
       const traffic: Traffic = this.handle ? JSON.parse(bridge.traffic(this.handle)) as Traffic :
         { upload_bytes: 0, download_bytes: 0 };
@@ -109,6 +117,14 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
         phase: this.lease.phase, epoch: this.lease.epoch, network: this.network,
         sampledAt: systemDateTime.getUptime(systemDateTime.TimeType.STARTUP), connectedAt: this.connectedAt,
         upload: traffic.upload_bytes, download: traffic.download_bytes };
+      if (this.lease.phase === 'connected' && this.handle) {
+        try {
+          reply.egress = bridge.egress(this.handle, cmd.probe === true && cmd.ticket === this.scenes.ticket &&
+            cmd.epoch === this.lease.epoch && !!cmd.ticket);
+        } catch {
+          reply.egress = 'failed';
+        }
+      }
       this.bus?.send(REPLY, JSON.stringify(reply));
     } catch {
       hilog.warn(0, 'XDialVPN', 'snapshot unavailable');
@@ -146,16 +162,25 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
       const net = this.sample();
       const result = JSON.parse(bridge.recover(this.handle)) as Recovery;
       const state = result.state.phase + ' #' + result.state.epoch + ' ' + net.type;
+      if (this.connectedAt >= 0 && this.lease.phase !== result.state.phase) {
+        if (result.state.phase === 'connected' && this.interrupted) {
+          this.interrupted = false;
+          notify(this.context.filesDir, Preference.DropNotice, 'VPN 已重新连接');
+        } else if (!this.interrupted && ['waiting_network', 'backoff'].includes(result.state.phase)) {
+          this.interrupted = true;
+          notify(this.context.filesDir, Preference.DropNotice, 'VPN 连接中断，正在等待恢复');
+        }
+      }
       this.lease = result.state;
       this.scenes.view = result.scenarios;
-      this.network = net.type;
+      this.network = net.index > 0 ? net.type : '';
       if (this.connectedAt < 0 && result.state.phase === 'connected') {
         this.intent?.confirm(this.session);
         this.connectedAt = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
       }
       if (state !== this.last) this.changed();
       if (state !== this.last || event === 'check') {
-        record(this.context.filesDir, event + ' ' + state + ' ' + bridge.traffic(this.handle));
+        record(this.context.filesDir, event, this.handle, result.state.phase, result.state.epoch, net.type);
         this.last = state;
       }
       if (result.delay >= 0) {
@@ -180,6 +205,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     if (this.intent?.current() !== this.session) throw new Error('session cancelled');
     const request = new Preparation();
     request.base = this.context.filesDir;
+    request.stopOnNetworkChange = !readFlag(request.base, Preference.Network);
     const stored = await loadSessionProfile(request.base);
     request.profile = stored.profile;
     request.selection = stored.selection;
@@ -233,7 +259,7 @@ export default class XDialVpnAbility extends VpnExtensionAbility {
     try {
       if (id) {
         try {
-          record(this.context.filesDir, 'stop ' + bridge.traffic(id));
+          record(this.context.filesDir, 'stop', id);
         } finally {
           bridge.release(id);
         }

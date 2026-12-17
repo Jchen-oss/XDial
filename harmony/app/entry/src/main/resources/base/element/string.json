@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "location_scene_reason",
+      "value": "根据保存的地点自动切换场景，位置仅在本机使用。"
+    },
+    {
+      "name": "location_scene_background_reason",
+      "value": "允许 XDial 在 VPN 连接期间于后台匹配已保存地点。"
+    }
+  ]
+}

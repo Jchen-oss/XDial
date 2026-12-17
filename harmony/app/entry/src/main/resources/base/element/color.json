@@ -3,6 +3,54 @@
     {
       "name": "start_window_background",
       "value": "#FFFFFF"
+    },
+    {
+      "name": "canvas",
+      "value": "#E9EDEF"
+    },
+    {
+      "name": "surface",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "ink",
+      "value": "#1C2327"
+    },
+    {
+      "name": "accent",
+      "value": "#3F5C69"
+    },
+    {
+      "name": "success",
+      "value": "#2F7D57"
+    },
+    {
+      "name": "ink_secondary",
+      "value": "#5B676D"
+    },
+    {
+      "name": "hairline",
+      "value": "#D3DADD"
+    },
+    {
+      "name": "dial_ink",
+      "value": "#34464F"
+    },
+    {
+      "name": "dial_face",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "surface_muted",
+      "value": "#F3F5F6"
+    },
+    {
+      "name": "warning",
+      "value": "#9A6A16"
+    },
+    {
+      "name": "danger",
+      "value": "#C0392B"
     }
   ]
 }

@@ -9,6 +9,7 @@ export interface Request {
   generation: string;
   request: string;
   ticket?: string;
+  probe?: boolean;
   selection?: number;
   epoch?: number;
 }
@@ -19,6 +20,7 @@ export class Scenarios {
 }
 
 export interface Snapshot extends Request {
+  egress?: string;
   scenarios: Scenarios;
   notice: string;
   phase: string;

@@ -1,11 +1,13 @@
-#include <stdio.h>
 #include "android/log.h"
 
 int __android_log_vprint(int priority, const char *tag, const char *format, va_list args) {
-    fprintf(stderr, "[%d] %s: ", priority, tag ? tag : "");
-    int count = vfprintf(stderr, format, args);
-    fputc(10, stderr);
-    return count;
+    // Native tags and formatted messages can contain private network data.
+    // Keep the ABI, but leave public logging to the ArkTS event allowlist.
+    (void)priority;
+    (void)tag;
+    (void)format;
+    (void)args;
+    return 0;
 }
 
 int __android_log_print(int priority, const char *tag, const char *format, ...) {

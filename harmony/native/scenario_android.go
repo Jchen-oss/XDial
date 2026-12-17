@@ -74,6 +74,8 @@ func (r *vpnRun) selectScenario(core switchEngine, link snapshot, selection int)
 		_ = core.AbortPreparedSwitch()
 		return err
 	}
+	r.probeID++
+	r.egress = ""
 	r.request.Profile = target
 	// The commit cannot be rolled back by cleanup or a later disk error.
 	_ = core.RetireCommittedSwitch()

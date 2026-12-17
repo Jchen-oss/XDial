@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/kafeifei/xdial/core/config"
 	"github.com/kafeifei/xdial/core/libbox"
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
@@ -302,5 +303,61 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 				t.Fatalf("recovered %d want %d: %v", restored, want, err)
 			}
 		})
+	}
+}
+
+func TestNetworkReconnectPreference(t *testing.T) {
+	link := testLink(1)
+	r := newRun(preparation{StopOnNetworkChange: true}, session{}, link)
+	starts, stops := 0, 0
+	apply := func(s snapshot) error {
+		return r.reconcile(s, func() int64 { return 0 }, func() error { stops++; return nil },
+			func(preparation, session) error { starts++; return nil })
+	}
+	if apply(link) != nil || apply(link) != nil || apply(testLink(2)) == nil || starts != 1 || stops != 1 {
+		t.Fatalf("unexpected network policy: %d starts %d stops", starts, stops)
+	}
+}
+
+func TestAccountDocumentDoesNotEnableEnterpriseRuntime(t *testing.T) {
+	const raw = `{"lines":[{"id":"vpn","name":"Office","type":"vpn","enabled":true,"vpn_server":"vpn.example.org"}],"scenarios":[{"id":"s","default_line_id":"vpn"}],"active_scenario_id":"s"}`
+	if validateDocument(raw) != nil || validateProfile(raw) == nil {
+		t.Fatal("unexpected enterprise availability")
+	}
+}
+
+func TestEgressProbeTargetsOnlyActiveTrafficLines(t *testing.T) {
+	profile := &config.Profile{
+		Lines: []config.Line{
+			{ID: "office", Type: config.LineTypeVPN, Enabled: true},
+			{ID: "proxy", Type: config.LineTypeShadowsocks, Enabled: true, SSServer: "ss.example.invalid", SSPort: 8388, SSMethod: "aes-256-gcm", SSPass: "fixture"},
+			{ID: "inactive", Type: config.LineTypeShadowsocks, Enabled: true, SSServer: "ss.example.invalid", SSPort: 8388, SSMethod: "aes-256-gcm", SSPass: "fixture"},
+		},
+		RuleSets: []config.RuleSet{
+			{ID: "work", Type: config.RuleSetTypeManual, Enabled: true, Domains: []string{"example.invalid"}},
+			{ID: "proxy-rules", Type: config.RuleSetTypeManual, Enabled: true, Domains: []string{"example.net"}},
+			{ID: "off", Type: config.RuleSetTypeManual, Domains: []string{"example.org"}},
+		},
+		Scenarios: []config.Scenario{
+			{ID: "work", DefaultLineID: "direct", Bindings: []config.RuleBinding{
+				{RuleSetID: "work", LineID: "office"},
+				{RuleSetID: "proxy-rules", LineID: "proxy"},
+				{RuleSetID: "off", LineID: "inactive"},
+			}},
+			{ID: "other", DefaultLineID: "inactive"},
+		},
+		ActiveScenarioID: "work",
+	}
+	got, err := egressProbeTargets(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []egressProbeTarget{
+		{tag: "vpn", kind: config.LineTypeVPN},
+		{tag: "proxy-proxy", kind: config.LineTypeShadowsocks},
+		{tag: "direct", kind: config.LineTypeDirect},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("targets = %+v, want %+v", got, want)
 	}
 }

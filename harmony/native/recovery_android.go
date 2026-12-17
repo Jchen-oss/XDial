@@ -33,6 +33,8 @@ func (s snapshot) identity() string {
 }
 
 type vpnRun struct {
+	egress    string
+	probeID   uint64
 	intent    *recovery.ConnectionController
 	request   preparation
 	initial   session
@@ -51,6 +53,15 @@ func newRun(p preparation, s session, link snapshot) *vpnRun {
 func (r *vpnRun) reconcile(link snapshot, now func() int64, stop func() error, start func(preparation, session) error) error {
 	key := link.identity()
 	if key != r.identity {
+		r.probeID++
+		r.egress = ""
+		if r.request.StopOnNetworkChange {
+			r.intent.RequestConnection(false)
+			if err := stop(); err != nil {
+				return err
+			}
+			return errors.New("network changed with reconnect disabled")
+		}
 		r.intent.ObserveUnderlay(key)
 		r.initial = session{}
 		if err := stop(); err != nil {
@@ -65,6 +76,8 @@ func (r *vpnRun) reconcile(link snapshot, now func() int64, stop func() error, s
 	if epoch == 0 {
 		return nil
 	}
+	r.probeID++
+	r.egress = ""
 	r.request.NetID, r.request.DNS = link.NetID, link.DNS
 	prepared := r.initial
 	r.initial = session{}
