@@ -66,7 +66,7 @@ func TestHarmonySwitchKeepsTUNAndMovesNewUDP(t *testing.T) {
 		}
 	}
 	prepare := func(mtu uint32) error {
-		return l.PrepareHarmonySwitch(target, dns, base, interfaces, iface.Name, iface.Index, mtu)
+		return l.PrepareHarmonySwitch(target, dns, base, interfaces, iface.Name, iface.Index, mtu, nil)
 	}
 	if err = prepare(1400); err == nil {
 		t.Fatal("accepted mismatched ingress")

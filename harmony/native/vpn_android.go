@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/kafeifei/xdial/core/config"
@@ -89,12 +90,11 @@ func tunnelMTU(data string, mtu int) (string, error) {
 
 //export XDialValidateProfile
 func XDialValidateProfile(raw *C.char) *C.char {
-	return result(validateProfile(C.GoString(raw)))
+	return result(validateDocument(C.GoString(raw)))
 }
 
-// Limit local imports to offline manual rules. Only the shared
-// compiler decides which lines are active and how DNS and traffic are routed.
-func validateProfile(raw string) error {
+// Only the shared compiler decides which lines are active and how DNS and traffic are routed.
+func validateDocument(raw string) error {
 	profile, err := config.ParseProfile([]byte(raw))
 	if err != nil || config.ValidateDocumentProfile(profile) != nil {
 		return errors.New("invalid profile")
@@ -102,6 +102,10 @@ func validateProfile(raw string) error {
 	for _, line := range profile.Lines {
 		switch line.Type {
 		case config.LineTypeDirect:
+		case config.LineTypeVPN:
+			if line.VPNServer == "" {
+				return errors.New("missing VPN server")
+			}
 		case config.LineTypeShadowsocks:
 			if line.SSServer == "" || line.SSPort < 1 || line.SSPort > 65535 || line.SSMethod == "" || line.SSPass == "" {
 				return errors.New("incomplete Shadowsocks line")
@@ -111,12 +115,31 @@ func validateProfile(raw string) error {
 		}
 	}
 	for _, rule := range profile.RuleSets {
-		if rule.Type != config.RuleSetTypeManual {
-			return errors.New("expected manual rules")
+		if rule.Type == config.RuleSetTypeURL {
+			if err := libbox.ValidateProfileSourceURL(rule.URL); err != nil {
+				return err
+			}
+		} else if rule.Type != config.RuleSetTypeManual {
+			return errors.New("unsupported rule set")
 		}
 	}
 	if _, err = config.BuildConnectionPlan(profile); err != nil {
 		return errors.New("invalid connection plan")
+	}
+	return nil
+}
+
+// An incomplete account can be stored, but must fail before creating a TUN.
+func validateProfile(raw string) error {
+	if err := validateDocument(raw); err != nil {
+		return err
+	}
+	p, err := config.ParseRuntimeProfile([]byte(raw))
+	if err != nil {
+		return errors.New("invalid runtime profile")
+	}
+	if line := p.ActiveVPNLine(); line != nil && (strings.TrimSpace(line.VPNUsername) == "" || line.VPNPassword == "") {
+		return errors.New("missing enterprise credentials")
 	}
 	return nil
 }
@@ -143,7 +166,7 @@ func prepare(core *libbox.Libbox, p preparation) (session, error) {
 		return session{}, err
 	}
 	dns, _ := json.Marshal(p.DNS)
-	compiled, err := core.PrepareAndroidConfig(p.Profile, string(dns), p.Base, nil)
+	compiled, err := core.PrepareAndroidConfig(p.Profile, string(dns), p.Base, p.NetID)
 	if err != nil {
 		return session{}, err
 	}

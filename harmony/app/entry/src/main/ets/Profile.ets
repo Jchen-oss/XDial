@@ -1,3 +1,4 @@
+import { ENTERPRISE } from './PackageMode';
 import { huks } from '@kit.UniversalKeystoreKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -5,7 +6,7 @@ import { util } from '@kit.ArkTS';
 import bridge from 'libxdialbridge.so';
 
 const KEY = 'xdial.profile.v1';
-const FILE = '/profile.v1.gcm';
+const FILE = ENTERPRISE ? '/enterprise.profile.v1.gcm' : '/profile.v1.gcm';
 const MAX = 65536;
 const NONCE = 12;
 const TAG = 16;
@@ -53,7 +54,7 @@ async function crypt(input: Uint8Array, nonce: Uint8Array, tag?: Uint8Array): Pr
   }
 }
 
-async function read(path: string, limit: number): Promise<Uint8Array> {
+export async function readBounded(path: string, limit: number): Promise<Uint8Array> {
   const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
   try {
     const buffer = new ArrayBuffer(limit + 1);
@@ -83,8 +84,19 @@ export function hasProfile(dir: string): boolean {
 }
 
 export async function importProfile(dir: string, uri: string): Promise<void> {
-  const bytes = await read(uri, MAX);
+  const source = await readBounded(uri, MAX);
   try {
+    const raw = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(source);
+    await storeProfile(dir, raw);
+  } finally {
+    source.fill(0);
+  }
+}
+
+export async function storeProfile(dir: string, profile: string): Promise<void> {
+  const bytes = new util.TextEncoder().encodeInto(profile);
+  try {
+    if (bytes.length > MAX) throw new Error('Profile too large');
     validate(bytes);
     if (!await huks.hasKeyItem(KEY, { properties: [] })) {
       await huks.generateKeyItem(KEY, { properties: parameters(ENCRYPT | DECRYPT) });
@@ -112,7 +124,7 @@ export async function loadProfile(dir: string): Promise<string> {
 
 // The authenticated Profile nonce changes on every import, even when an
 // identical document is imported twice. Never rewrite the user's Profile.
-const CHOICE = '/scenario.v1.gcm';
+const CHOICE = ENTERPRISE ? '/enterprise.scenario.v1.gcm' : '/scenario.v1.gcm';
 const RECORD_SIZE = NONCE + 4;
 
 export class SessionProfile {
@@ -123,7 +135,7 @@ export class SessionProfile {
 
 export async function loadSessionProfile(dir: string): Promise<SessionProfile> {
   const session = new SessionProfile();
-  const data = await read(dir + FILE, MAX + NONCE + TAG);
+  const data = await readBounded(dir + FILE, MAX + NONCE + TAG);
   if (data.length <= NONCE + TAG) throw new Error('Invalid profile');
   session.version = data.slice(0, NONCE);
   const bytes = await crypt(data.slice(NONCE, -TAG), session.version, data.slice(-TAG));
@@ -133,7 +145,7 @@ export async function loadSessionProfile(dir: string): Promise<SessionProfile> {
     bytes.fill(0);
   }
   if (fileIo.accessSync(dir + CHOICE)) {
-    const record = await read(dir + CHOICE, NONCE + RECORD_SIZE + TAG);
+    const record = await readBounded(dir + CHOICE, NONCE + RECORD_SIZE + TAG);
     if (record.length !== NONCE + RECORD_SIZE + TAG) throw new Error('Invalid selection');
     const choice = await crypt(record.slice(NONCE, -TAG), record.slice(0, NONCE), record.slice(-TAG));
     if (session.version.every((value, index) => value === choice[index])) {

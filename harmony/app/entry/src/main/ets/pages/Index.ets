@@ -1,3 +1,7 @@
+import { Enterprise } from './Enterprise';
+import { initializeSeed } from '../Seed';
+import { common } from '@kit.AbilityKit';
+import { ENTERPRISE } from '../PackageMode';
 import { SpeedMode, readMode, saveMode } from '../DisplaySettings';
 import { networkName } from '../Diagnostics';
 import { SettingsCard } from './SettingsCard';
@@ -10,6 +14,7 @@ import { Monitor, Network } from '../Network';
 @Component
 struct Index {
   @State saved: boolean = false;
+  @State replacing: boolean = false;
   @State importing: boolean = false;
   @State notice: string = '';
 
@@ -44,6 +49,14 @@ struct Index {
       this.settingsError = '读取失败，暂用默认单位。重新选择即可保存';
     }
     this.saved = hasProfile(ctx.filesDir);
+    if (ENTERPRISE && !this.saved) {
+      this.importing = true;
+      initializeSeed(ctx as common.UIAbilityContext).then(() => {
+        this.saved = hasProfile(ctx.filesDir);
+      }).catch(() => {
+        this.notice = '企业预置初始化失败';
+      }).finally(() => { this.importing = false; });
+    }
     this.host = new SessionHost(ctx.filesDir, ctx.applicationInfo.name, state => this.session = state);
     this.host.open();
     this.monitor = new Monitor();
@@ -154,7 +167,10 @@ struct Index {
       if (this.session.scenarios.selected > 0) {
         this.scenarioCard()
       }
-      ProfileCard({ saved: $saved, importing: $importing, notice: $notice })
+      ProfileCard({ replacing: $replacing, saved: $saved, importing: $importing, notice: $notice })
+      if (this.saved && !this.replacing) {
+        Enterprise({ idle: this.session.canStart, busy: $importing, notice: $notice })
+      }
       SettingsCard({ session: this.session, mode: this.mode, error: this.settingsError,
         choose: (mode: SpeedMode) => this.changeMode(mode) })
     }.width('100%')

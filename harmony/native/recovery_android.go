@@ -93,7 +93,7 @@ func (r *vpnRun) drive(core *libbox.Libbox, link snapshot) error {
 		}
 		core.SetTunFD(r.fd)
 		core.SetTunOpener(systemTunnel(r.fd))
-		return core.StartAndroidSession(s.profile, s.compiled, nil)
+		return core.StartAndroidSession(s.profile, s.compiled, p.NetID)
 	})
 }
 
