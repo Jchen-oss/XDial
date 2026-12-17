@@ -33,6 +33,7 @@ func (s snapshot) identity() string {
 }
 
 type vpnRun struct {
+	protector runProtector
 	intent    *recovery.ConnectionController
 	request   preparation
 	initial   session
@@ -43,6 +44,7 @@ type vpnRun struct {
 
 func newRun(p preparation, s session, link snapshot) *vpnRun {
 	r := &vpnRun{intent: recovery.NewConnectionController(), request: p, initial: s, identity: link.identity(), validated: link.Validated}
+	r.protector.network.Store(int32(p.NetID))
 	r.intent.RequestConnection(true)
 	r.intent.ObserveUnderlay(r.identity)
 	return r
@@ -56,6 +58,7 @@ func (r *vpnRun) reconcile(link snapshot, now func() int64, stop func() error, s
 		if err := stop(); err != nil {
 			return errors.New("cannot retire VPN session")
 		}
+		r.protector.network.Store(0)
 		r.identity = key
 	} else if link.Validated && !r.validated {
 		r.intent.NetworkBecameReachable()
@@ -66,6 +69,7 @@ func (r *vpnRun) reconcile(link snapshot, now func() int64, stop func() error, s
 		return nil
 	}
 	r.request.NetID, r.request.DNS = link.NetID, link.DNS
+	r.protector.network.Store(int32(link.NetID))
 	prepared := r.initial
 	r.initial = session{}
 	err := start(r.request, prepared)
@@ -83,7 +87,7 @@ func (r *vpnRun) drive(core *libbox.Libbox, link snapshot) error {
 	return r.reconcile(link, monotonicMS, core.Stop, func(p preparation, s session) error {
 		if s.compiled == "" {
 			var err error
-			s, err = prepare(core, p)
+			s, err = r.prepare(core, p)
 			if err != nil {
 				return err
 			}
@@ -93,7 +97,7 @@ func (r *vpnRun) drive(core *libbox.Libbox, link snapshot) error {
 		}
 		core.SetTunFD(r.fd)
 		core.SetTunOpener(systemTunnel(r.fd))
-		return core.StartAndroidSession(s.profile, s.compiled, nil)
+		return core.StartAndroidSession(s.profile, s.compiled, p.NetID)
 	})
 }
 

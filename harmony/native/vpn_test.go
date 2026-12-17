@@ -175,6 +175,9 @@ func TestRecoverySwitchAndLoss(t *testing.T) {
 	apply(cell)
 	apply(snapshot{})
 	apply(snapshot{})
+	if r.protector.ProtectSocket(-1) != syscall.ENETUNREACH {
+		t.Fatal("offline binding must fail closed")
+	}
 	if !strings.Contains(r.intent.Snapshot(), "waiting_network") {
 		t.Fatal(r.intent.Snapshot())
 	}
@@ -258,8 +261,8 @@ func (e *scenarioEngine) step(name string) error {
 	}
 	return nil
 }
-func (e *scenarioEngine) PrepareHarmonySwitch(raw, dns, base, interfaces, name string, index int, mtu uint32) error {
-	if scenarioSummary(raw).Selected != 2 || mtu != 1500 || name != "test" || index != 7 || dns != `["192.0.2.53"]` {
+func (e *scenarioEngine) PrepareHarmonySwitch(raw, dns, base, interfaces, name string, index int, mtu uint32, resolver libbox.AndroidServerResolver) error {
+	if resolver != underlay(1) || scenarioSummary(raw).Selected != 2 || mtu != 1500 || name != "test" || index != 7 || dns != `["192.0.2.53"]` {
 		return errors.New("wrong candidate")
 	}
 	return e.step("prepare")
@@ -275,7 +278,8 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 	for _, fail := range []string{"prepare", "ready", "commit", "retire", ""} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			link := testLink(1)
-			r := newRun(preparation{Profile: dualProfile, MTU: 1500}, session{}, link)
+			r := newRun(preparation{Profile: dualProfile, MTU: 1500, NetID: link.NetID}, session{}, link)
+			original := &r.protector
 			engine := &scenarioEngine{fail: fail}
 			if r.selectScenario(engine, testLink(2), 2) == nil || r.selectScenario(engine, link, 3) == nil || len(engine.calls) != 0 {
 				t.Fatal("invalid command reached engine")
@@ -294,7 +298,15 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 				t.Fatal("duplicate commit")
 			}
 			var restored int
-			err = r.reconcile(testLink(2), monotonicMS, func() error { return nil }, func(p preparation, _ session) error {
+			err = r.reconcile(testLink(2), monotonicMS, func() error {
+				if original.network.Load() != 1 {
+					t.Fatal("changed socket binding before stop")
+				}
+				return nil
+			}, func(p preparation, _ session) error {
+				if original.network.Load() != 2 || p.NetID != 2 {
+					t.Fatal("retained socket callback uses stale network")
+				}
 				restored = scenarioSummary(p.Profile).Selected
 				return nil
 			})
@@ -302,5 +314,45 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 				t.Fatalf("recovered %d want %d: %v", restored, want, err)
 			}
 		})
+	}
+}
+
+func TestEnterpriseSelectionAndOfflineCompilation(t *testing.T) {
+	const raw = `{"lines":[{"id":"direct","type":"direct","enabled":true},{"id":"work","type":"vpn","vpn_server":"vpn.example.org","enabled":true}],
+ "rule_sets":[{"id":"corp","type":"url","url":"https://rules.example.invalid/list.json","format":"source","enabled":true}],
+ "scenarios":[{"id":"home","default_line_id":"direct"},{"id":"office","default_line_id":"direct","bindings":[{"rule_set_id":"corp","line_id":"work"}]}],"active_scenario_id":"home"}`
+	if err := validateProfile(raw); err != nil {
+		t.Fatal(err)
+	}
+	office, err := scenarioProfile(raw, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if validateDocument(office) != nil || validateProfile(office) == nil {
+		t.Fatal("missing account must block only connection")
+	}
+	updated, err := documentAction(raw, "account", `{"id":"work","username":"test","password":"fixture-only"}`, 2)
+	if err != nil || validateProfile(updated) != nil || scenarioSummary(updated).Selected != 2 {
+		t.Fatal("account edit lost selected scenario")
+	}
+	base := t.TempDir()
+	list, err := documentAction(updated, "offline_rules", base, 0)
+	var entries []struct {
+		Key string `json:"cache_key"`
+	}
+	if err != nil || json.Unmarshal([]byte(list), &entries) != nil || len(entries) != 1 {
+		t.Fatal("missing rule metadata")
+	}
+	data := []byte(`{"version":1,"rules":[{"domain":["service.example.org"]}]}`)
+	input, _ := json.Marshal(map[string]any{"base": base, "id": "corp", "key": entries[0].Key, "data": data})
+	if _, err = documentAction(updated, "offline_import", string(input), 0); err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := libbox.GenerateAndroidConfig(updated, `["192.0.2.53"]`, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(compiled, "xdial-anyconnect") || strings.Contains(compiled, "fixture-only") {
+		t.Fatal("expected enterprise routing without credentials")
 	}
 }
