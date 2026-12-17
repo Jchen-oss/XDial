@@ -1,3 +1,4 @@
+import { ENTERPRISE } from './PackageMode';
 import { huks } from '@kit.UniversalKeystoreKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -5,7 +6,7 @@ import { util } from '@kit.ArkTS';
 import bridge from 'libxdialbridge.so';
 
 const KEY = 'xdial.profile.v1';
-const FILE = '/profile.v1.gcm';
+const FILE = ENTERPRISE ? '/enterprise.profile.v1.gcm' : '/profile.v1.gcm';
 const MAX = 65536;
 const NONCE = 12;
 const TAG = 16;
@@ -129,7 +130,7 @@ export async function loadProfile(dir: string): Promise<string> {
 
 // The authenticated Profile nonce changes on every import, even when an
 // identical document is imported twice. Never rewrite the user's Profile.
-const CHOICE = '/scenario.v1.gcm';
+const CHOICE = ENTERPRISE ? '/enterprise.scenario.v1.gcm' : '/scenario.v1.gcm';
 const RECORD_SIZE = NONCE + 4;
 
 export class SessionProfile {

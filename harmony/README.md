@@ -262,3 +262,27 @@ HTTPS 规则集、场景和出口绑定。新增线路默认选 AnyConnect 且�
 - 「帮助 → 诊断信息 → 检测出口」仅连接后可用。按当前场景生效线路去重，最多并行检查八条，
   单条超时六秒。探测通过核心现有出口访问 Amazon Check IP 或 Cloudflare。结果随场景或连接代次失效。
   分享内容排除出口地址、场景名、Wi-Fi 名称、地点和凭据。
+
+### 企业预置和 PR12 验收
+
+普通构建不读取企业预置。企业包需显式执行下列命令，私有目录内使用移动端
+[Seed.json 格式](../ios/Examples/README.md)，仅注入该文件。可用
+`XDIAL_HARMONY_SIGN_CONFIG` 为隔离构建指定含 `signingConfigs` 的本地 JSON 文件，
+签名材料路径使用绝对路径。未提供时沿用应用的构建配置。
+
+```sh
+export XDIAL_PRIVATE_CONFIG_DIR="/path/to/authorized/private"
+export XDIAL_HARMONY_SIGN_CONFIG="/path/to/local/sign-config.json5"
+bash harmony/scripts/build-hap.sh enterprise
+```
+
+产物位于 `build/harmony/enterprise/app/entry/build/default/outputs/default/`。
+脚本比对 HAP 中的预置与输入文件，清理暂存的预置源文件及签名配置。产物和构建缓存仍含私有数据，
+只限授权设备使用，不上传到公开仓库。普通包和其他验收包在检测到 Seed.json 时拒绝通过。
+企业包首次启动时校验并加密写入配置，后续覆盖安装保留本机编辑，不自动覆盖为新版本预置。
+普通包和企业包的配置、场景选择与地点记录分别存储。企业线路实际传输由第 13 项交付。
+
+执行 `bash harmony/scripts/build-hap.sh profile` 后，先断开连接，再覆盖安装 profile 验收包。
+启动后通过 `hdc shell hilog -T XDialProfile -z 1` 核对本次的 `PROFILE_OK`。
+用例在缓存目录内验证加密、拒绝损坏配置、线路与规则及场景的增改删、多账号回读，最后清理测试目录。
+验收后覆盖安装原有种类的应用包并核对配置，不卸载应用。

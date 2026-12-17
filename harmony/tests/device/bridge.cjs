@@ -122,3 +122,22 @@ try {
   assert.equal(list()[0].state,'valid');
 } finally { require('node:fs').rmSync(tmp,{recursive:true,force:true}); }
 console.log('Harmony region, account, offline rule and probe guards passed');
+
+const pair = JSON.parse(account);
+pair.lines.push({id:'second', name:'Second', type:'vpn', enabled:true, vpn_server:'second.example.org'});
+pair.scenarios.push({id:'alternate', name:'Alternate', default_line_id:'second'});
+const editedPair = native.document(JSON.stringify(pair), 'account',
+  JSON.stringify({id:'second', username:'bob', password:'fixture-only'}), 0);
+const pairView = JSON.parse(native.document(editedPair, 'view', '', 0));
+assert.deepEqual(pairView.accounts.map(a => [a.id, a.user]).sort(), [['company','alice'],['second','bob']]);
+assert.ok(!JSON.stringify(pairView).includes('fixture-only'));
+const ruleDraft = JSON.parse(native.document(withRule, 'rule', 'example', 0));
+const updatedRule = native.document(withRule, 'saveRule', JSON.stringify({...ruleDraft,Name:'Edited'}), 0);
+assert.equal(JSON.parse(native.document(updatedRule, 'rule', 'example', 0)).Name, 'Edited');
+const noRule = native.document(updatedRule, 'deleteRule', JSON.stringify(ruleDraft), 0);
+const noLine = native.document(noRule, 'deleteLine', form, 0);
+const noScene = edit(renamed, {action:'delete', id:'d'});
+assert.equal(JSON.parse(noScene).scenarios.length, 1);
+assert.equal(JSON.parse(noLine).lines.length, 1);
+assert.equal(JSON.parse(noLine).rule_sets?.length || 0, 0);
+console.log('Harmony multi-account and resource removal passed');

@@ -449,3 +449,54 @@ guard.note('a', 100);
 assert.equal(guard.allows('a', true, 110),false);
 assert.equal(guard.allows('a', true, 600101),true);
 console.log('Harmony place radius, accuracy, region and cooldown passed');
+
+async function bundledSeed() {
+  let saved, reads = 0;
+  const seed = { format: 'xdial-mobile-seed', schema_version: 1,
+    region_scenarios: { JP: 'a' }, profile: { scenarios: [{ id: 'a' }] } };
+  const ctx = { filesDir: 'private', resourceManager: {
+    getRawFileContentSync(path) {
+      assert.equal(path, 'PrivateConfig/Seed.json');
+      reads++;
+      return Buffer.from(JSON.stringify(seed));
+    }
+  } };
+  const init = enabled => loadModule('Seed', { ENTERPRISE: enabled,
+    util: { TextDecoder: { create: () => ({ decodeToString: bytes => bytes.toString() }) } },
+    hasProfile: () => !!saved, storeProfile: async (_, data) => { saved = JSON.parse(data); }
+  }).initializeSeed(ctx);
+  await init(false);
+  assert.equal(reads, 0);
+  await init(true);
+  assert.deepEqual(saved, { ...seed.profile, region_scenarios: seed.region_scenarios });
+  saved.scenarios[0].id = 'edited';
+  await init(true);
+  assert.equal(reads, 1);
+  assert.equal(saved.scenarios[0].id, 'edited');
+  saved = undefined;
+  seed.schema_version = 2;
+  await assert.rejects(init(true));
+  assert.equal(saved, undefined);
+  console.log('Harmony seed isolation and upgrade preservation passed');
+}
+
+async function backgroundPrompt() {
+  let shown = true, granted = false, settings = 0;
+  const manager = {
+    checkAccessTokenSync: (_, name) => granted || !name.endsWith('_BACKGROUND') ? 0 : -1,
+    requestPermissionsFromUser: async () => ({ dialogShownResults: [shown] }),
+    requestPermissionOnSetting: async () => { settings++; granted = true; }
+  };
+  const geo = loadModule('LocationScenes', { abilityAccessCtrl: {
+    createAtManager: () => manager, GrantStatus: { PERMISSION_GRANTED: 0 }
+  } });
+  const ctx = { applicationInfo: { accessTokenId: 1 } };
+  assert.equal(await geo.requestLocation(ctx, true), false);
+  assert.equal(settings, 0);
+  shown = false;
+  assert.equal(await geo.requestLocation(ctx, true), true);
+  assert.equal(await geo.requestLocation(ctx, true), true);
+  assert.equal(settings, 1);
+  console.log('Harmony background permission prompt passed');
+}
+Promise.all([bundledSeed(), backgroundPrompt()]).catch(error => { console.error(error); process.exitCode = 1; });

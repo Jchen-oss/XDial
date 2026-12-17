@@ -1,10 +1,11 @@
+import { ENTERPRISE } from './PackageMode';
 import { abilityAccessCtrl, common, Permissions, wantAgent } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { writeSetting } from './DisplaySettings';
 
-export const LOCATION_PLACES: string = 'location-scenes.json';
+export const LOCATION_PLACES: string = ENTERPRISE ? 'enterprise-location-scenes.json' : 'location-scenes.json';
 const PRECISE: Permissions = 'ohos.permission.LOCATION';
 const APPROXIMATE: Permissions = 'ohos.permission.APPROXIMATELY_LOCATION';
 const BACKGROUND: Permissions = 'ohos.permission.LOCATION_IN_BACKGROUND';
