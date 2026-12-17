@@ -169,7 +169,8 @@ struct Index {
       }
       ProfileCard({ replacing: $replacing, saved: $saved, importing: $importing, notice: $notice })
       if (this.saved && !this.replacing) {
-        Enterprise({ idle: this.session.canStart, busy: $importing, notice: $notice })
+        Enterprise({ profileDir: this.getUIContext().getHostContext()!.filesDir,
+          idle: this.session.canStart, busy: $importing, notice: $notice })
       }
       SettingsCard({ session: this.session, mode: this.mode, error: this.settingsError,
         choose: (mode: SpeedMode) => this.changeMode(mode) })

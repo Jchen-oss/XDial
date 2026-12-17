@@ -28,6 +28,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/kafeifei/xdial/core/config"
@@ -49,6 +50,19 @@ func (n underlay) ProtectSocket(fd int) error {
 		return fmt.Errorf("underlay bind failed (%d)", int(rc))
 	}
 	return nil
+}
+
+// The VPN client retains its original socket callback across scenario commits.
+// All generations of one run share this binding. Publish a new network only
+// after the previous engine has stopped, never while a candidate is preparing.
+type runProtector struct{ network atomic.Int32 }
+
+func (p *runProtector) ProtectSocket(fd int) error {
+	n := underlay(p.network.Load())
+	if n <= 0 {
+		return syscall.ENETUNREACH
+	}
+	return n.ProtectSocket(fd)
 }
 
 type preparation struct {
@@ -148,7 +162,7 @@ func (p preparation) valid() bool {
 	return p.NetID > 0 && p.MTU >= 1280 && p.MTU <= 65535 && p.Base != "" && len(p.DNS) > 0
 }
 
-func prepare(core *libbox.Libbox, p preparation) (session, error) {
+func (r *vpnRun) prepare(core *libbox.Libbox, p preparation) (session, error) {
 	if !p.valid() {
 		return session{}, errors.New("invalid VPN parameters")
 	}
@@ -162,7 +176,7 @@ func prepare(core *libbox.Libbox, p preparation) (session, error) {
 			return session{}, err
 		}
 	}
-	if err := core.SetSocketProtector(p.NetID); err != nil {
+	if err := core.SetSocketProtector(&r.protector); err != nil {
 		return session{}, err
 	}
 	dns, _ := json.Marshal(p.DNS)
@@ -212,11 +226,13 @@ func XDialPrepare(handle C.uint, raw *C.char) *C.char {
 		}
 		p.Profile = candidate
 	}
-	s, err := prepare(core, p)
+	r := newRun(p, session{}, links[id])
+	s, err := r.prepare(core, p)
 	if err != nil {
 		return result(errors.New("VPN configuration preparation failed"))
 	}
-	runs[id] = newRun(p, s, links[id])
+	r.initial = s
+	runs[id] = r
 	return nil
 }
 

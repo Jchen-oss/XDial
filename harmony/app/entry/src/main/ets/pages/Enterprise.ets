@@ -27,7 +27,7 @@ export struct Enterprise {
   @State user: string = '';
   @State password: string = '';
   private version: Uint8Array = new Uint8Array(0);
-  private get dir(): string { return this.getUIContext().getHostContext()!.filesDir; }
+  profileDir: string = '';
 
   aboutToAppear(): void { this.refresh(); }
   aboutToDisappear(): void { this.cancel(); }
@@ -39,13 +39,16 @@ export struct Enterprise {
   }
 
   private async refresh(): Promise<void> {
+    let failure = '读取加密配置失败';
     try {
-      const stored = await loadSessionProfile(this.dir);
+      const stored = await loadSessionProfile(this.profileDir);
+      failure = '读取企业账号失败';
       this.version = stored.version;
       this.accounts = JSON.parse(bridge.document(stored.profile, 'accounts', '', 0)) as Account[];
-      this.rules = JSON.parse(bridge.document(stored.profile, 'offline_rules', this.dir, 0)) as Rule[];
+      failure = '读取离线规则失败';
+      this.rules = JSON.parse(bridge.document(stored.profile, 'offline_rules', this.profileDir, 0)) as Rule[];
     } catch {
-      this.notice = '读取账号或离线规则失败，请检查配置';
+      this.notice = failure;
     }
   }
 
@@ -54,9 +57,9 @@ export struct Enterprise {
     this.busy = true;
     try {
       const input = JSON.stringify({ id: id, username: clear ? '' : this.user.trim(), password: clear ? '' : this.password });
-      const stored = await loadSessionProfile(this.dir);
+      const stored = await loadSessionProfile(this.profileDir);
       if (!this.idle || !stored.version.every((v, i) => v === this.version[i])) throw new Error('Profile changed');
-      await storeProfile(this.dir, bridge.document(stored.profile, 'account', input, stored.selection));
+      await storeProfile(this.profileDir, bridge.document(stored.profile, 'account', input, stored.selection));
       this.cancel();
       this.notice = clear ? '已清除该线路的本机账号' : '账号已加密保存，连接时验证';
       await this.refresh();
@@ -75,8 +78,8 @@ export struct Enterprise {
       if (!files.length) return;
       const bytes = await readBounded(files[0], 1024 * 1024);
       const data = new util.Base64Helper().encodeToStringSync(bytes);
-      const input = JSON.stringify({ base: this.dir, id: rule.id, key: rule.cache_key, data: data });
-      const stored = await loadSessionProfile(this.dir);
+      const input = JSON.stringify({ base: this.profileDir, id: rule.id, key: rule.cache_key, data: data });
+      const stored = await loadSessionProfile(this.profileDir);
       if (!this.idle) return;
       bridge.document(stored.profile, 'offline_import', input, 0);
       this.notice = '已校验并保存离线规则';

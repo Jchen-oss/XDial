@@ -175,6 +175,9 @@ func TestRecoverySwitchAndLoss(t *testing.T) {
 	apply(cell)
 	apply(snapshot{})
 	apply(snapshot{})
+	if r.protector.ProtectSocket(-1) != syscall.ENETUNREACH {
+		t.Fatal("offline binding must fail closed")
+	}
 	if !strings.Contains(r.intent.Snapshot(), "waiting_network") {
 		t.Fatal(r.intent.Snapshot())
 	}
@@ -275,7 +278,8 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 	for _, fail := range []string{"prepare", "ready", "commit", "retire", ""} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			link := testLink(1)
-			r := newRun(preparation{Profile: dualProfile, MTU: 1500}, session{}, link)
+			r := newRun(preparation{Profile: dualProfile, MTU: 1500, NetID: link.NetID}, session{}, link)
+			original := &r.protector
 			engine := &scenarioEngine{fail: fail}
 			if r.selectScenario(engine, testLink(2), 2) == nil || r.selectScenario(engine, link, 3) == nil || len(engine.calls) != 0 {
 				t.Fatal("invalid command reached engine")
@@ -294,7 +298,15 @@ func TestScenarioTransactionAndNetworkRecovery(t *testing.T) {
 				t.Fatal("duplicate commit")
 			}
 			var restored int
-			err = r.reconcile(testLink(2), monotonicMS, func() error { return nil }, func(p preparation, _ session) error {
+			err = r.reconcile(testLink(2), monotonicMS, func() error {
+				if original.network.Load() != 1 {
+					t.Fatal("changed socket binding before stop")
+				}
+				return nil
+			}, func(p preparation, _ session) error {
+				if original.network.Load() != 2 || p.NetID != 2 {
+					t.Fatal("retained socket callback uses stale network")
+				}
 				restored = scenarioSummary(p.Profile).Selected
 				return nil
 			})
