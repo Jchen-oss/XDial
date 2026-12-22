@@ -39,7 +39,7 @@ func scenarioProfile(raw string, selection int) (string, error) {
 }
 
 type switchEngine interface {
-	PrepareHarmonySwitch(string, string, string, string, string, int, uint32) error
+	PrepareHarmonySwitch(string, string, string, string, string, int, uint32, libbox.AndroidServerResolver) error
 	AndroidPreparedSwitchReady(string) (bool, error)
 	AbortPreparedSwitch() error
 	CommitPreparedSwitch() error
@@ -60,7 +60,7 @@ func (r *vpnRun) selectScenario(core switchEngine, link snapshot, selection int)
 	}
 	dns, _ := json.Marshal(link.DNS)
 	interfaces, _ := json.Marshal([]snapshot{link})
-	if err = core.PrepareHarmonySwitch(target, string(dns), p.Base, string(interfaces), link.Name, int(link.Index), uint32(p.MTU)); err != nil {
+	if err = core.PrepareHarmonySwitch(target, string(dns), p.Base, string(interfaces), link.Name, int(link.Index), uint32(p.MTU), link.NetID); err != nil {
 		return err
 	}
 	ready, err := core.AndroidPreparedSwitchReady(target)

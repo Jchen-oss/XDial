@@ -98,12 +98,37 @@ napi_value Validate(napi_env env, napi_callback_info info) {
     return Number(env, 0);
 }
 
+napi_value Document(napi_env env, napi_callback_info info) {
+    napi_value args[5], out;
+    size_t argc = 5;
+    double selection;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc != 4 ||
+        napi_get_value_double(env, args[3], &selection) != napi_ok ||
+        !(selection >= 0 && selection <= INT32_MAX && selection == std::floor(selection)))
+        return Fail(env, "invalid document request");
+    std::string values[3];
+    for (size_t i = 0; i < 3; ++i) {
+        size_t size;
+        if (napi_get_value_string_utf8(env, args[i], nullptr, 0, &size) != napi_ok || size > (i == 2 && values[1] == "offline_import" ? 1500000 : MaxProfile))
+            return Fail(env, "invalid document size");
+        values[i].resize(size);
+        if (napi_get_value_string_utf8(env, args[i], values[i].data(), size + 1, &size) != napi_ok ||
+            values[i].find('\0') != std::string::npos) return Fail(env, "invalid document encoding");
+    }
+    char *result = XDialDocument(values[0].data(), values[1].data(), values[2].data(), selection);
+    if (!result) return Fail(env, "document action failed");
+    auto status = napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &out);
+    std::free(result);
+    return status == napi_ok ? out : Fail(env, "cannot return document");
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     static Operation network = Network, release = Release, prepare = Prepare, start = Start, traffic = Traffic, recover = Recover, select = SelectScenario;
     napi_property_descriptor methods[] = {
 #ifdef XDIAL_DEVICE_TEST
         {"verify", nullptr, Validate<XDialVerify>, nullptr, nullptr, nullptr, napi_default, nullptr},
 #endif
+        {"document", nullptr, Document, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"validateProfile", nullptr, Validate<XDialValidateProfile>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"release", nullptr, Invoke, nullptr, nullptr, nullptr, napi_default, &release},

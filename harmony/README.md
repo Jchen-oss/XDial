@@ -223,3 +223,33 @@ Go 校验通过后，应用使用 HUKS 的 AES-256-GCM 密钥、随机 12 字节
    回前台重新核对期间无旧值。断开后确认诊断仅显示会话状态和缺少数据的提示。
 4. 用 `hdc -t "$target" shell hilog -T XDialVPN -z 30` 对照状态和代次，检查无地址、场景名、
    配置、凭据、会话标识或流量回包。
+
+## 企业 VPN 与账号（13）
+
+- 普通包导入含 VPN 线路的 Profile，企业包也可使用首次启动的预置。断开时在「企业 VPN 账号」
+  按线路保存或退出账号。保存只写本机 HUKS 保护的配置，连接时才验证密码。
+  账号更新保留已选择的场景。未绑定到当前场景的线路缺少凭据时不阻止直连。
+- 在「离线规则」选择对应来源的文件（最多 1 MiB）。核心按来源、格式和缓存键校验，
+  导入不会激活未绑定的规则。用错误文件复测后，已有有效副本应仍能编译。
+- 网关域名通过当前物理网络的 netId 解析。初次连接、切网恢复和候选场景共用这一入口。
+  业务域名的解析及转发由共享核心决定。切换到企业场景失败时，核对原场景继续承载流量。
+- 真机验收时从其他应用分别访问匹配企业规则和直连的测试目标，以两端服务日志核对出口。
+  再阻断规则源访问并重新连接，核对缓存仍可用。不要把凭据、内网域名、IP 或私有包附到 PR。
+
+### 企业预置构建
+
+普通构建不读取企业预置。企业包需显式执行下列命令，私有目录内使用移动端
+[Seed.json 格式](../ios/Examples/README.md)，仅注入该文件。可用
+`XDIAL_HARMONY_SIGN_CONFIG` 为隔离构建指定含 `signingConfigs` 的本地 JSON 文件，
+签名材料路径使用绝对路径。未提供时沿用应用的构建配置。
+
+```sh
+export XDIAL_PRIVATE_CONFIG_DIR="/path/to/authorized/private"
+export XDIAL_HARMONY_SIGN_CONFIG="/path/to/local/sign-config.json5"
+bash harmony/scripts/build-hap.sh enterprise
+```
+
+产物位于 `build/harmony/enterprise/app/entry/build/default/outputs/default/`。
+脚本比对 HAP 中的预置与输入文件，清理暂存的预置源文件及签名配置。产物和构建缓存仍含私有数据，
+只限授权设备使用，不上传到公开仓库。普通包和其他验收包在检测到 Seed.json 时拒绝通过。
+企业包首次启动时校验并加密写入配置，后续覆盖安装保留本机编辑，不自动覆盖为新版本预置。

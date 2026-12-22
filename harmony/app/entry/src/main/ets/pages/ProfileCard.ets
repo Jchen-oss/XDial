@@ -3,6 +3,7 @@ import { importProfile } from '../Profile';
 
 @Component
 export struct ProfileCard {
+  @Link replacing: boolean;
   @Link saved: boolean;
   @Link importing: boolean;
   @Link notice: string;
@@ -14,12 +15,14 @@ export struct ProfileCard {
       const ctx = this.getUIContext().getHostContext()!;
       const files = await new picker.DocumentViewPicker(ctx).select({ maxSelectNumber: 1 });
       if (!files.length) return;
+      this.replacing = true;
       await importProfile(ctx.filesDir, files[0]);
       this.saved = true;
       this.notice = '已加密保存，下次连接生效';
     } catch {
       this.notice = '导入失败，请检查文件、配置格式和大小（最多 64 KiB）';
     } finally {
+      this.replacing = false;
       this.importing = false;
     }
   }
